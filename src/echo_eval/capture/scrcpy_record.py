@@ -170,6 +170,28 @@ def start_scrcpy_record(
     return proc, meta
 
 
+def wait_scrcpy_started(
+    proc: subprocess.Popen[str], meta: ScrcpyRecording, *, timeout_sec: float = 8.0
+) -> None:
+    """Wait for a recording header, written after enabled streams are initialized."""
+    output = Path(meta.path)
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        if proc.poll() is not None:
+            stdout, stderr = proc.communicate()
+            detail = (stderr or stdout or "").strip()[-500:]
+            raise ScrcpyError(f"scrcpy 在录屏就绪前退出 (exit={proc.returncode}): {detail}")
+        try:
+            if output.stat().st_size > 0:
+                return
+        except FileNotFoundError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ScrcpyError("等待 scrcpy 初始化录屏超时")
+        time.sleep(min(0.1, remaining))
+
+
 def wait_scrcpy_record(
     proc: subprocess.Popen[str],
     meta: ScrcpyRecording,

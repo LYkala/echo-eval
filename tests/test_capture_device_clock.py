@@ -7,6 +7,7 @@ import pytest
 
 from echo_eval.cases.excel_cases import CaseStep, EvalCase
 from echo_eval.config import load_config
+from echo_eval.precondition import deterministic
 from echo_eval.runner import excel_runner
 
 
@@ -165,3 +166,68 @@ def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monk
     with pytest.raises(ValueError, match="未解析到任何用例"):
         excel_runner.run_excel(tmp_path / "test.csv", config_path=config_path)
     require_wake.assert_not_called()
+
+
+def test_scrcpy_reapplies_volume_before_sending_case_text(tmp_path, monkeypatch):
+    config_path = tmp_path / "device.yaml"
+    config_path.write_text("adb:\n  host: test-device\nrun:\n  use_text_interface: true\n", encoding="utf-8")
+    cfg = load_config(config_path)
+    cfg.capture.local_dir = str(tmp_path / "captures")
+    cfg.run.head_delay_sec = cfg.run.tail_sec = 0
+    cfg.run.return_home_after_case = False
+    cfg.mos.enabled = cfg.latency.enabled = False
+
+    events = []
+    current_volume = 40
+
+    def set_volume(adb, index):
+        nonlocal current_volume
+        events.append(("set active volume", index))
+        current_volume = index
+        return f"set {index}"
+
+    def send_text(text):
+        nonlocal current_volume
+        events.append(("broadcast", text))
+        current_volume += 5
+
+    def start_recording(path, **kwargs):
+        events.append(("record", kwargs["require_audio"]))
+        path.touch()
+        return object(), object()
+
+    adb = Mock()
+    adb.device_state.return_value = SimpleNamespace(ok=True)
+    adb.device_system_time.return_value = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    adb.send_sec_control_text.side_effect = send_text
+    monkeypatch.setattr(excel_runner, "AdbClient", Mock(return_value=adb))
+    monkeypatch.setattr(excel_runner, "prepare_case_precondition", Mock(return_value={"steps": [
+        {"text": "亮度调到50%", "source": "deterministic:brightness", "ok": True},
+        {"text": "音量调到50%", "source": "deterministic:volume", "ok": True},
+    ]}))
+    monkeypatch.setattr(excel_runner, "start_scrcpy_record", start_recording)
+    monkeypatch.setattr(excel_runner, "wait_scrcpy_started", lambda *args: events.append("recording ready"))
+    monkeypatch.setattr(excel_runner, "wait_scrcpy_record", Mock(return_value={"audio": True}))
+    monkeypatch.setattr(excel_runner, "probe_has_audio", Mock(return_value=True))
+    monkeypatch.setattr(excel_runner, "update_case", Mock())
+    monkeypatch.setattr(
+        deterministic, "read_media_volume", lambda adb, **kwargs: SimpleNamespace(
+            index=current_volume, minimum=0, maximum=100,
+        ),
+    )
+    monkeypatch.setattr(deterministic, "set_media_volume", set_volume)
+    monkeypatch.setattr(
+        excel_runner, "read_system_snapshot", lambda adb: {"media_volume": {"index": current_volume}},
+    )
+
+    case = EvalCase("SYS2-001", "调高音量", steps=[CaseStep("增大音量", wait_sec=0)])
+    capture = excel_runner.capture_one_case(case, cfg, extract_frames_flag=False)
+
+    assert events == [("record", True), "recording ready", ("set active volume", 50), ("broadcast", "增大音量")]
+    assert capture.timeline["capture_audio"] is True
+    assert capture.timeline["steps"][0]["device_state"] == {
+        "before": {"media_volume": {"index": 50}},
+        "after": {"media_volume": {"index": 55}},
+    }
+    precondition = json.loads((capture.run_dir / "precondition.json").read_text(encoding="utf-8"))
+    assert precondition["recording_volume_steps"] == [{"text": "音量调到50%", "ok": True, "commands": ["set 50"]}]

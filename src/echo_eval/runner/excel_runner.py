@@ -25,6 +25,7 @@ from echo_eval.capture.scrcpy_record import (
     start_scrcpy_record,
     stop_scrcpy_record,
     wait_scrcpy_record,
+    wait_scrcpy_started,
 )
 from echo_eval.capture.video_audio import VideoAudioError, extract_wav_segment
 from echo_eval.cases.excel_cases import EvalCase, load_cases
@@ -50,6 +51,7 @@ from echo_eval.precondition import (
     resolve_opened_package,
 )
 from echo_eval.precondition.cache import PreconditionCache
+from echo_eval.precondition.deterministic import match_system_setting
 from echo_eval.runner.progress import (
     finish_batch,
     init_progress,
@@ -454,10 +456,19 @@ def capture_one_case(
         previous_package=previous_package,
         cache=precondition_cache,
     )
-    (run_dir / "precondition.json").write_text(
+    precondition_path = run_dir / "precondition.json"
+    precondition_path.write_text(
         json.dumps(pre_info, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     opened_package = str(pre_info.get("opened_package") or "")
+    scrcpy_args = list(cfg.capture.scrcpy_extra_args or [])
+    recording_volume_settings = []
+    if use_scrcpy and "--no-audio" not in scrcpy_args:
+        for step in pre_info.get("steps", []):
+            if step["source"] in ("deterministic:volume", "deterministic:mute"):
+                setting = match_system_setting(step["text"])
+                if setting is not None:
+                    recording_volume_settings.append((step["text"], setting))
 
     _prog_device(
         case,
@@ -530,8 +541,9 @@ def capture_one_case(
     tail = float(cfg.run.tail_sec)
     wake_wait = max(0.0, float(cfg.run.wake_wait_sec))
     wake_dur_est = sum(recording["duration_sec"] + max(2.0, wake_wait) for recording in wake_recordings)
-    # Allow time for the ADB reads and, in text mode, the broadcast call.
+    # Allow time for ADB state reads, volume setup and text broadcasts.
     buffer_sec = 2.0 + (4.0 if text_mode else 2.0) * len(stimulus_steps)
+    buffer_sec += 2.0 * len(recording_volume_settings)
     duration_sec = max(
         5,
         int(math_ceil(head + wake_dur_est + total_execution + tail + buffer_sec)),
@@ -597,7 +609,7 @@ def capture_one_case(
                 audio_encoder=cfg.capture.scrcpy_audio_encoder,
                 max_size=int(cfg.capture.scrcpy_max_size),
                 video_bit_rate=str(cfg.capture.scrcpy_video_bit_rate),
-                extra_args=list(cfg.capture.scrcpy_extra_args or []),
+                extra_args=scrcpy_args,
                 require_audio=bool(cfg.capture.scrcpy_require_audio),
             )
         except ScrcpyError:
@@ -609,6 +621,25 @@ def capture_one_case(
         time.sleep(head)
 
     try:
+        if recording_volume_settings:
+            # scrcpy's output capture can move the media stream to an output
+            # with its own volume index. Set the same baseline on that output.
+            assert scrcpy_proc is not None and scrcpy_meta is not None
+            wait_scrcpy_started(scrcpy_proc, scrcpy_meta)
+            recording_volume_steps = []
+            pre_info["recording_volume_steps"] = recording_volume_steps
+            try:
+                for text, setting in recording_volume_settings:
+                    try:
+                        commands = setting.apply(adb)
+                    except AdbError as exc:
+                        recording_volume_steps.append({"text": text, "ok": False, "error": str(exc)})
+                        raise AdbError(f"录屏启动后重设「{text}」失败: {exc}") from exc
+                    recording_volume_steps.append({"text": text, "ok": True, "commands": commands})
+            finally:
+                precondition_path.write_text(
+                    json.dumps(pre_info, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
         if wake_enabled:
             wake_dir = run_dir / "wake_check"
             wake_dir.mkdir(parents=True, exist_ok=True)

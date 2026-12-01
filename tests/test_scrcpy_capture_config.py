@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
-from echo_eval.capture.scrcpy_record import build_scrcpy_cmd
+import pytest
+
+from echo_eval.capture import scrcpy_record
+from echo_eval.capture.scrcpy_record import ScrcpyError, ScrcpyRecording, build_scrcpy_cmd, wait_scrcpy_started
 from echo_eval.config import load_config
 from echo_eval.runner.excel_runner import _mos_use_video_deferred
 
@@ -49,3 +53,31 @@ def test_device_example_defaults_scrcpy(tmp_path: Path):
     assert _mos_use_video_deferred(cfg) is False
     cfg.mos.source = "host_mic"
     assert _mos_use_video_deferred(cfg) is False
+
+
+def test_wait_scrcpy_started_requires_nonempty_recording(tmp_path, monkeypatch):
+    output = tmp_path / "capture.mp4"
+    output.touch()
+    meta = ScrcpyRecording(str(output), 1, 0, 10, [])
+    proc = Mock()
+    proc.poll.return_value = None
+    sleep = Mock(side_effect=lambda _: output.write_bytes(b"header"))
+    monkeypatch.setattr(scrcpy_record.time, "sleep", sleep)
+
+    wait_scrcpy_started(proc, meta)
+
+    sleep.assert_called_once()
+
+
+def test_wait_scrcpy_started_fails_when_recording_never_begins(tmp_path):
+    meta = ScrcpyRecording(str(tmp_path / "capture.mp4"), 1, 0, 10, [])
+    proc = Mock()
+    proc.poll.return_value = None
+
+    with pytest.raises(ScrcpyError, match="初始化录屏超时"):
+        wait_scrcpy_started(proc, meta, timeout_sec=0)
+
+    proc.poll.return_value = proc.returncode = 1
+    proc.communicate.return_value = ("", "encoder failed")
+    with pytest.raises(ScrcpyError, match="encoder failed"):
+        wait_scrcpy_started(proc, meta)
