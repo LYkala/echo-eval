@@ -1,83 +1,67 @@
-# echo-eval — 语音助手无线 ADB 自动化评测
+# Echo Eval · S50 秒控测试平台
 
-通过无线 ADB 连接语音助手设备，自动录屏抽帧，并在录制过程中本机播放刺激音频；后续接入 LLM 评判，形成完整自动化测评流水线。
+Echo Eval 在 Windows 笔记本上运行，通过无线 ADB 连接 S50，批量评测语音助手的「可见即可说」功能。平台从 Excel 或 CSV 读取用例，执行预置条件，通过语音外放或 ADB 文字接口下发指令，再对录屏抽帧、评判执行结果并保留证据。
 
-## CLI 和自动化测评的关系
+## 快速启动
 
-| 阶段 | 能力 | 命令 |
-|------|------|------|
-| Phase 0–1 | 环境检查、无线连接、录屏、pull、抽帧 | `doctor` / `connect` / `record` |
-| Phase 2 | 录屏同时本机播放 wav（设备麦克拾音） | `spike` / `record --audio ...` |
-| Phase 3 | 多帧截图 + 预期结果 → VL/Mock 评判 | `judge` |
-| Phase 4 | Excel/CSV → TTS → 录屏 → 评判 → 报告 | `run --excel` |
-| Phase 5 | PC1 Web 控制台（上传/检查/开测/回看） | `cd web && npm run dev` |
+准备 Python 3.9+、Node.js 和 npm、ADB、FFmpeg。需要录制设备内播放的声音时，安装 scrcpy。首次使用时，在项目根目录运行以下 PowerShell 命令。若已有项目虚拟环境，可直接使用它安装依赖。
 
-这些命令是测评的**采集层**；完整 `run` 会复用同一套 `device/`、`capture/`、`stimulus/` 代码。
-
-## 环境准备（Windows 端到端）
-
-安装 Python / Node、ADB、FFmpeg、Python 包、配置与控制台启动，见 **[`docs/SETUP_WINDOWS.md`](docs/SETUP_WINDOWS.md)**。
-
-## 配置
-
-编辑 [`configs/device.yaml`](configs/device.yaml)：
-
-```yaml
-adb:
-  host: "192.168.43.244"
-  port: 5555
-  adb_path: "D:/software/platform-tools/adb.exe"  # 按本机修改
-capture:
-  duration_sec: 15
-  fps: 1
-  ffmpeg_path: ""  # doctor 找不到时填写 where ffmpeg 的路径
-stimulus:
-  enabled: false
-  path: assets/audio/beep_1s.wav
-  play_device: host
-  start_delay_sec: 1.0
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e . openpyxl
+.\start.cmd
 ```
 
-## 使用
+启动后打开 [秒控测试平台](http://127.0.0.1:59371) 或 [使用指南](http://127.0.0.1:59371/guide)。`start.cmd` 优先使用项目的 `.venv`，缺少前端依赖时自动执行 `npm ci`。再次运行脚本会重启本项目在 `59371` 端口上的服务，按 `Ctrl+C` 可停止服务。
 
-```bash
-git checkout main
-git pull origin main
+## 配置设备与模型
 
-# 免安装、零第三方依赖（pip 坏掉也能跑）
-export PYTHONPATH=src
-python -m echo_eval doctor
-python -m echo_eval connect
-python -m echo_eval record
-python -m echo_eval spike --audio assets/audio/beep_1s.wav --seconds 15
+1. 让笔记本和 S50 接入同一局域网，在 S50 开启并授权无线 ADB。在「系统配置 → 设备与评测 → S50 设备连接」填写设备 IP 和端口。需要指定 ADB、FFmpeg 或 scrcpy 的路径时，在相应配置项填写可执行文件路径。
+2. 正式判分时，在「系统配置 → 模型配置」为 `vl_eval` 填写支持图片输入的模型 ID、OpenAI 兼容接口的基础地址和 API Key。联调采集流程可在开测时选择 `mock`。
+3. 打开「环境检查」确认 S50 可连接，录屏工具和本次使用的评判后端可用。
 
-# Phase 3：多帧评判（默认 configs/model.yaml，结构同 TestApp）
-# 先把 TestApp 里的 api_key/base_url/model_id 填进 configs/model.yaml
-python -m echo_eval judge --run-dir artifacts/capture_xxx \
-  --expect "界面出现天气相关结果" --backend vl
+设备配置默认读取 `configs/device.yaml`，再应用网页保存在 `artifacts/web/device-config.json` 中的设置。命令行可通过 `--config` 指定设备配置文件。模型配置可使用 `configs/model.yaml`，网页保存到 `artifacts/web/model-config.json`。环境变量 `VL_EVAL_CONFIG` 可指定优先使用的模型配置文件。初次配置可参考 [设备模板](configs/device.yaml.example) 和 [模型模板](configs/model.yaml.example)。
 
-# 无网关联调
-python -m echo_eval judge --run-dir artifacts/capture_xxx \
-  --expect "界面出现天气相关结果" --backend mock
+## 从数据集到结果
 
-# Phase 4：Excel/CSV 端到端（步骤文本 → SAPI TTS → 录屏 → 评判）
-python -m echo_eval run --excel cases/examples/sample_weather.csv \
-  --case-id demo_weather_001 --backend mock
+1. **上传用例。** 在「数据集」上传 `.xlsx` 或 `.csv`，检查「用例 ID」「文本语料」「预期结果」和「预置条件」。多轮用例每条语料占一行，复用同一用例 ID，每行填写该轮的预期结果，运行时按表内顺序执行。
+2. **准备预置。** 预置条件每行写一条具体命令，例如 `音量调到50%`。支持的系统设置可由 ADB 直接执行。需要回放界面操作的预置可到「预置校准」查看覆盖情况并补做校准。
+3. **选择输入方式。** 在「开始测试」选择语音外放或 S50 文字接口，以及所需的评判项。
+
+   | 输入方式 | 执行方式 | 开测准备 |
+   | --- | --- | --- |
+   | 语音外放 | 笔记本播放语料，S50 收音后执行，可评估 ASR | 在「预合成语音」生成 WAV 并将音色入库，开测时选用该音色。可开启「运行时优先用语音库」，缺失语料会在录屏前合成。启用用例前唤醒时，在「唤醒语音管理」上传真实录音，每次唤醒随机选用一条。 |
+   | S50 文字接口 | ADB 广播直接下发每轮文本，跳过唤醒、语音合成、外放和 ASR | 在「开始测试」勾选「使用 S50 文字接口（ADB）」。适合单独验证文本指令到设备操控的流程。 |
+
+4. **执行评测。** 填写用例编号可执行单条，留空则执行整个数据集。可选开启对支持的 App 尝试点击开屏广告的「跳过」。暂停在当前用例的设备执行结束后生效，继续从下一条用例开始，停止会保留已完成的结果。
+5. **回看结果。** 在「任务管理」查看任务进度，打开用例详情检查录屏、抽帧和判分理由。任务结束后可重跑单条用例或全部失败用例。准备设备前，也可从「开始测试」打开演示任务预览结果。
+
+## 指标与证据
+
+| 指标 | 计算方式 |
+| --- | --- |
+| GUI 成功率 | 提交录屏抽帧、预置条件、逐轮语料和预期结果给视觉模型。音量、亮度和静音优先根据截图判断，截图证据不足时参考该轮执行前后的 ADB 读数。 |
+| ASR 准确率 | 语音外放模式下，从界面识别字幕中提取 S50 的识别结果，与文本语料比较。 |
+| 时延 | 语音播完或 ADB 广播返回后立即读取 S50 系统时间，作为时延起点。终点根据录屏中检测到的画面首变估算。 |
+| MOS | 从 scrcpy 录屏音轨或笔记本麦克风提取设备回复，估算语音流畅度。无有效语音时显示 N/A。 |
+
+上传的数据集和任务日志分别保存在 `artifacts/web/datasets/` 和 `artifacts/web/jobs/`。用例产物默认位于 `artifacts/` 下的各用例目录，包含 `capture.mp4`、`frames/`、`timeline.json`、`evaluation.json` 和 `report.md`。各指标的产物随对应评判项生成。
+
+## 命令行联调
+
+在项目根目录运行。命令使用配置中的设备地址，`run` 示例需要已连接的 S50，并使用模拟判分后端验证执行流程。
+
+```powershell
+.\.venv\Scripts\python.exe -m echo_eval doctor
+.\.venv\Scripts\python.exe -m echo_eval connect
+.\.venv\Scripts\python.exe -m echo_eval record --seconds 10
+.\.venv\Scripts\python.exe -m echo_eval run --excel cases/examples/sample_weather.csv --case-id demo_weather_001 --backend mock
 ```
 
-产物：`artifacts/capture_<时间戳>/`
+## 详细文档
 
-- `capture.mp4`
-- `frames/frame_XXX.jpg`
-- `timeline.json`（含 `play_offset_sec`）
-- `capture_meta.json`
-- `evaluation.json`（`judge` 生成）
-
-## 文档
-
-- [`docs/SETUP_WINDOWS.md`](docs/SETUP_WINDOWS.md) — Windows 端到端环境安装与使用  
-- [`docs/JUDGE.md`](docs/JUDGE.md) — Phase 3 评判  
-- [`docs/PHASE4_RUN.md`](docs/PHASE4_RUN.md) — Phase 4 Excel 编排  
-- [`docs/WEB_CONSOLE.md`](docs/WEB_CONSOLE.md) — PC1 Web 控制台  
-- [`docs/DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md) — 开发计划  
-- [`docs/TESTAPP_JUDGE_MAPPING.md`](docs/TESTAPP_JUDGE_MAPPING.md) — TestAppGUI 评判对照  
+- [Windows 依赖安装](docs/SETUP_WINDOWS.md)
+- [Web 控制台与任务管理](docs/WEB_CONSOLE.md)
+- [Excel/CSV 用例编排](docs/PHASE4_RUN.md)
+- [GUI 评判](docs/JUDGE.md)与 [ASR 评估](docs/ASR_JUDGE.md)
+- [时延与 MOS](docs/LATENCY_MOS.md)及 [用例时间线](docs/CASE_TIMELINE.md)
