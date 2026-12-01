@@ -13,6 +13,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "device.yaml"
+DEVICE_OVERRIDES_PATH = REPO_ROOT / "artifacts" / "web" / "device-config.json"
 
 
 def _parse_scalar(raw: str) -> Any:
@@ -121,6 +122,11 @@ def _load_simple_yaml(text: str) -> dict[str, Any]:
 def _load_config_text(path: Path, text: str) -> Any:
     if path.suffix.lower() == ".json":
         return json.loads(text)
+    if text.lstrip().startswith("{"):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            pass
     try:
         import yaml  # type: ignore
 
@@ -233,6 +239,8 @@ class RunConfig:
     wake_enabled: bool = True
     wake_text: str = "小翼管家"
     wake_wait_sec: float = 3.0
+    skip_launch_ads: bool = False
+    use_text_interface: bool = False
 
 
 @dataclass
@@ -350,6 +358,25 @@ def _as_dict(data: Any) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def read_device_overrides() -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(DEVICE_OVERRIDES_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(raw, dict) or any(not isinstance(fields, dict) for fields in raw.values()):
+        raise ValueError(f"设备配置覆盖文件须按分组存储: {DEVICE_OVERRIDES_PATH}")
+    return raw
+
+
+def merge_device_settings(
+    base: dict[str, Any], changes: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    return {**base, **{
+        section: {**_as_dict(base.get(section)), **fields}
+        for section, fields in changes.items()
+    }}
+
+
 def load_config(path: Path | str | None = None) -> AppConfig:
     cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
     if not cfg_path.is_file():
@@ -358,6 +385,8 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         raise FileNotFoundError(f"未找到配置文件: {cfg_path}.{hint}")
 
     raw = _load_config_text(cfg_path, cfg_path.read_text(encoding="utf-8")) or {}
+    if not path:
+        raw = merge_device_settings(raw, read_device_overrides())
     adb_raw = _as_dict(raw.get("adb"))
     cap_raw = _as_dict(raw.get("capture"))
     stim_raw = _as_dict(raw.get("stimulus"))
@@ -470,6 +499,8 @@ def load_config(path: Path | str | None = None) -> AppConfig:
             ),
         ),
         wake_enabled=wake_enabled,
+        skip_launch_ads=bool(run_raw.get("skip_launch_ads", False)),
+        use_text_interface=bool(run_raw.get("use_text_interface", False)),
         wake_text=str(run_raw.get("wake_text") or "小翼管家").strip() or "小翼管家",
         wake_wait_sec=float(
             run_raw.get("wake_wait_sec")
@@ -677,6 +708,8 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
         "mos_window_sec": float(c.mos.window_sec),
         "mos_input_device": str(c.mos.input_device or ""),
         "wake_enabled": bool(c.run.wake_enabled),
+        "skip_launch_ads": bool(c.run.skip_launch_ads),
+        "use_text_interface": bool(c.run.use_text_interface),
         "wake_text": str(c.run.wake_text or "小翼管家"),
         "wake_wait_sec": float(c.run.wake_wait_sec),
         "tts_backend": str(c.tts.backend or "edge"),
@@ -736,6 +769,10 @@ def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) ->
             cfg.capture.backend = "scrcpy" if backend == "scrcpy_audio" else backend
     if overrides.get("wake_enabled") is not None:
         cfg.run.wake_enabled = bool(overrides["wake_enabled"])
+    if overrides.get("skip_launch_ads") is not None:
+        cfg.run.skip_launch_ads = bool(overrides["skip_launch_ads"])
+    if overrides.get("use_text_interface") is not None:
+        cfg.run.use_text_interface = bool(overrides["use_text_interface"])
     if overrides.get("wake_text") is not None:
         text = str(overrides["wake_text"] or "").strip()
         if text:
@@ -810,6 +847,8 @@ def export_config_dict(cfg: AppConfig) -> dict[str, Any]:
             "judge_async": cfg.run.judge_async,
             "judge_parallel": cfg.run.judge_parallel,
             "wake_enabled": cfg.run.wake_enabled,
+            "skip_launch_ads": cfg.run.skip_launch_ads,
+            "use_text_interface": cfg.run.use_text_interface,
             "wake_text": cfg.run.wake_text,
             "wake_wait_sec": cfg.run.wake_wait_sec,
         },

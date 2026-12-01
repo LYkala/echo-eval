@@ -26,8 +26,7 @@ def _add_config_arg(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "-c",
         "--config",
-        default=str(DEFAULT_CONFIG_PATH),
-        help=f"设备配置文件路径（默认: {DEFAULT_CONFIG_PATH}）",
+        help=f"设备配置文件路径（默认: {DEFAULT_CONFIG_PATH} 加载本地系统配置覆盖值）",
     )
 
 
@@ -50,13 +49,13 @@ def _print_capture_result(result, *, extract: bool) -> None:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"echo-eval {__version__}")
-    cfg_path = Path(args.config)
+    cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG_PATH
     print(f"config: {cfg_path} ({'OK' if cfg_path.is_file() else 'MISSING'})")
 
     problems: list[str] = []
 
     try:
-        cfg = load_config(cfg_path) if cfg_path.is_file() else None
+        cfg = load_config(args.config) if cfg_path.is_file() else None
     except Exception as e:
         cfg = None
         problems.append(f"配置无法加载: {e}")

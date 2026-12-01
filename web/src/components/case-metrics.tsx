@@ -35,6 +35,7 @@ type AsrSummary = {
 
 type LatencySummary = {
   enabled?: boolean;
+  start_event?: string;
   total?: number;
   measured?: number;
   no_action?: number;
@@ -146,8 +147,14 @@ export function CaseMetricsPanels({
       {showLat ? (
         <section className="space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="font-display text-xl font-semibold">端到端时延</h2>
-            <span className="text-xs text-muted-foreground">说完 → 画面首变（忽略底部文字）</span>
+            <h2 className="font-display text-xl font-semibold">
+              {latency.start_event === "text_broadcast_return" ? "文字指令时延" : "端到端时延"}
+            </h2>
+            <span className="text-xs text-muted-foreground">
+              {latency.start_event === "text_broadcast_return"
+                ? "广播返回后读取 S50 时间 → 画面首变"
+                : "说完 → 画面首变（忽略底部文字）"}
+            </span>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <Stat

@@ -521,7 +521,9 @@ def calibrate_dataset(
             if plan is not None:
                 try:
                     used_cmds = list(plan.commands)
-                    if plan.kind == "launch" and plan.package:
+                    if plan.setting is not None:
+                        used_cmds = plan.setting.apply(adb)
+                    elif plan.kind == "launch" and plan.package:
                         used = adb.launch_package(
                             plan.package,
                             prefer_settings_intent=bool(plan.prefer_settings_intent),

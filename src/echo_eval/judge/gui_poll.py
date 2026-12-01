@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -66,6 +67,7 @@ def evaluate_gui_poll_images(
     *,
     progress_cb: ProgressCb | None = None,
     model_cfg: dict[str, Any] | None = None,
+    case_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     E1: main VL call + JSON parse + local normalize/placeholder rules.
@@ -88,10 +90,24 @@ def evaluate_gui_poll_images(
 
     names = [os.path.basename(p) for p in selected]
     numbered = "\n".join(f"  图{i}: {n}" for i, n in enumerate(names, 1))
+    context_block = ""
+    if case_context is not None:
+        context_block = f"""
+用例上下文和设备实测值的使用规则：
+- precondition_steps 是正式语料执行前的预置步骤，供理解初始场景。steps 按执行顺序列出每条语料及其轮次和预期。把每条预期与对应轮次的语料、画面和设备实测值对照。同一轮次有多条语料时，结合该轮完整执行过程判断。
+- case_device_state 是整条用例的前后实测值，分别在预置完成后、第一条指令下发前，以及最后一条指令执行并等待结束后采集。每轮的 device_state 提供该条指令单独的前后实测值。
+- 判定顺序：对每条音量、亮度或静音预期，先查看该轮截图中的滑块、档位、百分比或静音状态。截图足以确认成功或失败时，以截图为准，即使设备读数不一致。滑块出现本身、画面整体明暗变化或无法辨认音频流的图标，不能证明具体设置已达到预期。
+- 仅当截图缺失或无法判断某项预期时，才用对应轮次的设备前后读数。未指定音频流的「音量」使用 system_volume（Android STREAM_SYSTEM），明确指定媒体或其他音频流时使用 media_volume 或 other_audio_streams 中对应的读数。screen_brightness 表示系统亮度设置。
+- 使用读数时，绝对百分比按取值范围换算并考虑档位取整；相对变化及保持不变须比较对应操作前后的读数。整条用例的预期可使用 case_device_state。null 表示未知，预置目标或语料中的数值不代表实测结果。两种证据都不足时判 failed。
+- 在 reason 中说明使用的是截图还是设备读数。用截图判定时引用可辨认的控件或数值；回退到读数时说明截图缺少什么证据，并列出对应轮次和前后读数。evidence 只引用实际支持结论的截图，没有相关截图时可用空数组。
+
+用例上下文和设备实测值（JSON）：
+{json.dumps(case_context, ensure_ascii=False, indent=2)}
+"""
     prompt = f"""
 你是一个严格的 GUI 任务评判员。下面按时间顺序给出任务执行过程中的 gui_poll 截图
 （共提供 {len(selected)} 张，标记为 图1…图{len(selected)}；若有抽样会保留首尾与中间关键帧）。
-请结合**全部**截图，对照 exceptions 判断任务是否达成预期。
+请先查看**全部**截图，对照 exceptions 逐条判断。音量、亮度和静音仅在截图证据不足时参考设备读数。
 默认从严：不确定、证据不足、只完成一半流程时，一律判 failed。
 
 重要（证据图必须与画面一致）：
@@ -137,6 +153,7 @@ def evaluate_gui_poll_images(
 
 本批送入模型的截图对照表（图序号 = 下列顺序，必须按此引用文件名）：
 {numbered}
+{context_block}
 
 期望内容（exceptions）：
 {exceptions}

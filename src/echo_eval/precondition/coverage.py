@@ -105,7 +105,7 @@ def build_coverage_report(
             plan = plan_deterministic_step(text, packages=packages)
             deterministic = plan is not None
             entry = cache.get(key)
-            cached_status = entry.status if entry else "untested"
+            cached_status = entry.status if entry and not (plan and plan.setting) else "untested"
             has_commands = bool(entry and entry.adb_commands)
             status, ready, reason = _effective_status(
                 cached_status,

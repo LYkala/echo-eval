@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { spawnSync } from "child_process";
+import { randomUUID } from "node:crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -27,12 +28,13 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "preview 目前仅支持 edge" }, { status: 400 });
   }
 
-  const tmp = path.join(os.tmpdir(), `echo_eval_tts_preview_${Date.now()}.wav`);
+  const tmp = path.join(os.tmpdir(), `echo_eval_tts_preview_${randomUUID()}.wav`);
   const code =
     "from echo_eval.stimulus.tts import synthesize_edge\n" +
+    "from echo_eval.config import load_config\n" +
     "import json, sys\n" +
     "text, voice, out = sys.argv[1], sys.argv[2], sys.argv[3]\n" +
-    "r = synthesize_edge(text, out, voice=voice)\n" +
+    "r = synthesize_edge(text, out, voice=voice, ffmpeg_path=load_config().capture.ffmpeg_path)\n" +
     "print(json.dumps({'path': r.path, 'duration_sec': r.duration_sec, 'voice': r.voice}, ensure_ascii=False))";
 
   const r = spawnSync(pythonBin(), ["-c", code, text, voice, tmp], {
@@ -48,7 +50,7 @@ export async function POST(req: Request) {
       /* ignore */
     }
     return NextResponse.json(
-      { error: (r.stderr || r.stdout || `python exit ${r.status}`).trim() },
+      { error: (r.error?.message || r.stderr || r.stdout || `python exit ${r.status}`).trim() },
       { status: 500 }
     );
   }

@@ -22,6 +22,9 @@ const NAV: NavItem[] = [
   },
   { href: "/run", label: "开始测试" },
   { href: "/runs", label: "任务管理" },
+  { href: "/wake-audio", label: "唤醒语音管理" },
+  { href: "/system-config", label: "系统配置" },
+  { href: "/guide", label: "使用指南" },
 ];
 
 function isActive(pathname: string, href: string): boolean {

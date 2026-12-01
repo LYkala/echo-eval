@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { BUILTIN_DATASET_ID, BUILTIN_V012_ID, getDataset } from "@/lib/datasets";
 import { createAndStartJob, ensureDemoJob, listJobs, readJob } from "@/lib/jobs";
 import { runEnvCheck } from "@/lib/env-check";
-import { sanitizeOverrides, type RunParamOverrides } from "@/lib/run-params";
+import { readRunParamDefaults, sanitizeOverrides, type RunParamOverrides } from "@/lib/run-params";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -41,7 +41,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "数据集不存在" }, { status: 404 });
   }
 
-  const env = runEnvCheck();
+  const params = sanitizeOverrides(body.params);
+  params.use_text_interface ??= readRunParamDefaults().use_text_interface;
+  const env = runEnvCheck(params.use_text_interface);
   const backend = body.backend || "auto";
 
   // If environment not ready, only allow mock demo
@@ -65,7 +67,7 @@ export async function POST(req: Request) {
       datasetId,
       caseId: body.caseId || null,
       backend,
-      params: sanitizeOverrides(body.params),
+      params,
     });
     return NextResponse.json(job);
   } catch (e) {

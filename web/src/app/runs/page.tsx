@@ -10,6 +10,7 @@ export default function RunsPage() {
     datasetName: j.datasetName,
     backend: j.backend,
     status: j.status,
+    pauseState: j.pauseState,
     demo: j.demo,
     passed: j.passed,
     failed: j.failed,

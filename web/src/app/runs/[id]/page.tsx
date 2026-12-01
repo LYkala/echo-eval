@@ -5,6 +5,7 @@ import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import { Badge } from "@/components/ui/badge";
 import { MetricsChips } from "@/components/case-metrics";
 import { RunRerunControls } from "@/components/run-rerun-controls";
+import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 
 export const dynamic = "force-dynamic";
 
@@ -108,18 +109,16 @@ export default async function RunDetailPage({ params }: { params: Promise<{ id: 
           <p className="mt-1 text-sm text-muted-foreground">
             {job.datasetName} · backend={job.backend}
             {job.caseId ? ` · case=${job.caseId}` : " · 全表"}
-            {job.status === "cancelled" ? " · 已取消（保留已完成用例）" : ""}
+            {job.status === "cancelled" ? " · 已停止（保留已完成用例）" : ""}
           </p>
         </div>
         <div className="flex flex-col items-end gap-2">
-          {job.status === "passed" ? (
-            <Badge variant="pass">PASS</Badge>
-          ) : job.status === "failed" ? (
-            <Badge variant="fail">FAIL</Badge>
-          ) : job.status === "cancelled" ? (
-            <Badge variant="secondary">已取消</Badge>
-          ) : (
-            <Badge variant="secondary">{job.status}</Badge>
+          <RunStatusBadge status={job.status} pauseState={job.pauseState} />
+          {running && !job.demo && (
+            <RunTaskControls
+              job={{ id: job.id, pauseState: job.pauseState, pauseSupported: job.pauseSupported }}
+              phase={job.progress?.phase}
+            />
           )}
           {canRerunJob ? (
             <RunRerunControls

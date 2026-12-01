@@ -380,7 +380,7 @@ def synthesize_with_library(
     library_dir: str = "",
 ) -> TtsResult:
     """
-    Runtime path: prefer on-disk TTS library; on miss use system SAPI (Windows).
+    Runtime path: prefer on-disk TTS library; on miss use the requested backend.
 
     Prebuild fills the library (often via edge). Live runs avoid network when possible.
     """
@@ -419,20 +419,9 @@ def synthesize_with_library(
             return result
         print(
             f"[echo-eval][warn] TTS library miss case={case_id} step={step_index} "
-            f"profile={profile}；使用本机 SAPI",
+            f"profile={profile}；按所选音色合成",
             flush=True,
         )
-        if sys.platform.startswith("win"):
-            result = synthesize_sapi(text, out_path, voice="", rate=rate)
-            return TtsResult(
-                path=result.path,
-                backend="library_miss_sapi",
-                text=text,
-                duration_sec=result.duration_sec,
-                voice=result.voice or "sapi_default",
-            )
-        # Non-Windows: fall through to normal synthesize (edge/beep).
-
     return synthesize(
         text,
         out_path,

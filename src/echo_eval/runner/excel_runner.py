@@ -36,6 +36,8 @@ from echo_eval.config import (
     load_packages_map,
 )
 from echo_eval.device.adb import AdbClient, AdbError
+from echo_eval.device.launch_ads import LAUNCH_AD_WINDOW_SEC, launch_package_from_utterance, skip_launch_ad
+from echo_eval.device.system_controls import read_system_snapshot
 from echo_eval.judge.asr import judge_asr_utterance
 from echo_eval.judge.mos import judge_mos_utterance
 from echo_eval.judge.service import JudgeError, judge_images
@@ -53,9 +55,11 @@ from echo_eval.runner.progress import (
     init_progress,
     set_batch_phase,
     update_case,
+    wait_if_paused,
 )
 from echo_eval.stimulus.audio import play_audio_file
 from echo_eval.stimulus.tts import synthesize_with_library, wav_duration_sec
+from echo_eval.stimulus.wake_audio import require_wake_audio, select_wake_audio
 
 JudgeBackend = Literal["auto", "vl", "mock"]
 
@@ -160,6 +164,7 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
         "",
         f"- passed (GUI成功率): `{payload.get('passed')}`",
         f"- backend: `{payload.get('judge_backend')}`",
+        f"- 指令输入：{'ADB 文字接口' if payload.get('input_mode') == 'text' else '语音外放'}",
         f"- run_dir: `{payload.get('run_dir')}`",
         "",
         "## 测试步骤",
@@ -207,10 +212,15 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
 
     lat = payload.get("latency") or {}
     if lat:
+        latency_heading = (
+            "## 文字指令时延（接口返回后读取 S50 时间 → 画面首变）"
+            if lat.get("start_event") == "text_broadcast_return"
+            else "## 端到端时延（离线：说完→画面首变，忽略底部文字）"
+        )
         lines.extend(
             [
                 "",
-                "## 端到端时延（离线：说完→画面首变，忽略底部文字）",
+                latency_heading,
                 "",
                 f"- mode: `{lat.get('mode') or 'offline_video'}`",
                 f"- utterances: `{lat.get('total')}`",
@@ -386,6 +396,13 @@ def capture_one_case(
     run_dir.mkdir(parents=True, exist_ok=True)
     steps_dir = run_dir / "steps"
     steps_dir.mkdir(parents=True, exist_ok=True)
+    text_mode = cfg.run.use_text_interface
+    input_mode = "text" if text_mode else "voice"
+    asr_enabled = cfg.asr.enabled and not text_mode
+    wake_enabled = cfg.run.wake_enabled and not text_mode
+    wake_recordings = [
+        select_wake_audio(steps_dir / f"wake_{attempt}.wav") for attempt in (1, 2)
+    ] if wake_enabled else []
 
     case_payload = {
         "case_id": case.case_id,
@@ -393,6 +410,7 @@ def capture_one_case(
         "description": case.description,
         "case_type": case.case_type,
         "object": case.object_name,
+        "input_mode": input_mode,
         "scene": case.scene,
         "priority": case.priority,
         "precondition_steps": list(case.precondition_steps),
@@ -446,54 +464,77 @@ def capture_one_case(
         index=case_index,
         total=case_total,
         device_status="running",
-        device_label=f"合成语音（{case_index}/{case_total}）",
+        device_label=f"{'准备文字指令' if text_mode else '合成语音'}（{case_index}/{case_total}）",
         status="running",
     )
-    tts_meta: list[dict[str, Any]] = []
-    total_play = 0.0
+    stimulus_steps: list[dict[str, Any]] = []
+    total_execution = 0.0
+    launch_packages = {}
+    if cfg.run.skip_launch_ads:
+        packages_path = cfg.precondition.resolved_packages_path()
+        launch_packages = {**load_object_packages(packages_path), **load_packages_map(packages_path)}
+    round_expectations = {round_.round_index: round_.expected.strip() for round_ in case.rounds}
+    case_expectations = case.exceptions()
     for i, step in enumerate(case.steps, 1):
-        wav_path = steps_dir / f"step_{i:02d}.wav"
-        tts = synthesize_with_library(
-            step.text,
-            wav_path,
-            backend=cfg.tts.backend,
-            voice=cfg.tts.voice,
-            rate=cfg.tts.rate,
-            case_id=case.case_id,
-            step_index=i,
-            ffmpeg_path=cfg.capture.ffmpeg_path,
-            fallback_sapi=bool(cfg.tts.fallback_sapi),
-            prefer_library=bool(cfg.tts.prefer_library),
-            library_dir=str(cfg.tts.library_dir or ""),
-        )
-        dur = tts.duration_sec or wav_duration_sec(Path(tts.path))
-        # 现场仅 ASR 短采图 + MOS 麦；时延改离线，不拉长录屏
-        post = float(step.wait_sec)
-        if cfg.asr.enabled:
+        audio_meta = {}
+        duration = 0.0
+        if not text_mode:
+            tts = synthesize_with_library(
+                step.text,
+                steps_dir / f"step_{i:02d}.wav",
+                backend=cfg.tts.backend,
+                voice=cfg.tts.voice,
+                rate=cfg.tts.rate,
+                case_id=case.case_id,
+                step_index=i,
+                ffmpeg_path=cfg.capture.ffmpeg_path,
+                fallback_sapi=bool(cfg.tts.fallback_sapi),
+                prefer_library=bool(cfg.tts.prefer_library),
+                library_dir=str(cfg.tts.library_dir or ""),
+            )
+            duration = tts.duration_sec or wav_duration_sec(Path(tts.path))
+            audio_meta = {"wav": tts.path, "backend": tts.backend, "duration_sec": duration}
+        wait_sec = float(step.wait_sec)
+        if text_mode and cfg.latency.enabled:
+            # Leave a full observation window before dispatching the next command.
+            wait_sec = max(wait_sec, float(cfg.latency.window_sec))
+        post = wait_sec
+        if asr_enabled:
             post = max(post, float(cfg.asr.window_sec))
         if cfg.mos.enabled:
             post = max(post, float(cfg.mos.window_sec))
-        total_play += dur + post
-        tts_meta.append(
+        launch_package = launch_package_from_utterance(step.text, launch_packages)
+        if launch_package:
+            next_step = case.steps[i] if i < len(case.steps) else None
+            if next_step is not None and "跳过" in next_step.text:
+                launch_package = ""  # Leave the control available for the next test utterance.
+            else:
+                post = max(post, LAUNCH_AD_WINDOW_SEC)
+        total_execution += duration + post
+        stimulus_steps.append(
             {
                 "index": i,
                 "text": step.text,
-                "wait_sec": step.wait_sec,
-                "wav": tts.path,
-                "backend": tts.backend,
-                "duration_sec": dur,
+                "round_index": step.round_index,
+                "expected": round_expectations.get(
+                    step.round_index,
+                    case_expectations[i - 1] if len(case_expectations) == len(case.steps) else "",
+                ),
+                "launch_package": launch_package,
+                "wait_sec": wait_sec,
+                **audio_meta,
             }
         )
 
     head = float(cfg.run.head_delay_sec)
     tail = float(cfg.run.tail_sec)
-    wake_enabled = bool(cfg.run.wake_enabled) and bool(str(cfg.run.wake_text or "").strip())
     wake_wait = max(0.0, float(cfg.run.wake_wait_sec))
-    wake_dur_est = 2.0 if wake_enabled else 0.0
-    buffer_sec = 2.0
+    wake_dur_est = sum(recording["duration_sec"] + max(2.0, wake_wait) for recording in wake_recordings)
+    # Allow time for the ADB reads and, in text mode, the broadcast call.
+    buffer_sec = 2.0 + (4.0 if text_mode else 2.0) * len(stimulus_steps)
     duration_sec = max(
         5,
-        int(math_ceil(head + wake_dur_est + wake_wait + total_play + tail + buffer_sec)),
+        int(math_ceil(head + wake_dur_est + total_execution + tail + buffer_sec)),
     )
 
     remote_dir = cfg.capture.remote_dir.rstrip("/")
@@ -507,7 +548,8 @@ def capture_one_case(
         adb.rm_remote(remote_on_device)
 
     timeline: dict[str, Any] = {
-        "record_started_at": None,
+        "clock_source": "s50_adb",
+        "input_mode": input_mode,
         "head_delay_sec": head,
         "tail_sec": tail,
         "planned_duration_sec": duration_sec,
@@ -517,24 +559,32 @@ def capture_one_case(
         "steps": [],
     }
 
-    started = datetime.now(timezone.utc).isoformat()
-    timeline["record_started_at"] = started
-    t0 = time.time()
+    recording_label = "录屏+文字指令" if text_mode else "录屏+播报"
     _prog_device(
         case,
         index=case_index,
         total=case_total,
         device_status="running",
-        device_label=(
-            f"录屏+播报（scrcpy）（{case_index}/{case_total}）"
-            if use_scrcpy
-            else f"录屏+播报（{case_index}/{case_total}）"
-        ),
+        device_label=f"{recording_label}{'（scrcpy）' if use_scrcpy else ''}（{case_index}/{case_total}）",
         status="running",
     )
     scrcpy_proc = None
     scrcpy_meta = None
     proc = None
+
+    recording_reference = adb.device_system_time()
+    last_device_time = recording_reference
+    timeline["record_started_at"] = recording_reference.isoformat()
+
+    def sample_device_time() -> tuple[str, float]:
+        nonlocal last_device_time
+        observed = adb.device_system_time()
+        if observed < last_device_time:
+            raise AdbError("设备系统时间回拨，无法对齐指令与录屏")
+        last_device_time = observed
+        return observed.isoformat(), round((observed - recording_reference).total_seconds(), 3)
+
+    recording_timer = time.monotonic()
     if use_scrcpy:
         try:
             scrcpy_proc, scrcpy_meta = start_scrcpy_record(
@@ -562,25 +612,11 @@ def capture_one_case(
         if wake_enabled:
             wake_dir = run_dir / "wake_check"
             wake_dir.mkdir(parents=True, exist_ok=True)
-            wake_wav = steps_dir / "wake.wav"
-            wake_tts = synthesize_with_library(
-                str(cfg.run.wake_text),
-                wake_wav,
-                backend=cfg.tts.backend,
-                voice=cfg.tts.voice,
-                rate=cfg.tts.rate,
-                case_id="_wake_",
-                step_index=0,
-                ffmpeg_path=cfg.capture.ffmpeg_path,
-                fallback_sapi=bool(cfg.tts.fallback_sapi),
-                prefer_library=bool(cfg.tts.prefer_library),
-                library_dir=str(cfg.tts.library_dir or ""),
-            )
             # At most 2 attempts: initial + one retry on model-declared failure.
-            max_wake_attempts = 2
+            max_wake_attempts = len(wake_recordings)
             wake_ok = False
             wake_judge_backend = "mock" if judge_backend == "mock" else "vl"
-            for attempt in range(1, max_wake_attempts + 1):
+            for attempt, recording in enumerate(wake_recordings, 1):
                 _prog_device(
                     case,
                     index=case_index,
@@ -597,10 +633,9 @@ def capture_one_case(
                     adb.screencap_png(before)
                 except AdbError as e:
                     print(f"[echo-eval][warn] wake before screencap: {e}", flush=True)
-                wake_play_started = datetime.now(timezone.utc).isoformat()
-                wake_offset = round(time.time() - t0, 3)
-                play_audio_file(wake_tts.path, ffmpeg_path=cfg.capture.ffmpeg_path)
-                wake_play_ended = datetime.now(timezone.utc).isoformat()
+                wake_play_started, wake_offset = sample_device_time()
+                play_audio_file(recording["path"], ffmpeg_path=cfg.capture.ffmpeg_path)
+                wake_play_ended, wake_end_offset = sample_device_time()
                 observe = max(1.5, min(wake_wait, 4.0)) if wake_wait > 0 else 2.0
                 after_paths: list[str] = []
                 # 2 frames in observe window
@@ -630,13 +665,15 @@ def capture_one_case(
                 timeline["wake"] = {
                     "text": str(cfg.run.wake_text),
                     "wait_sec": wake_wait,
-                    "wav": wake_tts.path,
-                    "backend": wake_tts.backend,
-                    "duration_sec": wake_tts.duration_sec
-                    or wav_duration_sec(Path(wake_tts.path)),
+                    "wav": recording["path"],
+                    "backend": "recording",
+                    "recording_name": recording["name"],
+                    "recording_id": recording["id"],
+                    "duration_sec": recording["duration_sec"],
                     "play_started_at": wake_play_started,
                     "play_ended_at": wake_play_ended,
                     "play_offset_sec": wake_offset,
+                    "play_end_offset_sec": wake_end_offset,
                     "judged": True,
                     "attempt": attempt,
                     "max_attempts": max_wake_attempts,
@@ -668,20 +705,36 @@ def capture_one_case(
                     str((timeline.get("wake") or {}).get("reason") or "唤醒失败")
                 )
 
-        for step_i, item in enumerate(tts_meta, 1):
+        for step_i, item in enumerate(stimulus_steps, 1):
             _prog_device(
                 case,
                 index=case_index,
                 total=case_total,
                 device_status="running",
-                device_label=f"播放第 {step_i}/{len(tts_meta)} 句（{case_index}/{case_total}）",
+                device_label=f"{'下发' if text_mode else '播放'}第 {step_i}/{len(stimulus_steps)} 句（{case_index}/{case_total}）",
                 status="running",
             )
-            play_started = datetime.now(timezone.utc).isoformat()
-            play_offset = round(time.time() - t0, 3)
-            play_audio_file(item["wav"], ffmpeg_path=cfg.capture.ffmpeg_path)
-            play_ended = datetime.now(timezone.utc).isoformat()
-            play_end_offset = round(time.time() - t0, 3)
+            before_controls = read_system_snapshot(adb)
+            started_at, start_offset = sample_device_time()
+            if text_mode:
+                adb.send_sec_control_text(item["text"])
+            else:
+                play_audio_file(item["wav"], ffmpeg_path=cfg.capture.ffmpeg_path)
+            ended_at, end_offset = sample_device_time()
+            if text_mode:
+                timing = {
+                    "broadcast_started_at": started_at,
+                    "broadcast_start_offset_sec": start_offset,
+                    "latency_started_at": ended_at,
+                    "latency_start_offset_sec": end_offset,
+                }
+            else:
+                timing = {
+                    "play_started_at": started_at,
+                    "play_offset_sec": start_offset,
+                    "play_ended_at": ended_at,
+                    "play_end_offset_sec": end_offset,
+                }
 
             mos_info: dict[str, Any] = {"enabled": bool(cfg.mos.enabled)}
             mic_proc = None
@@ -717,13 +770,18 @@ def capture_one_case(
             # ASR: live 现场截屏；offline 等视频就绪后抽帧；时延始终离线
             asr_mode = str(cfg.asr.capture_mode or "offline").strip().lower()
             post_info: dict[str, Any] = {
-                "asr_enabled": bool(cfg.asr.enabled),
+                "asr_enabled": asr_enabled,
                 "asr_capture_mode": asr_mode,
                 "latency_enabled": bool(cfg.latency.enabled),
                 "latency_mode": "offline_after_pull",
             }
             post_elapsed = 0.0
-            do_live_asr = bool(cfg.asr.enabled) and asr_mode in ("live", "hybrid")
+            launch_ad = None
+            if item["launch_package"]:
+                ad_started = time.monotonic()
+                launch_ad = skip_launch_ad(adb, item["launch_package"])
+                post_elapsed = time.monotonic() - ad_started
+            do_live_asr = asr_enabled and asr_mode in ("live", "hybrid")
             if do_live_asr:
                 _prog_device(
                     case,
@@ -731,7 +789,7 @@ def capture_one_case(
                     total=case_total,
                     device_status="running",
                     device_label=(
-                        f"ASR 采图 第 {step_i}/{len(tts_meta)} 句"
+                        f"ASR 采图 第 {step_i}/{len(stimulus_steps)} 句"
                         f"（{case_index}/{case_total}）"
                     ),
                     status="running",
@@ -745,13 +803,13 @@ def capture_one_case(
                     step_index=step_i,
                 )
                 post_info.update(post_speech_meta(poll))
-                post_elapsed = float(poll.elapsed_sec or 0.0)
-            elif cfg.asr.enabled and asr_mode == "offline":
+                post_elapsed += float(poll.elapsed_sec or 0.0)
+            elif asr_enabled and asr_mode == "offline":
                 # Keep wall time so on-screen transcript can appear in the recording.
-                need = float(cfg.asr.window_sec)
+                need = max(0, float(cfg.asr.window_sec) - post_elapsed)
                 if need > 0:
                     time.sleep(need)
-                post_elapsed = need
+                post_elapsed += need
                 post_info["asr"] = {
                     "enabled": True,
                     "mode": "offline_pending",
@@ -773,12 +831,16 @@ def capture_one_case(
                 mos_elapsed = float(cfg.mos.window_sec)
 
             wait_sec = float(item["wait_sec"])
+            if item["launch_package"]:
+                wait_sec = max(wait_sec, LAUNCH_AD_WINDOW_SEC)
             remain_wait = max(0.0, wait_sec - max(post_elapsed, mos_elapsed))
             if remain_wait > 0:
                 time.sleep(remain_wait)
 
-            asr_poll = post_info.get("asr") or {"enabled": bool(cfg.asr.enabled)}
-            if cfg.asr.enabled:
+            after_controls = read_system_snapshot(adb)
+
+            asr_poll = post_info.get("asr") or {"enabled": asr_enabled}
+            if asr_enabled:
                 # normalize paths key for judge (compat with P1 field name)
                 asr_poll = {
                     "enabled": True,
@@ -790,13 +852,12 @@ def capture_one_case(
             timeline["steps"].append(
                 {
                     **item,
-                    "play_started_at": play_started,
-                    "play_offset_sec": play_offset,
-                    "play_ended_at": play_ended,
-                    "play_end_offset_sec": play_end_offset,
+                    **timing,
                     "asr_poll": asr_poll,
                     "post_speech": post_info,
                     "mos_record": mos_info,
+                    "device_state": {"before": before_controls, "after": after_controls},
+                    "launch_ad": launch_ad,
                     "latency": {
                         "status": "pending_offline" if cfg.latency.enabled else "skipped",
                         "mode": "offline_video",
@@ -804,7 +865,7 @@ def capture_one_case(
                 }
             )
         if tail > 0:
-            elapsed = time.time() - t0
+            elapsed = time.monotonic() - recording_timer
             remain = duration_sec - elapsed
             time.sleep(max(0.0, min(tail, remain)))
         if use_scrcpy:
@@ -913,7 +974,7 @@ def capture_one_case(
                 step["mos_record"] = rec
                 continue
             try:
-                start = float(step.get("play_end_offset_sec") or 0.0)
+                start = float(step.get("latency_start_offset_sec", step.get("play_end_offset_sec")) or 0.0)
                 extract_wav_segment(
                     local_video,
                     mos_wav,
@@ -946,7 +1007,7 @@ def capture_one_case(
 
     # Offline / hybrid ASR: sample frames from capture.mp4 after recording.
     asr_mode_final = str(cfg.asr.capture_mode or "offline").strip().lower()
-    if cfg.asr.enabled and asr_mode_final in ("offline", "hybrid") and local_video.is_file():
+    if asr_enabled and asr_mode_final in ("offline", "hybrid") and local_video.is_file():
         asr_dir = run_dir / "asr_frames"
         for step in timeline.get("steps") or []:
             if not isinstance(step, dict):
@@ -1025,7 +1086,7 @@ def capture_one_case(
         run_dir=run_dir,
         local_video=local_video,
         timeline=timeline,
-        tts_meta=tts_meta,
+        tts_meta=[] if text_mode else stimulus_steps,
         home_after_pull=home_after_pull,
         extract_frames_flag=extract_frames_flag,
         opened_package=opened_package,
@@ -1042,6 +1103,9 @@ def judge_one_capture(
     """Background: extract frames + VL/mock judge + report. Failures become error results."""
     case = cap.case
     idx = cap.case_index
+    input_mode = cap.timeline.get("input_mode", "voice")
+    text_mode = input_mode == "text"
+    asr_enabled = cfg.asr.enabled and not text_mode
     try:
         _prog_judge(
             case,
@@ -1072,23 +1136,39 @@ def judge_one_capture(
             judge_label="VL/mock 评判中",
             status="running",
         )
+        steps = cap.timeline.get("steps", [])
+        case_context = {
+            "input_mode": input_mode,
+            "precondition_steps": case.precondition_steps,
+            "case_device_state": {
+                "before": (steps[0].get("device_state") or {}).get("before") if steps else None,
+                "after": (steps[-1].get("device_state") or {}).get("after") if steps else None,
+            },
+            "steps": [
+                {
+                    "step_index": step["index"],
+                    "round_index": step["round_index"],
+                    "utterance": step["text"],
+                    "expected": step["expected"],
+                    "device_state": step.get("device_state"),
+                }
+                for step in steps
+            ],
+        }
         evaluation = judge_images(
-            exceptions=expects,
-            run_dir=cap.run_dir,
-            backend=judge_backend,
-            write=True,
+            exceptions=expects, run_dir=cap.run_dir, backend=judge_backend, case_context=case_context
         )
         passed = evaluation.get("passed")
 
         asr_summary: dict[str, Any] = {
-            "enabled": bool(cfg.asr.enabled),
+            "enabled": asr_enabled,
             "total": 0,
             "passed": 0,
             "failed": 0,
             "accuracy": None,
             "utterances": [],
         }
-        if cfg.asr.enabled:
+        if asr_enabled:
             _prog_judge(
                 case,
                 index=idx,
@@ -1159,6 +1239,7 @@ def judge_one_capture(
         latency_summary: dict[str, Any] = {
             "enabled": bool(cfg.latency.enabled),
             "mode": "offline_video",
+            "start_event": "text_broadcast_return" if text_mode else "voice_playback_end",
             "total": 0,
             "measured": 0,
             "no_action": 0,
@@ -1179,14 +1260,14 @@ def judge_one_capture(
             for step in step_rows:
                 if not isinstance(step, dict):
                     continue
-                play_end = step.get("play_end_offset_sec")
-                play_start = step.get("play_offset_sec")
+                start_offset = step.get("latency_start_offset_sec" if text_mode else "play_end_offset_sec")
+                baseline_offset = step.get("broadcast_start_offset_sec" if text_mode else "play_offset_sec")
                 try:
                     lat = measure_latency_offline(
                         cap.local_video,
-                        play_end_offset_sec=float(play_end if play_end is not None else 0.0),
+                        play_end_offset_sec=float(start_offset if start_offset is not None else 0.0),
                         play_start_offset_sec=(
-                            float(play_start) if play_start is not None else None
+                            float(baseline_offset) if baseline_offset is not None else None
                         ),
                         latency=cfg.latency,
                         out_dir=lat_dir,
@@ -1203,6 +1284,9 @@ def judge_one_capture(
                         "mode": "offline_video",
                         "error": str(e),
                     }
+                if text_mode:
+                    lat.pop("play_end_offset_sec", None)
+                    lat["latency_start_offset_sec"] = start_offset
                 step["latency"] = lat
                 status = str(lat.get("status") or "no_action")
                 sec = lat.get("latency_sec")
@@ -1217,6 +1301,7 @@ def judge_one_capture(
                         "index": step.get("index"),
                         "status": status,
                         "latency_sec": sec,
+                        "start_offset_sec": start_offset,
                         "action_frame": lat.get("action_frame") or "",
                         "action_offset_sec": lat.get("action_offset_sec"),
                         "mode": lat.get("mode") or "offline_video",
@@ -1306,6 +1391,7 @@ def judge_one_capture(
         report_path = cap.run_dir / "report.md"
         payload = {
             "passed": passed,
+            "input_mode": input_mode,
             "judge_backend": evaluation.get("backend"),
             "run_dir": str(cap.run_dir),
             "evaluation": evaluation,
@@ -1328,11 +1414,12 @@ def judge_one_capture(
         final_status = (
             "passed" if passed is True else ("failed" if passed is False else "error")
         )
+        review = "评判未返回有效结果" if passed is None else ""
         _prog_judge(
             case,
             index=idx,
             judge_status=final_status,
-            judge_label="评判完成",
+            judge_label=review or "评判完成",
             status=final_status,
             run_dir=cap.run_dir,
         )
@@ -1341,6 +1428,7 @@ def judge_one_capture(
             name=case.name,
             passed=passed if isinstance(passed, bool) else None,
             run_dir=str(cap.run_dir),
+            error=review,
             evaluation_path=str(evaluation.get("evaluation_path") or ""),
             report_path=str(report_path),
         )
@@ -1358,6 +1446,7 @@ def judge_one_capture(
         report_path = cap.run_dir / "report.md"
         payload = {
             "passed": None,
+            "input_mode": input_mode,
             "run_dir": str(cap.run_dir),
             "error": err,
             "tts": cap.tts_meta,
@@ -1475,8 +1564,11 @@ def run_excel(
     extract_frames_flag: bool = True,
 ) -> BatchSummary:
     cfg = load_config(config_path) if config_path else load_config()
+    if cfg.run.wake_enabled and not cfg.run.use_text_interface:
+        require_wake_audio()
     print(
         f"[echo-eval] run_excel return_home_after_case={cfg.run.return_home_after_case} "
+        f"input_mode={'text' if cfg.run.use_text_interface else 'voice'} "
         f"return_home_wait_sec={cfg.run.return_home_wait_sec} "
         f"judge_async={cfg.run.judge_async} judge_parallel={cfg.run.judge_parallel} "
         f"precondition.enabled={cfg.precondition.enabled} "
@@ -1539,6 +1631,7 @@ def run_excel(
 
     if not async_mode:
         for idx, case in enumerate(cases, 1):
+            wait_if_paused()
             if case.case_id in skip_ids:
                 reason = skip_reasons.get(
                     case.case_id, f"预置条件未就绪，跳过用例 {case.case_id}"
@@ -1612,6 +1705,7 @@ def run_excel(
         results_by_index: dict[int, RunResult] = {}
         with ThreadPoolExecutor(max_workers=workers) as pool:
             for idx, case in enumerate(cases, 1):
+                wait_if_paused()
                 if case.case_id in skip_ids:
                     reason = skip_reasons.get(
                         case.case_id, f"预置条件未就绪，跳过用例 {case.case_id}"

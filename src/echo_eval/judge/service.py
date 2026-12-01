@@ -66,6 +66,7 @@ def judge_images(
     images: list[str] | None = None,
     backend: Backend = "auto",
     write: bool = True,
+    case_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     expects = normalize_exceptions(exceptions)
     paths = collect_images(Path(run_dir) if run_dir else None, images)
@@ -80,7 +81,7 @@ def judge_images(
         except ModelConfigError as e:
             raise JudgeError(str(e)) from e
         try:
-            result = evaluate_gui_poll_images(paths, expects, model_cfg=cfg)
+            result = evaluate_gui_poll_images(paths, expects, model_cfg=cfg, case_context=case_context)
         except Exception as e:
             raise JudgeError(f"VL 评判失败: {e}") from e
         source = "vl_eval_e1"
@@ -97,6 +98,8 @@ def judge_images(
         "result_parsed": result.get("parsed"),
         "timestamp": time.time(),
     }
+    if case_context is not None:
+        eval_data["case_context"] = case_context
     passed = parse_evaluation_passed(eval_data)
     if passed is not None:
         eval_data["passed"] = passed

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import ssl
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -49,6 +50,14 @@ def chat_vision(
     timeout_sec: float = 120.0,
 ) -> str:
     """Return assistant text. Tries openai package, then urllib."""
+    api_format = str(model_cfg.get("api_format") or "openai").lower()
+    if api_format != "openai":
+        raise JudgeClientError(f"当前仅支持 OpenAI 兼容 API，收到 {api_format}")
+    if model_cfg.get("temperature") is not None:
+        temperature = float(model_cfg["temperature"])
+    if model_cfg.get("max_tokens") is not None:
+        max_tokens = int(model_cfg["max_tokens"])
+    max_retries = max(0, int(model_cfg.get("max_retries") or 0))
     try:
         from openai import OpenAI  # type: ignore
     except ImportError:
@@ -58,13 +67,14 @@ def chat_vision(
             temperature=temperature,
             max_tokens=max_tokens,
             timeout_sec=timeout_sec,
+            max_retries=max_retries,
         )
 
     client = OpenAI(
         api_key=model_cfg["api_key"],
         base_url=model_cfg["base_url"],
         timeout=timeout_sec,
-        max_retries=0,
+        max_retries=max_retries,
     )
     kwargs: dict[str, Any] = {
         "model": model_cfg["model_id"],
@@ -89,6 +99,7 @@ def _chat_vision_urllib(
     temperature: float,
     max_tokens: int,
     timeout_sec: float,
+    max_retries: int = 0,
 ) -> str:
     base = str(model_cfg["base_url"]).rstrip("/")
     url = base + "/chat/completions"
@@ -113,14 +124,22 @@ def _chat_vision_urllib(
         },
     )
     ctx = ssl.create_default_context()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp:
-            body = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="replace")
-        raise JudgeClientError(f"VL HTTP {e.code}: {detail}") from e
-    except Exception as e:
-        raise JudgeClientError(f"VL 请求失败: {e}") from e
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec, context=ctx) as resp:
+                body = resp.read().decode("utf-8")
+            break
+        except urllib.error.HTTPError as e:
+            if attempt >= max_retries or (e.code not in (408, 429) and e.code < 500):
+                detail = e.read().decode("utf-8", errors="replace")
+                raise JudgeClientError(f"VL HTTP {e.code}: {detail}") from e
+            e.close()
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt >= max_retries:
+                raise JudgeClientError(f"VL 请求失败: {e}") from e
+        except Exception as e:
+            raise JudgeClientError(f"VL 请求失败: {e}") from e
+        time.sleep(min(4, 0.5 * 2**attempt))
 
     try:
         obj = json.loads(body)

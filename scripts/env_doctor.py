@@ -75,7 +75,7 @@ def main() -> int:
     cfg = None
     if cfg_path.is_file():
         try:
-            cfg = load_config(cfg_path)
+            cfg = load_config()
         except Exception as e:
             if want("config"):
                 items[-1]["ok"] = False

@@ -58,6 +58,10 @@ run:
   wake_enabled: true
   wake_text: "小翼管家"
   wake_wait_sec: 3.0
+  # 仅在已知 App 启动时尝试点击其开屏广告的「跳过」控件
+  skip_launch_ads: false
+  # 使用 S50 的 ADB 文字接口发送测试语料，跳过唤醒、外放和 ASR
+  use_text_interface: false
 
 # ASR 准确率（P1）：与 GUI 成功率互不影响
 # capture_mode: offline=从 capture.mp4 抽帧（推荐，字幕闪现更稳）

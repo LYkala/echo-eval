@@ -7,6 +7,7 @@ from typing import Any
 from echo_eval.cases.excel_cases import EvalCase
 from echo_eval.config import AppConfig, load_object_packages, load_packages_map
 from echo_eval.device.adb import AdbClient, AdbError
+from echo_eval.device.launch_ads import skip_launch_ad
 from echo_eval.precondition.cache import PreconditionCache, StepCacheEntry
 from echo_eval.precondition.commands import run_cached_step_commands
 from echo_eval.precondition.deterministic import plan_deterministic_step, resolve_package
@@ -152,7 +153,9 @@ def prepare_case_precondition(
         allow_any = False
         package = ""
 
-        if entry and entry.status == "passed" and entry.adb_commands:
+        if plan is not None and plan.setting is not None:
+            source = f"deterministic:{plan.kind}"
+        elif entry and entry.status == "passed" and entry.adb_commands:
             commands = list(entry.adb_commands)
             source = "cache"
             package = entry.package or ""
@@ -195,7 +198,11 @@ def prepare_case_precondition(
             flush=True,
         )
         try:
-            if source == "cache" and entry is not None:
+            if plan is not None and plan.setting is not None:
+                commands = plan.setting.apply(adb)
+                logs = [{"cmd": cmd, "ok": True} for cmd in commands]
+                step_log["commands"] = commands
+            elif source == "cache" and entry is not None:
                 # Honor cached commands as-is (manual launch edits included).
                 # Do not call launch_package or upsert — that would overwrite.
                 logs = run_cached_step_commands(
@@ -247,6 +254,11 @@ def prepare_case_precondition(
                 flush=True,
             )
             time.sleep(settle)
+
+        if package and cfg.run.skip_launch_ads and (
+            (plan and plan.kind == "launch") or (entry and entry.kind == "launch")
+        ):
+            step_log["launch_ad"] = skip_launch_ad(adb, package)
 
         # Optional VL verify after replay — deferred to module ②
         if pre.verify_after_replay and source == "cache":

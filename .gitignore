@@ -10,6 +10,7 @@ build/
 .pytest_cache/
 web/node_modules/
 web/.next/
+web/.next-dev/
 web/out/
 
 # Prebuilt TTS wavs (index may be local-only)

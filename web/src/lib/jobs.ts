@@ -12,6 +12,7 @@ import {
 export { aggregateJobMetrics } from "./metrics-aggregate";
 
 export type JobStatus = "queued" | "running" | "passed" | "failed" | "error" | "cancelled";
+export type JobPauseState = "pausing" | "paused" | "resuming";
 
 /** Parallel metrics (ASR / latency / MOS) brief for list views. */
 export type CaseMetricsBrief = {
@@ -92,6 +93,8 @@ export type JobMeta = {
   demo?: boolean;
   note?: string;
   progress?: JobProgress;
+  pauseSupported?: boolean;
+  pauseState?: JobPauseState;
   /** Per-job overrides (not written to device.yaml). */
   params?: RunParamOverrides;
   /** Large media (mp4/frames/wav) removed; text results kept. */
@@ -117,30 +120,24 @@ function isPidAlive(pid?: number | null): boolean {
 }
 
 /** Kill the job process and its children (Windows needs taskkill /T). */
-function killJobProcess(child: ChildProcess | undefined, pid?: number | null): void {
+function killJobProcess(child: ChildProcess | undefined, pid?: number | null): boolean {
   const target = child?.pid || pid || 0;
-  if (!target) return;
+  if (!isPidAlive(target)) return true;
   if (process.platform === "win32") {
-    try {
-      spawnSync("taskkill", ["/pid", String(target), "/T", "/F"], {
-        windowsHide: true,
-        stdio: "ignore",
-      });
-    } catch {
-      /* ignore */
-    }
-    return;
+    const result = spawnSync("taskkill", ["/pid", String(target), "/T", "/F"], {
+      windowsHide: true,
+      stdio: "ignore",
+      timeout: 10_000,
+    });
+    return result.status === 0 || !isPidAlive(target);
   }
   try {
     if (child && !child.killed) child.kill("SIGTERM");
     else process.kill(target, "SIGTERM");
-  } catch {
-    /* ignore */
-  }
-  try {
     if (isPidAlive(target)) process.kill(target, "SIGKILL");
+    return true;
   } catch {
-    /* ignore */
+    return !isPidAlive(target);
   }
 }
 
@@ -166,7 +163,7 @@ export function markProgressInterrupted(
       judge_label: judgeBusy ? label : c.judge_label,
     };
   });
-  return { ...progress, cases, phase: "cancelled", phase_label: label };
+  return { ...progress, cases, phase: "cancelled", phase_label: label, device_phase_label: label, judge_phase_label: label };
 }
 
 /**
@@ -195,6 +192,7 @@ export function reconcileStaleRunningJobs(): void {
     if (!child && isPidAlive(job.pid)) continue;
 
     live.delete(job.id);
+    fs.rmSync(pausePath(job.id), { force: true });
     job.status = "cancelled";
     job.finishedAt = job.finishedAt || new Date().toISOString();
     job.error = job.error || "进程已退出，任务状态已自动回收（可重新重跑）";
@@ -211,6 +209,10 @@ export function reconcileStaleRunningJobs(): void {
 
 function jobDir(id: string): string {
   return path.join(jobsRoot(), safeId(id));
+}
+
+function pausePath(id: string): string {
+  return path.join(jobDir(id), "pause.requested");
 }
 
 function writeJob(job: JobMeta): void {
@@ -368,6 +370,7 @@ export function harvestJobResults(job: JobMeta): JobCaseResult[] {
   const progress = job.progress || readProgress(job.id);
   const cases = progress?.cases || [];
   for (const c of cases) {
+    if (c.status === "cancelled" && !c.run_dir) continue;
     const device = c.device_status || "";
     const judge = c.judge_status || "";
     const started =
@@ -552,6 +555,11 @@ export function readJob(id: string): JobMeta | null {
   const job = raw as JobMeta;
   const progress = readProgress(id);
   if (progress) job.progress = progress;
+  if (job.pauseSupported && ["queued", "running"].includes(job.status)) {
+    const requested = fs.existsSync(pausePath(id));
+    const paused = job.progress?.phase === "paused";
+    job.pauseState = requested ? (paused ? "paused" : "pausing") : (paused ? "resuming" : undefined);
+  }
 
   // Running / cancelled / incomplete: merge progress + artifacts so history
   // shows cases that already finished device/judge even without summary.json.
@@ -787,6 +795,7 @@ export function createAndStartJob(opts: {
     logPath,
     results: [],
     params,
+    pauseSupported: true,
   };
   writeJob(job);
 
@@ -823,6 +832,7 @@ export function createAndStartJob(opts: {
       PYTHONIOENCODING: "utf-8",
       PYTHONUTF8: "1",
       ECHO_EVAL_PROGRESS_FILE: progressPath,
+      ECHO_EVAL_PAUSE_FILE: pausePath(id),
     },
     stdio: ["ignore", logFd, logFd],
     windowsHide: true,
@@ -832,7 +842,7 @@ export function createAndStartJob(opts: {
   writeJob(job);
 
   child.on("close", (code) => {
-    live.delete(id);
+    if (live.get(id) === child) live.delete(id);
     fs.closeSync(logFd);
     // Read raw job.json (avoid harvest side-effects before merging summary).
     const rawPath = path.join(jobDir(id), "job.json");
@@ -842,6 +852,8 @@ export function createAndStartJob(opts: {
     } catch {
       latest = { ...job };
     }
+    if (latest.pid !== child.pid) return;
+    fs.rmSync(pausePath(id), { force: true });
     latest.finishedAt = new Date().toISOString();
     latest.progress = readProgress(id);
 
@@ -955,11 +967,15 @@ export function rerunJobOverwrite(
   ensureDir(dir);
   const logPath = job.logPath || path.join(dir, "run.log");
   const params = sanitizeOverrides(job.params);
+  // Jobs created before the text interface used voice input.
+  params.use_text_interface ??= false;
   const configPath = materializeJobConfig(path.join(dir, "device.override.json"), params);
   const progressPath = path.join(dir, "progress.json");
+  fs.rmSync(pausePath(job.id), { force: true });
 
   // Keep full history on disk; do not narrow job.caseId to the rerun subset.
   job.status = "running";
+  job.pauseSupported = true;
   job.startedAt = new Date().toISOString();
   job.finishedAt = undefined;
   job.error = undefined;
@@ -972,6 +988,7 @@ export function rerunJobOverwrite(
     `\n[echo-eval] rerun overwrite mode=${opts.mode} cases=${caseIds.join(",")}\n`,
     "utf-8"
   );
+  const logStart = fs.statSync(logPath).size;
 
   const root = repoRoot();
   const args = [
@@ -998,6 +1015,7 @@ export function rerunJobOverwrite(
       PYTHONIOENCODING: "utf-8",
       PYTHONUTF8: "1",
       ECHO_EVAL_PROGRESS_FILE: progressPath,
+      ECHO_EVAL_PAUSE_FILE: pausePath(job.id),
     },
     stdio: ["ignore", logFd, logFd],
     windowsHide: true,
@@ -1007,7 +1025,7 @@ export function rerunJobOverwrite(
   writeJob(job);
 
   child.on("close", (code) => {
-    live.delete(job.id);
+    if (live.get(job.id) === child) live.delete(job.id);
     fs.closeSync(logFd);
     const rawPath = path.join(jobDir(job.id), "job.json");
     let latest: JobMeta = job;
@@ -1016,6 +1034,8 @@ export function rerunJobOverwrite(
     } catch {
       latest = { ...job };
     }
+    if (latest.pid !== child.pid) return;
+    fs.rmSync(pausePath(job.id), { force: true });
     latest.finishedAt = new Date().toISOString();
     latest.caseId = originalCaseId;
 
@@ -1034,7 +1054,7 @@ export function rerunJobOverwrite(
 
     let newRows: JobCaseResult[] = [];
     try {
-      const log = fs.readFileSync(logPath, "utf-8");
+      const log = fs.readFileSync(logPath).subarray(logStart).toString("utf-8");
       const matches = [...log.matchAll(/summary_path:\s*(.+)/g)];
       const lastSummary = matches.length ? matches[matches.length - 1][1].trim() : "";
       if (lastSummary && fs.existsSync(lastSummary)) {
@@ -1266,21 +1286,36 @@ export function formatBytes(n: number): string {
 export function cancelJob(id: string): JobMeta | null {
   const job = readJob(id);
   if (!job) return null;
-  const child = live.get(id);
-  killJobProcess(child, job.pid);
-  job.status = "cancelled";
-  job.finishedAt = new Date().toISOString();
-  const progress = markProgressInterrupted(
-    readProgress(id) || job.progress,
-    "已停止"
-  );
-  job.progress = progress;
-  if (progress) writeProgress(id, progress);
+  if (job.demo || !["queued", "running"].includes(job.status)) return job;
+  if (!killJobProcess(live.get(id), job.pid)) {
+    throw new Error("测试任务进程仍在运行，停止失败，请重试");
+  }
+  fs.rmSync(pausePath(id), { force: true });
+  delete job.pauseState;
+  job.progress = readProgress(id) || job.progress;
   const harvested = harvestJobResults(job);
   if (harvested.length) recountJob(job, harvested);
+  job.status = "cancelled";
+  job.finishedAt = new Date().toISOString();
+  job.progress = markProgressInterrupted(job.progress);
+  if (job.progress) writeProgress(id, job.progress);
   writeJob(job);
   live.delete(id);
   return job;
+}
+
+export function setJobPaused(id: string, paused: boolean): JobMeta | null {
+  const job = readJob(id);
+  if (!job) return null;
+  if (!job.pauseSupported || job.demo || !["queued", "running"].includes(job.status)) {
+    throw new Error("当前任务无法暂停或继续");
+  }
+  if (paused && ["judging", "finished"].includes(job.progress?.phase || "")) {
+    throw new Error("设备用例已执行完毕，当前只剩后台评判");
+  }
+  if (paused) fs.writeFileSync(pausePath(id), "");
+  else fs.rmSync(pausePath(id), { force: true });
+  return readJob(id);
 }
 
 export function getCaseDetail(jobId: string, caseId: string) {

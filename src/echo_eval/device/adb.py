@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
+
+SEC_CONTROL_TEST_RECEIVER = "com.huawei.aisf.voiceassistant/.runtime.SecControlTestReceiver"
 
 
 class AdbError(RuntimeError):
@@ -136,6 +141,31 @@ class AdbClient:
             return "ok" in (proc.stdout or "")
         except AdbError:
             return False
+
+    def send_sec_control_text(self, text: str) -> None:
+        """Send one utterance to the S50 text test receiver."""
+        if not text.strip() or "\0" in text:
+            raise AdbError("S50 文字指令为空或含有 NUL 字符")
+        command = f"am broadcast -n {SEC_CONTROL_TEST_RECEIVER} --es text {shlex.quote(text)}"
+        result = self.shell(command, timeout=10)
+        output = "\n".join((result.stdout or "", result.stderr or "")).strip()
+        if re.search(r"(?im)^\s*(?:error:|exception\b|security exception\b|securityexception\b)", output):
+            raise AdbError(f"S50 文字接口调用失败: {output}")
+
+    def device_system_time(self) -> datetime:
+        """Read the device wall clock as a UTC datetime with subsecond precision."""
+        proc = self.shell("date +%s.%N", timeout=5)
+        stamp = (proc.stdout or "").strip()
+        match = re.fullmatch(r"([0-9]+)\.([0-9]{9})", stamp)
+        if match is None:
+            raise AdbError(f"设备 date 未返回有效的亚秒系统时间: {stamp!r}")
+        seconds, nanoseconds = map(int, match.groups())
+        try:
+            return datetime.fromtimestamp(seconds, timezone.utc).replace(
+                microsecond=nanoseconds // 1000
+            )
+        except (OverflowError, OSError, ValueError) as e:
+            raise AdbError(f"设备系统时间超出支持范围: {stamp!r}") from e
 
     def ensure_remote_dir(self, remote_dir: str) -> None:
         path = remote_dir.rstrip("/")

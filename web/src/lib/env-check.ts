@@ -110,15 +110,18 @@ function runDoctorStep(step: EnvStepId): { item?: EnvCheckItem; serial?: string;
   }
 }
 
-export function* iterEnvCheck(): Generator<EnvProgressEvent, void, void> {
-  const total = ENV_STEP_ORDER.length;
+export function* iterEnvCheck(skipAudioStimulus = false): Generator<EnvProgressEvent, void, void> {
+  const steps = skipAudioStimulus
+    ? ENV_STEP_ORDER.filter(({ id }) => id !== "audio" && id !== "tts")
+    : ENV_STEP_ORDER;
+  const total = steps.length;
   yield { type: "start", total };
   const items: EnvCheckItem[] = [];
   let serial: string | undefined;
   let fatal: string | undefined;
 
-  for (let i = 0; i < ENV_STEP_ORDER.length; i++) {
-    const meta = ENV_STEP_ORDER[i];
+  for (let i = 0; i < steps.length; i++) {
+    const meta = steps[i];
     yield { type: "step_start", step: meta.id, label: meta.label, index: i + 1, total };
     const { item, serial: s, error } = runDoctorStep(meta.id);
     if (s) serial = s;
@@ -169,9 +172,9 @@ export function* iterEnvCheck(): Generator<EnvProgressEvent, void, void> {
   yield { type: "done", result };
 }
 
-export function runEnvCheck(): EnvCheckResult {
+export function runEnvCheck(skipAudioStimulus = false): EnvCheckResult {
   let result: EnvCheckResult | null = null;
-  for (const ev of iterEnvCheck()) {
+  for (const ev of iterEnvCheck(skipAudioStimulus)) {
     if (ev.type === "done") result = ev.result;
     if (ev.type === "error") {
       return {

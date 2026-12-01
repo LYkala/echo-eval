@@ -2,7 +2,62 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
+
+from echo_eval.device.adb import AdbClient, AdbError
+from echo_eval.device.system_controls import percentage_index, read_media_volume, set_brightness, set_media_volume
+
+
+@dataclass(frozen=True)
+class SystemSetting:
+    name: str
+    value: float | bool
+
+    def apply(self, adb: AdbClient) -> list[str]:
+        if self.name == "brightness":
+            return set_brightness(adb, float(self.value))
+        if self.name == "brightness_auto":
+            command = f"settings --user current put system screen_brightness_mode {int(self.value)}"
+            adb.shell(command, timeout=8)
+            return [command]
+        volume = read_media_volume(adb, include_streams=self.name == "mute")
+        if self.name == "volume":
+            target = percentage_index(float(self.value), volume.minimum, volume.maximum)
+        elif self.value:
+            target = volume.minimum
+        elif volume.index > volume.minimum and volume.muted is not True:
+            return []
+        else:
+            target = min(volume.maximum, volume.minimum + 1)
+            if target == 0:
+                raise AdbError("设备没有可用的非零媒体音量档位")
+        return [set_media_volume(adb, target)]
+
+
+_SET_PERCENT = re.compile(
+    r"(?:把)?(?P<name>媒体音量|音量|声音|屏幕亮度|亮度|屏幕)"
+    r"(?:调到|调至|设为|设到|调成|设成|调为|改为)\s*"
+    r"(?P<percent>\d+(?:\.\d+)?)\s*%?"
+)
+
+
+def match_system_setting(text: str) -> SystemSetting | None:
+    normalized = unicodedata.normalize("NFKC", text).strip().rstrip("。")
+    if re.fullmatch(r"(静音|开启静音|关闭声音|把声音关掉)", normalized):
+        return SystemSetting("mute", True)
+    if re.fullmatch(r"(取消静音|解除静音|恢复声音|打开声音)", normalized):
+        return SystemSetting("mute", False)
+    if re.fullmatch(r"(关闭|关掉|开启|打开)自动亮度", normalized):
+        return SystemSetting("brightness_auto", normalized.startswith(("开启", "打开")))
+    match = _SET_PERCENT.fullmatch(normalized)
+    if not match:
+        return None
+    percent = float(match["percent"])
+    if not 0 <= percent <= 100:
+        return None
+    name = "volume" if match["name"] in ("媒体音量", "音量", "声音") else "brightness"
+    return SystemSetting(name, percent)
 
 
 @dataclass
@@ -15,16 +70,7 @@ class DeterministicPlan:
     any_success: bool = False
     # For kind=launch: use AdbClient.launch_package instead of raw commands.
     prefer_settings_intent: bool = False
-
-
-def _pct_to_media_index(pct: float, *, max_index: int = 15) -> int:
-    pct = max(0.0, min(100.0, pct))
-    return int(round(pct / 100.0 * max_index))
-
-
-def _pct_to_brightness(pct: float) -> int:
-    pct = max(0.0, min(100.0, pct))
-    return int(round(pct / 100.0 * 255))
+    setting: SystemSetting | None = None
 
 
 def resolve_package(step_text: str, packages: dict[str, str]) -> str | None:
@@ -61,61 +107,9 @@ def plan_deterministic_step(
             notes="KEYCODE_HOME",
         )
 
-    if s in ("取消静音", "解除静音"):
-        return DeterministicPlan(
-            commands=[
-                "cmd media_session volume --stream 3 --adj raise",
-                "media volume --stream 3 --adj raise",
-            ],
-            kind="mute",
-            notes="尝试取消静音（多命令择一成功即可）",
-            any_success=True,
-        )
-
-    if s in ("静音", "开启静音"):
-        return DeterministicPlan(
-            commands=[
-                "cmd media_session volume --stream 3 --set 0",
-                "media volume --stream 3 --set 0",
-            ],
-            kind="mute",
-            notes="媒体音量置 0",
-            any_success=True,
-        )
-
-    m = re.match(r"^音量调到\s*(\d+)\s*%?\s*$", s)
-    if m:
-        pct = float(m.group(1))
-        idx = _pct_to_media_index(pct)
-        return DeterministicPlan(
-            commands=[
-                f"cmd media_session volume --stream 3 --set {idx}",
-                f"media volume --stream 3 --set {idx}",
-            ],
-            kind="volume",
-            notes=f"媒体音量约 {pct:g}% → index {idx}",
-            any_success=True,
-        )
-
-    m = re.match(r"^亮度调到\s*(\d+)\s*%?\s*$", s)
-    if m:
-        pct = float(m.group(1))
-        val = _pct_to_brightness(pct)
-        return DeterministicPlan(
-            commands=[
-                "settings put system screen_brightness_mode 0",
-                f"settings put system screen_brightness {val}",
-            ],
-            kind="brightness",
-            notes=f"亮度约 {pct:g}% → {val}/255",
-        )
-
-    if s in ("关闭自动亮度", "关掉自动亮度"):
-        return DeterministicPlan(
-            commands=["settings put system screen_brightness_mode 0"],
-            kind="brightness",
-            notes="关闭自动亮度",
-        )
+    if setting := match_system_setting(s):
+        kind = "brightness" if setting.name == "brightness_auto" else setting.name
+        return DeterministicPlan(commands=[], kind=kind, notes="运行时读取设备档位并设置", setting=setting)
 
     pkg = resolve_package(s, packages)
     if pkg:

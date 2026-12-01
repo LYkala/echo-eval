@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -258,7 +259,7 @@ def update_case(
                 f"评判：{row.get('judge_label') or ''}（{case_id}）"
             )
             # Prefer showing judge activity when device batch may already be done.
-            if data.get("device_done", 0) >= data.get("total", 0):
+            if data.get("phase") != "paused" and data.get("device_done", 0) >= data.get("total", 0):
                 data["phase"] = "judging"
                 data["phase_label"] = data["judge_phase_label"]
         data["updated_at"] = _now()
@@ -281,10 +282,24 @@ def set_batch_phase(*, phase: str, phase_label: str) -> None:
         data["phase_label"] = phase_label
         if phase == "judging":
             data["judge_phase_label"] = phase_label
-        if phase == "device_running":
+        if phase in ("device_running", "paused"):
             data["device_phase_label"] = phase_label
         data["updated_at"] = _now()
         _write(path, data)
+
+
+def wait_if_paused() -> None:
+    """Keep the device idle at a case boundary until the Web console resumes it."""
+    raw = os.environ.get("ECHO_EVAL_PAUSE_FILE")
+    if not raw:
+        return
+    marker = Path(raw)
+    if not marker.is_file():
+        return
+    set_batch_phase(phase="paused", phase_label="设备：已暂停，等待继续")
+    while marker.is_file():
+        time.sleep(0.25)
+    set_batch_phase(phase="device_running", phase_label="设备：准备继续执行")
 
 
 def finish_batch() -> None:

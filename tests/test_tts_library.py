@@ -197,25 +197,22 @@ def test_synthesize_with_library_hit(tmp_path: Path, monkeypatch):
     assert Path(result.path).is_file()
 
 
-def test_synthesize_with_library_miss_sapi(tmp_path: Path, monkeypatch):
-    import sys
-
+def test_synthesize_with_library_miss_uses_requested_voice(tmp_path: Path, monkeypatch):
     called = {}
 
-    def _sapi(text, out_path, *, voice="", rate=0):
+    def _edge(text, out_path, *, voice="", rate=0, ffmpeg_path=""):
         out_path = Path(out_path)
         _write_beep_wav(out_path, duration_sec=0.1)
-        called["ok"] = True
+        called["voice"] = voice
         return tts_mod.TtsResult(
             path=str(out_path),
-            backend="sapi",
+            backend="edge",
             text=text,
             duration_sec=0.1,
-            voice="",
+            voice=voice,
         )
 
-    monkeypatch.setattr(tts_mod, "synthesize_sapi", _sapi)
-    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(tts_mod, "synthesize_edge", _edge)
     out = tmp_path / "miss.wav"
     result = synthesize_with_library(
         "不在库里的句子",
@@ -227,8 +224,8 @@ def test_synthesize_with_library_miss_sapi(tmp_path: Path, monkeypatch):
         prefer_library=True,
         library_dir=str(tmp_path / "empty_lib"),
     )
-    assert called.get("ok")
-    assert result.backend == "library_miss_sapi"
+    assert called["voice"] == "zh-CN-XiaoxiaoNeural"
+    assert result.backend == "edge"
 
 
 def test_prebuild_from_excel(tmp_path: Path, monkeypatch):

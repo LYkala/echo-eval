@@ -18,6 +18,7 @@ export default async function CaseDetailPage({
 
   const steps =
     (detail.caseJson as { steps?: { text: string; wait_sec: number }[] } | null)?.steps || [];
+  const textMode = (detail.caseJson as { input_mode?: string } | null)?.input_mode === "text";
   const expected =
     (detail.caseJson as { expected?: string } | null)?.expected ||
     ((detail.evaluation as { result_parsed?: unknown }) ? "" : "");
@@ -25,8 +26,11 @@ export default async function CaseDetailPage({
     (
       detail.evaluation as {
         result_parsed?: { expectation?: string; result?: string; reason?: string }[];
+        mode?: string;
       } | null
     )?.result_parsed || [];
+  const mode = (detail.evaluation as { mode?: string } | null)?.mode;
+  const badgeLabel = mode === "adb_system_settings" ? "ADB" : mode === "adb_and_gui" ? "ADB / GUI" : "GUI";
 
   return (
     <div className="animate-rise space-y-8">
@@ -39,16 +43,18 @@ export default async function CaseDetailPage({
           <p className="mt-1 text-sm text-muted-foreground">{detail.result.name}</p>
         </div>
         {detail.result.passed === true ? (
-          <Badge variant="pass">GUI PASS</Badge>
+          <Badge variant="pass">{badgeLabel} PASS</Badge>
         ) : detail.result.passed === false ? (
-          <Badge variant="fail">GUI FAIL</Badge>
+          <Badge variant="fail">{badgeLabel} FAIL</Badge>
         ) : (
           <Badge variant="secondary">—</Badge>
         )}
       </div>
 
       <section className="space-y-3">
-        <h2 className="font-display text-xl font-semibold">测试步骤 / 音频</h2>
+        <h2 className="font-display text-xl font-semibold">
+          {textMode ? "测试步骤 / ADB 文字指令" : "测试步骤 / 音频"}
+        </h2>
         <ol className="space-y-2 text-sm">
           {steps.map((s, i) => (
             <li key={i} className="rounded-md border bg-card/70 px-3 py-2">
@@ -78,15 +84,15 @@ export default async function CaseDetailPage({
       </section>
 
       <section className="space-y-3">
-        <h2 className="font-display text-xl font-semibold">GUI 评判</h2>
+        <h2 className="font-display text-xl font-semibold">{badgeLabel} 评判</h2>
         <ul className="space-y-2">
           {parsed.length ? (
             parsed.map((p, i) => (
               <li key={i} className="rounded-md border bg-card/70 px-3 py-2 text-sm">
                 <div className="font-medium">
-                  {p.expectation || "expectation"} · {p.result}
+                  {p.expectation || "预期结果"} · {p.result === "needs_review" ? "需复核" : p.result}
                 </div>
-                <div className="text-muted-foreground">{p.reason}</div>
+                <div className="break-all text-muted-foreground">{p.reason}</div>
               </li>
             ))
           ) : (

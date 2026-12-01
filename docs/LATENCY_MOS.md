@@ -17,6 +17,10 @@ ASR 默认 `capture_mode: offline`：录屏结束后按同样时间轴从 `captu
 
 **定义**：`play_end`（主机 TTS 播完）→ 画面**首变**（忽略底部识别条文字变化）。
 
+笔记本播放函数返回后立即通过 `adb shell date +%s.%N` 读取 S50 系统时间。减去录制命令发出前以相同方式采集的参考时间，得到 `play_end_offset_sec`。录像定位仍以发起录制为参考，读数受 ADB 请求耗时和录像实际起始位置影响。
+
+开启 S50 文字接口时，每条语料用 ADB 广播下发。广播返回后立即用 `adb shell date +%s.%N` 读取设备系统时间，作为 `latency_started_at`，换算为录屏偏移 `latency_start_offset_sec`。以广播前画面为基线，沿用录屏画面首变作为终点。如果起点后的第一帧已变化，结果记录为 0 秒。启用时延分析时，每条文字指令至少等待完整的观察窗口再下发下一条。
+
 | 项 | 默认 |
 |----|------|
 | 输入 | `capture.mp4` + timeline `play_end_offset_sec` |

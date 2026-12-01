@@ -8,7 +8,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { MetricsChips } from "@/components/case-metrics";
+import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
+import type { JobPauseState } from "@/lib/jobs";
 
 type EnvItem = { key: string; label: string; ok: boolean; detail: string; required: boolean };
 type EnvResult = {
@@ -109,6 +111,8 @@ type Job = {
   error?: string;
   note?: string;
   progress?: JobProgress;
+  pauseSupported?: boolean;
+  pauseState?: JobPauseState;
 };
 
 type CoverageStep = {
@@ -169,6 +173,8 @@ type RunParams = {
   mos_window_sec: number;
   mos_input_device: string;
   wake_enabled: boolean;
+  skip_launch_ads: boolean;
+  use_text_interface: boolean;
   wake_text: string;
   wake_wait_sec: number;
   tts_backend: string;
@@ -223,6 +229,8 @@ const PARAM_FALLBACK: RunParams = {
   mos_window_sec: 5,
   mos_input_device: "",
   wake_enabled: true,
+  skip_launch_ads: false,
+  use_text_interface: false,
   wake_text: "小翼管家",
   wake_wait_sec: 3,
   tts_backend: "edge",
@@ -293,6 +301,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   /** pending = 只校准未通过（默认）；all = 全部重新校准 */
   const [calScope, setCalScope] = useState<"pending" | "all">("pending");
   const [params, setParams] = useState<RunParams>(PARAM_FALLBACK);
+  const paramDefaults = useRef(PARAM_FALLBACK);
   const [paramSource, setParamSource] = useState("configs/device.yaml");
   const [ttsVoices, setTtsVoices] = useState<TtsVoiceOption[]>(TTS_VOICE_FALLBACK);
   const [ttsPreviewBusy, setTtsPreviewBusy] = useState(false);
@@ -355,7 +364,11 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         error?: string;
       };
       if (!res.ok) throw new Error(data.error || "读取配置默认值失败");
-      if (data.defaults) setParams({ ...PARAM_FALLBACK, ...data.defaults });
+      if (data.defaults) {
+        const defaults = { ...PARAM_FALLBACK, ...data.defaults };
+        paramDefaults.current = defaults;
+        setParams(defaults);
+      }
       if (data.source) setParamSource(data.source);
       pushLog(`config defaults OK from ${data.source || "device.yaml"}`);
     } catch (e) {
@@ -381,6 +394,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       key === "mos_enabled" ||
       key === "asr_early_stop" ||
       key === "wake_enabled" ||
+      key === "use_text_interface" ||
       key === "tts_prefer_library"
     ) {
       return;
@@ -459,6 +473,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   }
 
   const libraryVoices = ttsLibrary?.voices || [];
+  const asrActive = params.asr_enabled && !params.use_text_interface;
+  const wakeActive = params.wake_enabled && !params.use_text_interface;
+  const needsAudioLibrary = !params.use_text_interface && !libraryVoices.length;
 
   function selectLibraryVoiceForRun(profile: string) {
     const hit = libraryVoices.find((v) => v.profile === profile);
@@ -566,8 +583,6 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           backend: libBackend,
           voice: libVoice,
           library_dir: params.tts_library_dir,
-          wake_enabled: params.wake_enabled,
-          wake_text: params.wake_text,
           force,
         }),
       });
@@ -585,8 +600,6 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         total?: number;
         errors?: Array<{ case_id?: string; step?: string; error?: string }>;
         entry_count?: number;
-        wake_included?: boolean;
-        wake_text?: string;
         error?: string;
       };
       let lastDone: PrebuildDone | null = null;
@@ -611,17 +624,13 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
               exists?: number;
               errors?: number | Array<{ case_id?: string; step?: string; error?: string }>;
               entry_count?: number;
-              wake_included?: boolean;
-              wake_text?: string;
               error?: string;
               text?: string;
             };
             if (ev.type === "start") {
               setTtsLibraryMsg(
                 `开始预合成 0/${ev.total ?? "?"} · ${libBackend}/${libVoice}` +
-                  (ev.wake_included
-                    ? ` · 含唤醒「${ev.wake_text || params.wake_text}」(edge)`
-                    : " · 不含唤醒词")
+                  " · 仅正式测试语料"
               );
             } else if (ev.type === "progress") {
               setTtsLibraryMsg(
@@ -637,8 +646,6 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 total: ev.total,
                 errors: Array.isArray(ev.errors) ? ev.errors : [],
                 entry_count: ev.entry_count,
-                wake_included: ev.wake_included,
-                wake_text: ev.wake_text,
                 error: ev.error,
               };
             } else if (ev.type === "error") {
@@ -656,9 +663,6 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         `预合成完成（${libBackend}/${libVoice}）：新建 ${lastDone.created ?? 0} / 已有 ${lastDone.exists ?? 0} / 合计 ${lastDone.total ?? 0}` +
           (errList.length ? `，失败 ${errList.length}` : "") +
           `，库内 ${lastDone.entry_count ?? "?"} 条` +
-          (lastDone.wake_included
-            ? `\n已含唤醒词「${lastDone.wake_text || params.wake_text}」（${libBackend}）`
-            : "\n未包含唤醒词（开测页未启用唤醒）") +
           (errList.length
             ? `\n失败条目可再点「补充缺失」重试：\n` +
               errList
@@ -725,6 +729,8 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       | "mos_enabled"
       | "asr_early_stop"
       | "wake_enabled"
+      | "skip_launch_ads"
+      | "use_text_interface"
       | "tts_prefer_library",
     value: boolean
   ) {
@@ -905,7 +911,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     autoStarted.current = true;
     if (section === "env") void refreshEnv();
     void refreshDatasets();
-    if (section === "run" || section === "tts") void refreshParamDefaults();
+    if (section === "run" || section === "tts" || section === "calibrate") void refreshParamDefaults();
     if (section === "tts") void loadTtsVoices();
     if (section === "tts" || section === "run") void refreshTtsLibrary();
     // Restore in-flight job after leaving/returning to this page.
@@ -1107,6 +1113,11 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     }
   }
 
+  function changedRunParams() {
+    const keys = Object.keys(params) as (keyof RunParams)[];
+    return Object.fromEntries(keys.filter((key) => params[key] !== paramDefaults.current[key]).map((key) => [key, params[key]]));
+  }
+
   async function startCalibrate() {
     if (runRunning) {
       setMsg("有测试任务正在运行，请先停止后再校准");
@@ -1126,7 +1137,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           caseId: caseId || null,
           backend: calBackend,
           scope: calScope,
-          params,
+          params: changedRunParams(),
         }),
       });
       const data = (await res.json()) as CalibrateJob & { error?: string };
@@ -1175,7 +1186,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         body: JSON.stringify(
           demo
             ? { demo: true }
-            : { datasetId, caseId: caseId || null, backend, params }
+            : { datasetId, caseId: caseId || null, backend, params: changedRunParams() }
         ),
       });
       const data = (await res.json()) as Job;
@@ -1193,25 +1204,12 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     }
   }
 
-  async function stopRun() {
-    if (!active) return;
-    setBusy(true);
-    try {
-      await fetch(`/api/runs/${active.id}`, { method: "DELETE" });
-      const res = await fetch(`/api/runs/${active.id}`);
-      const job = (await res.json()) as Job;
-      setActive(job);
-      sessionStorage.setItem(ACTIVE_JOB_KEY, job.id);
-    } finally {
-      setBusy(false);
-    }
-  }
-
   function progressBadge(status: string) {
     if (status === "passed") return <Badge variant="pass">PASS</Badge>;
     if (status === "failed") return <Badge variant="fail">FAIL</Badge>;
     if (status === "running") return <Badge variant="running">进行中</Badge>;
     if (status === "error") return <Badge variant="fail">ERROR</Badge>;
+    if (status === "cancelled") return <Badge variant="secondary">已停止</Badge>;
     return <Badge variant="outline">等待</Badge>;
   }
 
@@ -1563,11 +1561,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                   </p>
                 )}
                 <p className="text-xs text-muted-foreground">
-                  预合成覆盖当前数据集全部步骤
-                  {params.wake_enabled
-                    ? `，并包含唤醒词「${params.wake_text || "小翼管家"}」（使用上方所选 ${libBackend === "edge" ? "edge-tts" : "SAPI"}）`
-                    : "；当前开测参数未启用唤醒，将不合成唤醒词"}
-                  。「补充缺失」跳过已有完整音频，重建失败/缺文件条目。
+                  预合成覆盖正式语料。唤醒录音在「唤醒语音管理」维护。「补充缺失」会重建失败或缺失的音频。
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <Button
@@ -1850,6 +1844,22 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
               </div>
             </div>
 
+            <div className="space-y-1 rounded-lg border border-border/70 bg-secondary/30 px-3 py-3">
+              <label className="flex items-center gap-2 text-sm font-medium">
+                <input
+                  type="checkbox"
+                  checked={params.use_text_interface}
+                  onChange={(e) => setBoolParam("use_text_interface", e.target.checked)}
+                />
+                使用 S50 文字接口（ADB）
+              </label>
+              {params.use_text_interface && (
+                <p className="text-xs text-muted-foreground">
+                  直接下发文本语料，跳过唤醒、语音外放和 ASR。广播返回后立即读取 S50 时间作为时延起点。
+                </p>
+              )}
+            </div>
+
             <div className="space-y-3 rounded-lg border border-border/70 bg-secondary/30 px-3 py-3">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <p className="text-sm font-medium">本次节奏</p>
@@ -1925,14 +1935,17 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
 
             <div className="space-y-3 rounded-lg border border-border/70 bg-secondary/30 px-3 py-3">
               <p className="text-sm font-medium">评判项（本次任务）</p>
-              <p className="text-xs text-muted-foreground">
-                现场：唤醒 + 播报；ASR 默认从录屏离线抽帧（适合字幕闪现）；MOS 默认从 mp4 抽音。后台：GUI / ASR VL / 时延 / MOS。唤醒词只播报不评判。
-              </p>
+              {!params.use_text_interface && (
+                <p className="text-xs text-muted-foreground">
+                  现场播放真实录音唤醒，再播报正式语料。ASR 默认离线抽帧，MOS 默认从录屏取音频。
+                </p>
+              )}
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="flex items-center gap-2 text-sm">
                   <input
                     type="checkbox"
-                    checked={params.asr_enabled}
+                    checked={asrActive}
+                    disabled={params.use_text_interface}
                     onChange={(e) => setBoolParam("asr_enabled", e.target.checked)}
                   />
                   ASR 准确率
@@ -1942,7 +1955,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                     <Label className="text-xs text-muted-foreground">ASR 采图模式</Label>
                     <select
                       className="flex h-10 w-full rounded-md border border-input bg-background px-2 text-sm"
-                      disabled={!params.asr_enabled}
+                      disabled={!asrActive}
                       value={params.asr_capture_mode}
                       onChange={(e) => setParam("asr_capture_mode", e.target.value)}
                     >
@@ -1957,7 +1970,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                       type="number"
                       min={0.5}
                       step={0.5}
-                      disabled={!params.asr_enabled}
+                      disabled={!asrActive}
                       value={params.asr_window_sec}
                       onChange={(e) => setParam("asr_window_sec", e.target.value)}
                     />
@@ -1968,7 +1981,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                       type="number"
                       min={0.15}
                       step={0.1}
-                      disabled={!params.asr_enabled}
+                      disabled={!asrActive}
                       value={params.asr_interval_sec}
                       onChange={(e) => setParam("asr_interval_sec", e.target.value)}
                     />
@@ -1977,8 +1990,8 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 <label className="flex items-center gap-2 text-sm sm:col-span-2">
                   <input
                     type="checkbox"
-                    checked={params.asr_early_stop}
-                    disabled={!params.asr_enabled}
+                    checked={asrActive && params.asr_early_stop}
+                    disabled={!asrActive}
                     onChange={(e) => setBoolParam("asr_early_stop", e.target.checked)}
                   />
                   ASR 早停（live/hybrid 现场采图；字幕闪现时建议关闭）
@@ -1989,7 +2002,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                     checked={params.latency_enabled}
                     onChange={(e) => setBoolParam("latency_enabled", e.target.checked)}
                   />
-                  端到端时延（pull 后离线）
+                  {params.use_text_interface ? "文字指令时延（录屏离线分析）" : "端到端时延（pull 后离线）"}
                 </label>
                 <div className="space-y-1">
                   <Label className="text-xs text-muted-foreground">时延窗口（秒，离线抽帧）</Label>
@@ -2037,10 +2050,11 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 <label className="flex items-center gap-2 text-sm">
                   <input
                     type="checkbox"
-                    checked={params.wake_enabled}
+                    checked={wakeActive}
+                    disabled={params.use_text_interface}
                     onChange={(e) => setBoolParam("wake_enabled", e.target.checked)}
                   />
-                  用例前唤醒播报
+                  用例前随机播放唤醒录音
                 </label>
                 <div className="space-y-1">
                   <Label className="text-xs text-muted-foreground">唤醒后等待（秒）</Label>
@@ -2048,25 +2062,33 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                     type="number"
                     min={0}
                     step={0.5}
-                    disabled={!params.wake_enabled}
+                    disabled={!wakeActive}
                     value={params.wake_wait_sec}
                     onChange={(e) => setParam("wake_wait_sec", e.target.value)}
                   />
                 </div>
                 <div className="space-y-1 sm:col-span-2">
-                  <Label className="text-xs text-muted-foreground">唤醒词（不评判）</Label>
+                  <Label className="text-xs text-muted-foreground">录音中的唤醒词（供模型识别）</Label>
                   <Input
-                    disabled={!params.wake_enabled}
+                    disabled={!wakeActive}
                     value={params.wake_text}
                     onChange={(e) => setParam("wake_text", e.target.value)}
                   />
                 </div>
+                <label className="flex items-center gap-2 text-sm sm:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={params.skip_launch_ads}
+                    onChange={(e) => setBoolParam("skip_launch_ads", e.target.checked)}
+                  />
+                  打开 App 后尝试点击开屏广告的「跳过」
+                </label>
               </div>
             </div>
-              <div className="space-y-2 border-t border-border/60 pt-3">
+              {!params.use_text_interface && <div className="space-y-2 border-t border-border/60 pt-3">
                 <p className="text-sm font-medium">开测音色（仅语音库）</p>
                 <p className="text-xs text-muted-foreground">
-                  只能选择已预合成入库的音色。未命中该音色条目时回退本机系统语音（Windows SAPI）。请先到「预合成语音」生成。
+                  优先使用已入库的语音。缺失语料按所选音色合成，Edge 失败时按工程配置处理。
                 </p>
                 {libraryVoices.length ? (
                   <div className="space-y-1">
@@ -2112,7 +2134,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 {ttsPreviewError ? (
                   <p className="text-xs text-rose-700">{ttsPreviewError}</p>
                 ) : null}
-              </div>
+              </div>}
 
 
             {coverageWarn ? (
@@ -2123,9 +2145,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
             <div className="flex flex-wrap gap-3">
               <Button
                 type="button"
-                disabled={busy || calibrateRunning || !libraryVoices.length}
+                disabled={busy || runRunning || calibrateRunning || needsAudioLibrary}
                 title={
-                  !libraryVoices.length
+                  needsAudioLibrary
                     ? "请先预合成语音库音色"
                     : calibrateRunning
                       ? "请先停止预置校准"
@@ -2135,14 +2157,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
               >
                 {busy ? "处理中…" : "开始测试"}
               </Button>
-              <Button type="button" variant="secondary" disabled={busy} onClick={() => void startRun(true)}>
+              <Button type="button" variant="secondary" disabled={busy || runRunning} onClick={() => void startRun(true)}>
                 打开演示任务
               </Button>
-              {active && ["running", "queued"].includes(active.status) ? (
-                <Button type="button" variant="destructive" disabled={busy} onClick={() => void stopRun()}>
-                  停止测试
-                </Button>
-              ) : null}
             </div>
             {msg ? <p className="text-sm text-muted-foreground">{msg}</p> : null}
             </CardContent>
@@ -2154,7 +2171,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
               <CardTitle className="text-xl font-semibold">当前任务</CardTitle>
-              {active ? statusBadge(active.status) : <Badge variant="outline">空闲</Badge>}
+              {active ? <RunStatusBadge status={active.status} pauseState={active.pauseState} /> : <Badge variant="outline">空闲</Badge>}
             </div>
             <CardDescription>
               {active
@@ -2167,10 +2184,8 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
               <p className="text-sm text-muted-foreground">尚无任务。环境未就绪时可先打开演示任务浏览界面。</p>
             ) : (
               <>
-                {["running", "queued"].includes(active.status) ? (
-                  <p className="rounded-md border border-amber-200/80 bg-amber-50 px-3 py-2 text-xs text-amber-950">
-                    语音由本机 Python 进程播放，切换到「任务」等页面<strong>不会中断</strong>执行；回到工作台会自动恢复当前任务进度。请保持扬声器朝向设备。
-                  </p>
+                {runRunning && !active.demo ? (
+                  <RunTaskControls job={active} phase={active.progress?.phase} disabled={busy} onUpdate={setActive} />
                 ) : null}
                 {active.progress ? (
                   <div className="space-y-3 rounded-md border border-border/80 bg-secondary/40 px-3 py-3">

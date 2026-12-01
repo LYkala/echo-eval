@@ -8,6 +8,7 @@ from typing import Any
 from echo_eval.config import REPO_ROOT, _load_config_text
 
 DEFAULT_MODEL_PATH = REPO_ROOT / "configs" / "model.yaml"
+WEB_MODEL_PATH = REPO_ROOT / "artifacts" / "web" / "model-config.json"
 
 
 class ModelConfigError(RuntimeError):
@@ -20,6 +21,7 @@ def model_config_candidates() -> list[Path]:
     env = (os.environ.get("VL_EVAL_CONFIG") or "").strip()
     if env:
         out.append(Path(env))
+    out.append(WEB_MODEL_PATH)
     # Default for echo-eval: in-repo configs/model.yaml (TestApp-compatible).
     out.append(DEFAULT_MODEL_PATH)
     out.append(REPO_ROOT / "vendor" / "testApp" / "configs" / "model.yaml")

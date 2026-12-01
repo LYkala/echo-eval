@@ -132,6 +132,9 @@ def find_entry(
     for e in data.get("entries") or []:
         if not isinstance(e, dict):
             continue
+        recorded_backend = str(e.get("synth_backend") or "")
+        if profile.startswith("edge:") and recorded_backend and recorded_backend != "edge":
+            continue
         rel = str(e.get("rel_path") or "")
         if not rel or not (library_root / rel).is_file():
             continue
@@ -242,7 +245,7 @@ def add_utterance(
         voice=voice,
         rate=rate,
         ffmpeg_path=ffmpeg_path,
-        fallback_sapi=fallback_sapi,
+        fallback_sapi=fallback_sapi and backend.strip().lower() != "edge",
         case_id=cid,
         step_index=max(1, step) if step else 1,
     )
@@ -429,6 +432,9 @@ def list_library_voices(library_root: Path) -> list[dict[str, Any]]:
             continue
         profile = str(e.get("voice_profile") or "").strip()
         if not profile:
+            continue
+        recorded_backend = str(e.get("synth_backend") or "")
+        if profile.startswith("edge:") and recorded_backend and recorded_backend != "edge":
             continue
         rel = str(e.get("rel_path") or "")
         if not rel or not (root / rel).is_file():

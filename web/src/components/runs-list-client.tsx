@@ -2,14 +2,16 @@
 
 import Link from "next/link";
 import { useCallback, useState } from "react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { RunStatusBadge } from "@/components/run-task-controls";
+import type { JobPauseState } from "@/lib/jobs";
 
 export type RunsListJob = {
   id: string;
   datasetName: string;
   backend: string;
   status: string;
+  pauseState?: JobPauseState;
   demo?: boolean;
   passed?: number;
   failed?: number;
@@ -17,15 +19,6 @@ export type RunsListJob = {
   mediaPurged?: boolean;
   mediaBytesFreed?: number;
 };
-
-function statusBadge(status: string) {
-  if (status === "passed") return <Badge variant="pass">PASS</Badge>;
-  if (status === "failed") return <Badge variant="fail">FAIL</Badge>;
-  if (status === "running" || status === "queued") {
-    return <Badge variant="running">{status}</Badge>;
-  }
-  return <Badge variant="secondary">{status}</Badge>;
-}
 
 export function RunsListClient({ initialJobs }: { initialJobs: RunsListJob[] }) {
   const [jobs, setJobs] = useState(initialJobs);
@@ -147,7 +140,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: RunsListJob[] }) 
                 <span className="text-xs text-muted-foreground">
                   P{j.passed ?? 0}/F{j.failed ?? 0}/E{j.errors ?? 0}
                 </span>
-                {statusBadge(j.status)}
+                <RunStatusBadge status={j.status} pauseState={j.pauseState} />
                 <Button
                   type="button"
                   variant="outline"

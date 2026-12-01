@@ -41,7 +41,7 @@ const PREBUILD_CODE =
   "from echo_eval.stimulus.tts_library import resolve_library_root, prebuild_from_excel\n" +
   "from echo_eval.config import load_config\n" +
   "import sys\n" +
-  "excel, lib_dir, backend, voice, force, wake = sys.argv[1:7]\n" +
+  "excel, lib_dir, backend, voice, force = sys.argv[1:6]\n" +
   "cfg = load_config()\n" +
   "root = resolve_library_root(lib_dir)\n" +
   "prebuild_from_excel(\n" +
@@ -49,7 +49,7 @@ const PREBUILD_CODE =
   "  backend=backend, voice=voice, rate=int(cfg.tts.rate),\n" +
   "  ffmpeg_path=cfg.capture.ffmpeg_path,\n" +
   "  fallback_sapi=bool(cfg.tts.fallback_sapi),\n" +
-  "  wake_text=wake, force=force=='1',\n" +
+  "  force=force=='1',\n" +
   "  default_wait_sec=float(cfg.run.step_wait_sec),\n" +
   "  progress=True,\n" +
   ")\n";
@@ -203,8 +203,6 @@ export async function POST(req: Request) {
     rate?: number;
     force?: boolean;
     library_dir?: string;
-    wake_text?: string;
-    wake_enabled?: boolean;
   } = {};
   try {
     body = (await req.json()) as typeof body;
@@ -237,10 +235,6 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: "缺少 datasetId" }, { status: 400 });
       }
       const excel = resolveExcelPath(datasetId);
-      const wakeText =
-        body.wake_enabled === false
-          ? ""
-          : String(body.wake_text || "小翼管家").trim() || "小翼管家";
       // Always stream NDJSON progress (created/exists/errors + percent)
       return streamPrebuild([
         excel,
@@ -248,7 +242,6 @@ export async function POST(req: Request) {
         backend,
         voice,
         force ? "1" : "0",
-        wakeText,
       ]);
     }
 
