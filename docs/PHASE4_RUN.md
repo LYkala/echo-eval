@@ -55,7 +55,7 @@ tts:
 run:
   step_wait_sec: 3
   head_delay_sec: 1
-  tail_sec: 5
+  tail_sec: 0
   return_home_after_case: true   # 每条结束后按系统 Home
   return_home_wait_sec: 2        # Home 后再等几秒开下一条
   judge_async: true              # 抽帧+VL 后台并行，不挡下一条
@@ -63,6 +63,9 @@ run:
 ```
 
 多用例时：停录并 pull 完成后，默认按一次 `KEYCODE_HOME` 回到系统桌面；Home 失败只打警告，不中断下一条。  
+
+最后一条语料的观察窗口结束后，默认立即发出停录信号，等 MP4 写完才开始抽帧。`run.tail_sec` 可选填额外录制秒数，默认是 0。开录前计算的时长用作录屏上限。
+
 评判默认异步（对齐 TestApp Web）：设备串行开下一条，抽帧+VL 进后台队列；`judge_async: false` 可恢复同步。
 
 更细的录屏 / 播报 / Home / 异步评判时间线见 [CASE_TIMELINE.md](./CASE_TIMELINE.md)。  
@@ -89,7 +92,7 @@ tts:
 
 ## 预置条件（v0.11）
 
-开跑前可做覆盖检查；每条正式测前：`force-stop` 上一条包 → Home → 回放本条预置 ADB → 再播「文本语料」。
+开跑前可做覆盖检查。每条用例先回桌面并回放预置条件，再执行文本语料。录屏和设备证据采集结束后，会对本条启动且已识别包名的 App 执行 `am force-stop`，再按配置回桌面。手动停止任务时，也会尝试清理已经记录的 App。
 
 ```yaml
 precondition:

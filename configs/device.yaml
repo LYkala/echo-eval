@@ -52,8 +52,8 @@ run:
   step_wait_sec: 3
   # 开录后稍等再播第一句
   head_delay_sec: 1
-  # 说完后再多录几秒，便于界面出结果
-  tail_sec: 5
+  # 最后一条语料的观察窗口结束后额外录制的秒数
+  tail_sec: 0
   # 每条用例结束后按一次系统 Home，再等一会再开下一条
   return_home_after_case: true
   return_home_wait_sec: 2
@@ -78,12 +78,12 @@ asr:
   # 多条用 | 分隔（简易 YAML 解析器不支持列表）
   ignore_texts: "我还在听，说再见退出"
 
-# 端到端时延（P2）：说完→画面首变；忽略底部识别条文案变化；超时=无操控
-# 相对「播报前」上半屏基线比较；慢截屏时用下发时刻而非文件落盘时刻
+# 端到端时延（P2）：播放或文字下发结束 → SecPerf 目标动作开始
 latency:
   enabled: true
+  window_sec: 12.0
+  # 图像分析辅助参数
   fps: 10
-  window_sec: 8.0
   bottom_band_ratio: 0.22
   change_threshold: 6.0
 

@@ -11,6 +11,7 @@ import { MetricsChips } from "@/components/case-metrics";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import type { JobPauseState } from "@/lib/jobs";
+import { cn } from "@/lib/utils";
 
 type EnvItem = { key: string; label: string; ok: boolean; detail: string; required: boolean };
 type EnvResult = {
@@ -95,6 +96,7 @@ type Job = {
   id: string;
   datasetName: string;
   status: string;
+  completed?: boolean;
   backend: string;
   caseId: string | null;
   passed?: number;
@@ -214,7 +216,7 @@ type TtsLibraryStatus = {
 const PARAM_FALLBACK: RunParams = {
   step_wait_sec: 3,
   head_delay_sec: 1,
-  tail_sec: 5,
+  tail_sec: 0,
   fps: 1,
   max_retries: 3,
   step_settle_sec: 1,
@@ -224,8 +226,8 @@ const PARAM_FALLBACK: RunParams = {
   asr_interval_sec: 0.3,
   asr_early_stop: false,
   latency_enabled: true,
-  latency_window_sec: 8,
-  mos_enabled: true,
+  latency_window_sec: 12,
+  mos_enabled: false,
   mos_window_sec: 5,
   mos_input_device: "",
   wake_enabled: true,
@@ -296,7 +298,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     return sessionStorage.getItem(DATASET_ID_KEY) || "__builtin_v012__";
   });
   const [caseId, setCaseId] = useState("");
-  const [backend, setBackend] = useState<"auto" | "vl" | "mock">("mock");
+  const [modelJudgeEnabled, setModelJudgeEnabled] = useState(true);
   const [calBackend, setCalBackend] = useState<"auto" | "vl" | "mock">("vl");
   /** pending = 只校准未通过（默认）；all = 全部重新校准 */
   const [calScope, setCalScope] = useState<"pending" | "all">("pending");
@@ -366,6 +368,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       if (!res.ok) throw new Error(data.error || "读取配置默认值失败");
       if (data.defaults) {
         const defaults = { ...PARAM_FALLBACK, ...data.defaults };
+        if (section === "run") defaults.mos_enabled = PARAM_FALLBACK.mos_enabled;
         paramDefaults.current = defaults;
         setParams(defaults);
       }
@@ -374,7 +377,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     } catch (e) {
       pushLog(`config defaults FAIL ${String(e)}`);
     }
-  }, [pushLog]);
+  }, [pushLog, section]);
 
   function setParam<K extends keyof RunParams>(key: K, raw: string) {
     if (
@@ -926,7 +929,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           }
           const job = (await res.json()) as Job;
           setActive(job);
-          pushLog(`恢复任务视图 ${job.id} status=${job.status}`);
+          pushLog(`恢复任务视图 ${job.id} ${job.completed ? "已完成" : `status=${job.status}`}`);
         } catch (e) {
           pushLog(`恢复任务失败 ${String(e)}`);
         }
@@ -1186,7 +1189,12 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         body: JSON.stringify(
           demo
             ? { demo: true }
-            : { datasetId, caseId: caseId || null, backend, params: changedRunParams() }
+            : {
+                datasetId,
+                caseId: caseId || null,
+                backend: modelJudgeEnabled ? "vl" : "mock",
+                params: { ...changedRunParams(), mos_enabled: params.mos_enabled },
+              }
         ),
       });
       const data = (await res.json()) as Job;
@@ -1221,7 +1229,11 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   };
 
   return (
-    <div className={section === "run" ? "grid gap-6 lg:grid-cols-[1.1fr_0.9fr]" : "mx-auto max-w-4xl space-y-6"}>
+    <div className={cn({
+      "grid gap-6 lg:grid-cols-[1.1fr_0.9fr]": section === "run",
+      "flex flex-1 flex-col gap-6": section === "datasets",
+      "mx-auto max-w-4xl space-y-6": section !== "run" && section !== "datasets",
+    })}>
       <div className={section === "run" ? "lg:col-span-2 space-y-1" : "space-y-1"}>
         <h1 className="text-xl font-semibold tracking-tight">{pageTitle}</h1>
         <p className="text-sm text-muted-foreground">{pageDesc}</p>
@@ -1357,13 +1369,13 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       ) : null}
 
       {section === "datasets" ? (
-        <section className="animate-rise space-y-6">
-        <Card>
+        <section className="animate-rise flex flex-1 flex-col">
+        <Card className="flex flex-1 flex-col">
           <CardHeader>
             <CardTitle className="text-xl font-semibold">数据集</CardTitle>
             <CardDescription>上传 TestApp 风格 Excel/CSV，选用后供预合成、校准与开测共用。</CardDescription>
           </CardHeader>
-          <CardContent className="space-y-4">
+          <CardContent className="flex flex-1 flex-col gap-4">
 
             <div className="space-y-2">
               <Label htmlFor="file">上传数据集</Label>
@@ -1375,9 +1387,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 onChange={(e) => void onUpload(e.target.files?.[0] || null)}
               />
             </div>
-            <div className="space-y-2">
+            <div className="flex flex-1 flex-col gap-2">
               <Label>选用数据集</Label>
-              <ul className="max-h-64 divide-y overflow-y-auto rounded-md border border-input bg-background">
+              <ul className="flex-1 divide-y rounded-md border border-input bg-background">
                 {datasets.length === 0 ? (
                   <li className="px-3 py-4 text-sm text-muted-foreground">暂无数据集，请先上传</li>
                 ) : (
@@ -1829,18 +1841,21 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                   placeholder="留空跑全部；也可填单个编号"
                 />
               </div>
-              <div className="space-y-2">
-                <Label htmlFor="backend">评判后端</Label>
-                <select
-                  id="backend"
-                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
-                  value={backend}
-                  onChange={(e) => setBackend(e.target.value as "auto" | "vl" | "mock")}
-                >
-                  <option value="mock">mock</option>
-                  <option value="vl">vl</option>
-                  <option value="auto">auto</option>
-                </select>
+              <div className="space-y-1.5 self-end rounded-md border border-border px-3 py-2">
+                <label className="flex items-center gap-2 text-sm font-medium">
+                  <input
+                    type="checkbox"
+                    checked={modelJudgeEnabled}
+                    onChange={(e) => setModelJudgeEnabled(e.target.checked)}
+                    aria-describedby="model-judge-help"
+                  />
+                  开启模型评判秒控结果
+                </label>
+                <p id="model-judge-help" className="text-xs text-muted-foreground">
+                  {modelJudgeEnabled
+                    ? "使用「系统配置」中的 vl_eval 模型评判。"
+                    : "有截图且预期结果非空时，判定 GUI 通过。"}
+                </p>
               </div>
             </div>
 
@@ -1906,7 +1921,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="p-tail" className="text-xs text-muted-foreground">
-                    尾录时长（秒）
+                    观察结束后额外录制（秒）
                   </Label>
                   <Input
                     id="p-tail"
@@ -2002,10 +2017,10 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                     checked={params.latency_enabled}
                     onChange={(e) => setBoolParam("latency_enabled", e.target.checked)}
                   />
-                  {params.use_text_interface ? "文字指令时延（录屏离线分析）" : "端到端时延（pull 后离线）"}
+                  {params.use_text_interface ? "文字指令时延（S50 日志）" : "端到端时延（S50 日志）"}
                 </label>
                 <div className="space-y-1">
-                  <Label className="text-xs text-muted-foreground">时延窗口（秒，离线抽帧）</Label>
+                  <Label className="text-xs text-muted-foreground">指令执行等待窗口（秒）</Label>
                   <Input
                     type="number"
                     min={0.5}
@@ -2171,7 +2186,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
               <CardTitle className="text-xl font-semibold">当前任务</CardTitle>
-              {active ? <RunStatusBadge status={active.status} pauseState={active.pauseState} /> : <Badge variant="outline">空闲</Badge>}
+              {active ? <RunStatusBadge status={active.status} completed={active.completed} pauseState={active.pauseState} /> : <Badge variant="outline">空闲</Badge>}
             </div>
             <CardDescription>
               {active
@@ -2285,7 +2300,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                         </div>
                         <div className="font-semibold">
                           {agg.latency_mean_sec != null
-                            ? `${agg.latency_mean_sec.toFixed(1)}s`
+                            ? `${agg.latency_mean_sec.toFixed(3)}s`
                             : "—"}
                         </div>
                       </div>
@@ -2300,7 +2315,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                     </div>
                   );
                 })()}
-                {active.error ? <p className="text-sm text-rose-700">{active.error}</p> : null}
+                {!active.completed && active.error ? <p className="text-sm text-rose-700">{active.error}</p> : null}
                 <ul className="max-h-72 space-y-2 overflow-y-auto">
                   {(active.progress?.cases?.length
                     ? active.progress.cases.map((c) => {

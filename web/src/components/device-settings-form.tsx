@@ -33,7 +33,7 @@ const sections: { key: string; title: string; labels: Record<string, string> }[]
     fallback_sapi: "Edge TTS 失败时回退到 SAPI", library_dir: "预合成语音库目录", prefer_library: "优先使用预合成语音库",
   } },
   { key: "run", title: "用例执行与唤醒", labels: {
-    step_wait_sec: "每条语料的默认等待（秒）", head_delay_sec: "开录后等待（秒）", tail_sec: "结束前额外录制（秒）",
+    step_wait_sec: "每条语料的默认等待（秒）", head_delay_sec: "开录后等待（秒）", tail_sec: "观察结束后额外录制（秒）",
     return_home_after_case: "用例结束后返回桌面", return_home_wait_sec: "返回桌面后等待（秒）",
     judge_async: "后台并行判分", judge_parallel: "判分并发数", wake_enabled: "用例开始前唤醒",
     wake_text: "唤醒词", wake_wait_sec: "唤醒后等待（秒）", skip_launch_ads: "尝试跳过开屏广告",
@@ -50,8 +50,8 @@ const sections: { key: string; title: string; labels: Record<string, string> }[]
     bottom_band_ratio: "底部识别区域高度占比", ignore_texts: "忽略的提示文本（每行一条）",
   } },
   { key: "latency", title: "端到端时延", labels: {
-    enabled: "启用时延统计", fps: "时延分析帧率（帧/秒）", window_sec: "语音结束后的观察窗口（秒）",
-    bottom_band_ratio: "忽略的底部区域高度占比", change_threshold: "画面变化阈值",
+    enabled: "启用时延统计", fps: "图像分析帧率（帧/秒）", window_sec: "指令执行等待窗口（秒）",
+    bottom_band_ratio: "图像分析忽略的底部占比", change_threshold: "图像分析画面变化阈值",
   } },
   { key: "mos", title: "音质 MOS", labels: {
     enabled: "启用 MOS 评判", source: "音频来源", window_sec: "采音窗口（秒）", sample_rate: "采样率（Hz）",

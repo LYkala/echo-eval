@@ -1,8 +1,10 @@
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import fs from "fs";
 import path from "path";
-import { getDataset } from "./datasets";
+import { resolveDownload } from "./datasets";
+import { getJobCaseStatus } from "./job-case-status";
 import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
+import { pythonChildEnv } from "./python-env";
 import {
   materializeJobConfig,
   sanitizeOverrides,
@@ -24,6 +26,7 @@ export type CaseMetricsBrief = {
   latency_measured?: number;
   latency_no_action?: number;
   latency_total?: number;
+  actual_paths?: Array<"fast" | "slow">;
   mos_mean?: number | null;
   mos_scored?: number;
   mos_na?: number;
@@ -38,6 +41,9 @@ export type JobCaseResult = {
   error?: string;
   report_path?: string;
   evaluation_path?: string;
+  path_labels?: string[];
+  started_at?: string;
+  finished_at?: string;
   metrics?: CaseMetricsBrief;
 };
 
@@ -52,7 +58,11 @@ export type JobProgressCase = {
   device_label?: string;
   judge_status?: string;
   judge_label?: string;
-  /** Populated once device capture finishes (for cancel/partial history). */
+  error?: string;
+  path_labels?: string[];
+  started_at?: string;
+  finished_at?: string;
+  /** Populated when the case artifact directory is created. */
   run_dir?: string;
 };
 
@@ -76,9 +86,11 @@ export type JobMeta = {
   id: string;
   datasetId: string;
   datasetName: string;
+  datasetSourcePath?: string;
   caseId: string | null;
   backend: "auto" | "vl" | "mock";
   status: JobStatus;
+  completed?: boolean;
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
@@ -147,11 +159,13 @@ export function markProgressInterrupted(
   label = "已停止"
 ): JobProgress | undefined {
   if (!progress?.cases?.length) return progress;
+  const interruptedAt = new Date().toISOString();
   const cases = progress.cases.map((c) => {
     const deviceBusy = ["pending", "running"].includes(c.device_status || "");
     const judgeBusy = ["pending", "queued", "running", ""].includes(c.judge_status || "");
     const statusBusy = ["pending", "running", "queued"].includes(c.status || "");
     if (!deviceBusy && !judgeBusy && !statusBusy) return c;
+    if (c.status === "pending" && c.device_status === "pending" && !c.started_at && !c.run_dir) return c;
     return {
       ...c,
       status: statusBusy ? "cancelled" : c.status,
@@ -161,6 +175,7 @@ export function markProgressInterrupted(
       device_label: deviceBusy ? label : c.device_label,
       judge_status: judgeBusy ? "skipped" : c.judge_status,
       judge_label: judgeBusy ? label : c.judge_label,
+      finished_at: c.finished_at || (c.started_at && c.device_status === "running" ? interruptedAt : undefined),
     };
   });
   return { ...progress, cases, phase: "cancelled", phase_label: label, device_phase_label: label, judge_phase_label: label };
@@ -211,8 +226,43 @@ function jobDir(id: string): string {
   return path.join(jobsRoot(), safeId(id));
 }
 
+export function resolveJobDataset(job: JobMeta): string {
+  const ext = path.extname(job.datasetSourcePath ?? "").toLowerCase();
+  if ([".xlsx", ".xlsm", ".csv", ".txt"].includes(ext)) {
+    const snapshot = path.join(jobDir(job.id), `dataset${ext}`);
+    if (fs.existsSync(snapshot)) return snapshot;
+  }
+  return resolveDownload(job.datasetId).absolutePath;
+}
+
 function pausePath(id: string): string {
   return path.join(jobDir(id), "pause.requested");
+}
+
+function appCleanupPath(id: string): string {
+  return path.join(jobDir(id), "case-apps.json");
+}
+
+function cleanupStoppedJobApps(job: JobMeta): void {
+  const pendingPath = appCleanupPath(job.id);
+  if (!fs.existsSync(pendingPath)) return;
+  const configPath = path.join(jobDir(job.id), "device.override.json");
+  const logPath = job.logPath || path.join(jobDir(job.id), "run.log");
+  const result = spawnSync(pythonBin(), [
+    "-B", "-c",
+    "import sys; from echo_eval.device.app_cleanup import cleanup_interrupted_job; cleanup_interrupted_job(*sys.argv[1:])",
+    configPath, pendingPath,
+  ], {
+    cwd: repoRoot(), env: pythonChildEnv(), encoding: "utf8", windowsHide: true, timeout: 15_000,
+  });
+  const warning = result.error || result.status !== 0
+    ? `\n[echo-eval][warn] 停止任务后清理 App 失败: ${result.error?.message || `退出码 ${result.status}`}\n`
+    : "";
+  try {
+    fs.appendFileSync(logPath, `${result.stdout || ""}${result.stderr || ""}${warning}`, "utf-8");
+  } catch (error) {
+    console.warn(`写入 App 清理日志失败（${job.id}）`, error);
+  }
 }
 
 function writeJob(job: JobMeta): void {
@@ -265,6 +315,13 @@ export function loadCaseMetricsBrief(runDir: string): CaseMetricsBrief | undefin
     brief.latency_total = Number(latSrc.total ?? 0);
     brief.latency_measured = Number(latSrc.measured ?? 0);
     brief.latency_no_action = Number(latSrc.no_action ?? 0);
+    if (latSrc.mode === "secperf" && Array.isArray(latSrc.utterances)) {
+      const paths = new Set<"fast" | "slow">();
+      for (const row of latSrc.utterances) {
+        if (row?.actual_path === "fast" || row?.actual_path === "slow") paths.add(row.actual_path);
+      }
+      brief.actual_paths = [...paths];
+    }
     // Only expose a mean when at least one utterance was measured.
     brief.latency_mean_sec =
       brief.latency_measured > 0 &&
@@ -380,8 +437,9 @@ export function harvestJobResults(job: JobMeta): JobCaseResult[] {
     if (!started) continue;
 
     const existing = byId.get(c.case_id);
-    let runDir = (c.run_dir || existing?.run_dir || "").trim();
-    if (!runDir || !fs.existsSync(runDir)) {
+    const hasRecordedMetadata = c.path_labels !== undefined;
+    let runDir = (c.run_dir || (!hasRecordedMetadata ? existing?.run_dir : "") || "").trim();
+    if (!hasRecordedMetadata && (!runDir || !fs.existsSync(runDir))) {
       runDir = findCaseRunDir(c.case_id, job.startedAt || job.createdAt);
     }
 
@@ -389,24 +447,32 @@ export function harvestJobResults(job: JobMeta): JobCaseResult[] {
     if (passed === null && runDir) {
       const ev = readJsonFile(path.join(runDir, "evaluation.json"));
       if (ev && typeof ev.passed === "boolean") passed = ev.passed;
-      else if (existing && typeof existing.passed === "boolean") passed = existing.passed;
-    } else if (passed === null && existing && typeof existing.passed === "boolean") {
+      else if (existing?.run_dir === runDir && typeof existing.passed === "boolean") passed = existing.passed;
+    } else if (!hasRecordedMetadata && passed === null && existing && typeof existing.passed === "boolean") {
       passed = existing.passed;
     }
+
+    const previousAttempt = !hasRecordedMetadata || (Boolean(runDir) && runDir === existing?.run_dir)
+      ? existing : undefined;
 
     const row: JobCaseResult = {
       case_id: c.case_id,
       name: c.name || existing?.name || c.case_id,
       passed,
-      run_dir: runDir || existing?.run_dir || "",
-      error: existing?.error,
+      run_dir: runDir || previousAttempt?.run_dir || "",
+      error: c.error || previousAttempt?.error || (c.status === "error"
+        ? (c.device_status === "error" ? c.device_label : c.judge_label)
+        : undefined),
+      path_labels: c.path_labels ?? previousAttempt?.path_labels,
+      started_at: c.started_at || previousAttempt?.started_at,
+      finished_at: c.finished_at || previousAttempt?.finished_at,
       report_path:
-        existing?.report_path ||
+        previousAttempt?.report_path ||
         (runDir && fs.existsSync(path.join(runDir, "report.md"))
           ? path.join(runDir, "report.md")
           : undefined),
       evaluation_path:
-        existing?.evaluation_path ||
+        previousAttempt?.evaluation_path ||
         (runDir && fs.existsSync(path.join(runDir, "evaluation.json"))
           ? path.join(runDir, "evaluation.json")
           : undefined),
@@ -465,7 +531,7 @@ export function mergeProgressForRerun(
   for (const c of incoming.cases || []) {
     if (!c?.case_id || !updated.has(c.case_id)) continue;
     const old = byId.get(c.case_id);
-    byId.set(c.case_id, old ? { ...old, ...c, index: old.index } : { ...c });
+    byId.set(c.case_id, old ? { ...c, index: old.index } : { ...c });
   }
 
   const cases: JobProgressCase[] = [];
@@ -585,7 +651,30 @@ export function readJob(id: string): JobMeta | null {
       return metrics ? { ...r, metrics } : r;
     });
   }
+  job.completed = hasCompletedRun(job);
   return job;
+}
+
+function hasCompletedRun(job: JobMeta): boolean {
+  if (!["passed", "failed", "error"].includes(job.status) || !job.finishedAt) return false;
+  if (job.demo) return Boolean(job.results?.length);
+
+  const progress = job.progress;
+  const resolvedIds = new Set((job.results ?? []).map((row) => row.case_id));
+  if (progress && (
+    progress.phase !== "finished" || progress.total < 1 || progress.cases?.length !== progress.total ||
+    progress.cases.some((row) => !["passed", "failed", "error", "skipped"].includes(row.status) || !resolvedIds.has(row.case_id))
+  )) return false;
+  if (job.caseId && !job.caseId.split(",").every((value) => resolvedIds.has(value.trim()))) return false;
+
+  const startedAt = Date.parse(job.startedAt || job.createdAt);
+  if (!Number.isFinite(startedAt)) return false;
+  // Neither completed progress nor a summary from an older attempt is enough.
+  if (progress?.updated_at && Date.parse(progress.updated_at) >= startedAt) return true;
+  if (!job.summaryPath) return false;
+  const summary = readJsonFile(job.summaryPath);
+  if (!summary || !Array.isArray(summary.results) || summary.results.length === 0) return false;
+  return Date.parse(String(summary.finished_at ?? "")) >= startedAt;
 }
 
 export function listJobs(): JobMeta[] {
@@ -741,6 +830,7 @@ export function ensureDemoJob(opts?: { force?: boolean }): JobMeta {
     caseId: null,
     backend: "vl",
     status: failed > 0 ? "failed" : "passed",
+    completed: true,
     createdAt: "2026-11-24T12:36:22.000Z",
     finishedAt: "2026-11-24T12:40:05.000Z",
     demo: true,
@@ -775,12 +865,13 @@ export function createAndStartJob(opts: {
     throw new Error("已有测试任务在运行");
   }
 
-  const ds = getDataset(opts.datasetId);
-  if (!ds) throw new Error(`数据集不存在: ${opts.datasetId}`);
+  const { meta: ds, absolutePath: datasetPath } = resolveDownload(opts.datasetId);
 
   const id = newJobId();
   const dir = jobDir(id);
   ensureDir(dir);
+  const datasetSourcePath = path.join(dir, `dataset${path.extname(datasetPath).toLowerCase()}`);
+  fs.copyFileSync(datasetPath, datasetSourcePath);
   const logPath = path.join(dir, "run.log");
   const params = sanitizeOverrides(opts.params);
 
@@ -788,6 +879,7 @@ export function createAndStartJob(opts: {
     id,
     datasetId: ds.id,
     datasetName: ds.name,
+    datasetSourcePath,
     caseId: opts.caseId || null,
     backend: opts.backend || "auto",
     status: "queued",
@@ -809,7 +901,7 @@ export function createAndStartJob(opts: {
     "--config",
     configPath,
     "--excel",
-    ds.storedPath,
+    datasetSourcePath,
     "--backend",
     job.backend,
   ];
@@ -825,15 +917,11 @@ export function createAndStartJob(opts: {
   const logFd = fs.openSync(logPath, "a");
   const child = spawn(pythonBin(), args, {
     cwd: root,
-    env: {
-      ...process.env,
-      PYTHONPATH: path.join(root, "src"),
-      PYTHONUNBUFFERED: "1",
-      PYTHONIOENCODING: "utf-8",
-      PYTHONUTF8: "1",
+    env: pythonChildEnv({
       ECHO_EVAL_PROGRESS_FILE: progressPath,
       ECHO_EVAL_PAUSE_FILE: pausePath(id),
-    },
+      ECHO_EVAL_APP_CLEANUP_FILE: appCleanupPath(id),
+    }),
     stdio: ["ignore", logFd, logFd],
     windowsHide: true,
   });
@@ -846,6 +934,7 @@ export function createAndStartJob(opts: {
     fs.closeSync(logFd);
     // Read raw job.json (avoid harvest side-effects before merging summary).
     const rawPath = path.join(jobDir(id), "job.json");
+    if (!fs.existsSync(rawPath)) return;
     let latest: JobMeta = job;
     try {
       latest = JSON.parse(fs.readFileSync(rawPath, "utf-8")) as JobMeta;
@@ -924,7 +1013,7 @@ export function createAndStartJob(opts: {
  */
 export function rerunJobOverwrite(
   jobId: string,
-  opts: { mode: "case" | "failed"; caseId?: string }
+  opts: { mode: "case" | "non_success"; caseId?: string }
 ): JobMeta {
   if (hasActiveRunJob()) {
     throw new Error("已有测试任务在运行，请先停止");
@@ -946,6 +1035,7 @@ export function rerunJobOverwrite(
   const results = [...(job.results || [])];
   const previousProgress = readProgress(job.id) || job.progress;
   const originalCaseId = job.caseId;
+  const datasetPath = resolveJobDataset(job);
   let caseIds: string[] = [];
   if (opts.mode === "case") {
     const cid = (opts.caseId || "").trim();
@@ -953,18 +1043,32 @@ export function rerunJobOverwrite(
     // Any case id is allowed (pass / fail / error / never finished).
     caseIds = [cid];
   } else {
-    caseIds = results
-      .filter((r) => r.passed === false || (r.passed === null && Boolean(r.error)))
-      .map((r) => r.case_id)
-      .filter(Boolean);
-    if (!caseIds.length) throw new Error("没有失败/错误用例可重跑");
+    const readScope = [
+      "import json, sys",
+      "from echo_eval.cases.excel_cases import load_cases",
+      "print(json.dumps([case.case_id for case in load_cases(sys.argv[1], case_id=sys.argv[2] or None)]))",
+    ].join("\n");
+    const scope = spawnSync(pythonBin(), ["-B", "-c", readScope, datasetPath, originalCaseId || ""], {
+      cwd: repoRoot(), env: pythonChildEnv(), encoding: "utf8", windowsHide: true, timeout: 15_000,
+    });
+    if (scope.error || scope.status !== 0) {
+      const reason = scope.error?.message || (scope.stderr || scope.stdout || "").trim();
+      throw new Error(`读取任务原始用例范围失败${reason ? `：${reason}` : ""}`);
+    }
+    const originalIds: string[] = JSON.parse(scope.stdout.trim().split(/\r?\n/).at(-1) ?? "[]");
+    if (!originalIds.length) throw new Error("原评测集没有可执行的用例");
+    const resultById = new Map(results.map((row) => [row.case_id, row]));
+    const progressById = new Map((previousProgress?.cases ?? []).map((row) => [row.case_id, row]));
+    caseIds = originalIds.filter(
+      (id) => getJobCaseStatus(resultById.get(id), progressById.get(id), job.status) !== "passed"
+    );
+    if (!caseIds.length) throw new Error("任务范围内的用例已全部成功");
   }
-
-  const ds = getDataset(job.datasetId);
-  if (!ds) throw new Error(`数据集不存在: ${job.datasetId}`);
 
   const dir = jobDir(job.id);
   ensureDir(dir);
+  const datasetSourcePath = path.join(dir, `dataset${path.extname(datasetPath).toLowerCase()}`);
+  if (datasetPath !== datasetSourcePath) fs.copyFileSync(datasetPath, datasetSourcePath);
   const logPath = job.logPath || path.join(dir, "run.log");
   const params = sanitizeOverrides(job.params);
   // Jobs created before the text interface used voice input.
@@ -972,13 +1076,18 @@ export function rerunJobOverwrite(
   const configPath = materializeJobConfig(path.join(dir, "device.override.json"), params);
   const progressPath = path.join(dir, "progress.json");
   fs.rmSync(pausePath(job.id), { force: true });
+  const selectionPath = path.join(dir, "rerun.case-ids.json");
+  fs.writeFileSync(selectionPath, JSON.stringify(caseIds), "utf-8");
+  const rerunIds = new Set(caseIds);
 
   // Keep full history on disk; do not narrow job.caseId to the rerun subset.
   job.status = "running";
+  job.completed = false;
   job.pauseSupported = true;
   job.startedAt = new Date().toISOString();
   job.finishedAt = undefined;
   job.error = undefined;
+  job.datasetSourcePath = datasetSourcePath;
   job.results = results;
   job.progress = previousProgress;
   writeJob(job);
@@ -998,25 +1107,21 @@ export function rerunJobOverwrite(
     "--config",
     configPath,
     "--excel",
-    ds.storedPath,
+    datasetSourcePath,
     "--backend",
     job.backend,
-    "--case-id",
-    caseIds.join(","),
+    "--case-ids-file",
+    selectionPath,
   ];
 
   const logFd = fs.openSync(logPath, "a");
   const child = spawn(pythonBin(), args, {
     cwd: root,
-    env: {
-      ...process.env,
-      PYTHONPATH: path.join(root, "src"),
-      PYTHONUNBUFFERED: "1",
-      PYTHONIOENCODING: "utf-8",
-      PYTHONUTF8: "1",
+    env: pythonChildEnv({
       ECHO_EVAL_PROGRESS_FILE: progressPath,
       ECHO_EVAL_PAUSE_FILE: pausePath(job.id),
-    },
+      ECHO_EVAL_APP_CLEANUP_FILE: appCleanupPath(job.id),
+    }),
     stdio: ["ignore", logFd, logFd],
     windowsHide: true,
   });
@@ -1028,6 +1133,7 @@ export function rerunJobOverwrite(
     if (live.get(job.id) === child) live.delete(job.id);
     fs.closeSync(logFd);
     const rawPath = path.join(jobDir(job.id), "job.json");
+    if (!fs.existsSync(rawPath)) return;
     let latest: JobMeta = job;
     try {
       latest = JSON.parse(fs.readFileSync(rawPath, "utf-8")) as JobMeta;
@@ -1053,8 +1159,10 @@ export function rerunJobOverwrite(
     }
 
     let newRows: JobCaseResult[] = [];
+    let fatalReason: string | undefined;
     try {
       const log = fs.readFileSync(logPath).subarray(logStart).toString("utf-8");
+      fatalReason = log.match(/^run: FAIL\r?\n([^\r\n]+)/m)?.[1]?.trim();
       const matches = [...log.matchAll(/summary_path:\s*(.+)/g)];
       const lastSummary = matches.length ? matches[matches.length - 1][1].trim() : "";
       if (lastSummary && fs.existsSync(lastSummary)) {
@@ -1075,7 +1183,7 @@ export function rerunJobOverwrite(
       if (r?.case_id && !byId.has(r.case_id)) byId.set(r.case_id, r);
     }
     for (const row of newRows) {
-      if (row?.case_id && caseIds.includes(row.case_id)) byId.set(row.case_id, row);
+      if (row?.case_id && rerunIds.has(row.case_id)) byId.set(row.case_id, row);
     }
     const harvested = harvestJobResults({
       ...latest,
@@ -1083,7 +1191,7 @@ export function rerunJobOverwrite(
       progress: latest.progress,
     });
     for (const h of harvested) {
-      if (caseIds.includes(h.case_id)) byId.set(h.case_id, h);
+      if (rerunIds.has(h.case_id)) byId.set(h.case_id, h);
     }
     // Preserve original order when possible.
     const ordered: JobCaseResult[] = [];
@@ -1111,9 +1219,15 @@ export function rerunJobOverwrite(
       return;
     }
 
-    latest.status = statusFromResults(latest, code);
-    if (code && code !== 0 && (latest.errors || 0) > 0 && !latest.error) {
-      latest.error = `重跑退出码 ${code}`;
+    const interrupted = code !== 0 && !newRows.length;
+    latest.status = interrupted ? "error" : statusFromResults(latest, code);
+    if (!latest.error && interrupted) {
+      latest.error = fatalReason
+        ? `重跑中断，${fatalReason}`
+        : `重跑中断（退出码 ${code ?? "未知"}）。详情见任务日志。`;
+    } else if (!latest.error && code === 2) {
+      const rerunErrors = newRows.filter((row) => row.passed === null).length;
+      latest.error = `本次重跑已完成，${rerunErrors} 条用例执行出错。可筛选「错误」查看详情。`;
     }
     writeJob(latest);
   });
@@ -1290,6 +1404,7 @@ export function cancelJob(id: string): JobMeta | null {
   if (!killJobProcess(live.get(id), job.pid)) {
     throw new Error("测试任务进程仍在运行，停止失败，请重试");
   }
+  cleanupStoppedJobApps(job);
   fs.rmSync(pausePath(id), { force: true });
   delete job.pauseState;
   job.progress = readProgress(id) || job.progress;

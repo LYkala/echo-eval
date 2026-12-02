@@ -6,31 +6,20 @@
 
 | 阶段 | 做什么 |
 |------|--------|
-| **现场** | 唤醒/用例播报（默认 edge-tts）→ **短 ASR 采图** → **主机麦录 MOS** |
-| **pull 后后台** | GUI VL、ASR VL、**离线时延**、MOS 打分 |
-
-现场不再为时延做高频 screencap；时延从 `capture.mp4` 按 `play_end_offset_sec` 抽帧离线算。
+| **现场** | 唤醒与下发语料、录屏、ASR 采图或录音。用例设备部分结束后读取一次 SecPerf。 |
+| **后台** | GUI VL、ASR VL、MOS 打分 |
 
 ASR 默认 `capture_mode: offline`：录屏结束后按同样时间轴从 `capture.mp4` 抽帧，适合字幕一闪而过；`live`/`hybrid` 仍保留现场截屏路径。
 
-## P2 端到端时延（离线）
+## P2 端到端时延（SecPerf）
 
-**定义**：`play_end`（主机 TTS 播完）→ 画面**首变**（忽略底部识别条文字变化）。
+语音播放结束或 ADB 文字广播返回后，立即通过 `adb shell date +%s.%N` 读取 S50 系统时间。用例结束后读取 `files/secperf/secperf.log`，按语料文本和下发时间找到 `ASR ENTRY`，再按 `trace` 取首个目标动作的 `ACTION START.epochMs`。为云端解析采集的截图会跳过。两个时间统一为 UTC 后相减，详情和导出以北京时间展示。
 
-笔记本播放函数返回后立即通过 `adb shell date +%s.%N` 读取 S50 系统时间。减去录制命令发出前以相同方式采集的参考时间，得到 `play_end_offset_sec`。录像定位仍以发起录制为参考，读数受 ADB 请求耗时和录像实际起始位置影响。
+有 `turn_` 目标动作的端侧直达标为快路径，有 `cloud_` 目标动作的语料标为慢路径。当前统一按这两类记录实际执行类型。日志读取失败、无法唯一关联或未见目标动作时，保留相应状态。若动作早于采到的起点，保留原始差值并标记为「动作早于起点」。这些差值不计入平均时延。
 
-开启 S50 文字接口时，每条语料用 ADB 广播下发。广播返回后立即用 `adb shell date +%s.%N` 读取设备系统时间，作为 `latency_started_at`，换算为录屏偏移 `latency_start_offset_sec`。以广播前画面为基线，沿用录屏画面首变作为终点。如果起点后的第一帧已变化，结果记录为 0 秒。启用时延分析时，每条文字指令至少等待完整的观察窗口再下发下一条。
+开启时延后，语音和文字模式每句至少等待 `latency.window_sec`（默认 12 秒）。关闭时延后仍读取日志识别实测路径。GUI 判分继续使用录屏。
 
-| 项 | 默认 |
-|----|------|
-| 输入 | `capture.mp4` + timeline `play_end_offset_sec` |
-| 基线 | TTS 播放中段抽一帧（说完前 UI 尚未变） |
-| 采帧 | 说完后约 10 fps，窗口 `latency.window_sec`（默认 8s） |
-| 忽略区域 | 底部 `bottom_band_ratio`（默认 0.22） |
-| 超时 | `status=no_action`（无操控） |
-| 精度 | 报告到 **0.1s** |
-
-产物：`latency_frames/`、`timeline.steps[].latency`、`latency_summary.json`、`report.md` 时延节。
+证据保存在 `timeline.steps[].latency`、`latency_summary.json` 和 `report.md` 中。
 
 ## P3 TTS MOS
 

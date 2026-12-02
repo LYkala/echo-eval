@@ -21,10 +21,10 @@ export function RunRerunControls({
 
   async function rerun() {
     if (busy || disabled) return;
-    const mode = caseId ? "case" : "failed";
+    const mode = caseId ? "case" : "non_success";
     const tip = caseId
       ? `重新执行用例 ${caseId}？将覆盖本任务中该条历史结果。`
-      : "重新执行全部失败/错误用例？将覆盖本任务中对应历史结果。";
+      : "重跑本任务内所有非成功用例？包括失败、错误、跳过、已停止和未执行的用例。";
     if (!window.confirm(tip)) return;
     setBusy(true);
     setMsg("");
@@ -54,7 +54,7 @@ export function RunRerunControls({
         disabled={busy || disabled}
         onClick={() => void rerun()}
       >
-        {busy ? "重跑中…" : label || (caseId ? "重跑本条" : "重跑全部失败")}
+        {busy ? "重跑中…" : label || (caseId ? "重跑本条" : "重跑全部非成功用例")}
       </Button>
       {msg ? <span className="max-w-[14rem] text-right text-xs text-muted-foreground">{msg}</span> : null}
     </span>

@@ -85,3 +85,19 @@ def test_merge_noncontiguous_same_id(tmp_path: Path):
     assert [s.text for s in a1.steps] == ["第一句", "第二句"]
     assert a1.precondition_steps == ["回桌面"]
     assert a1.round_count == 2
+
+
+def test_path_labels_preserve_utterance_rows_and_deduplicate(tmp_path: Path):
+    source = tmp_path / "paths.csv"
+    source.write_text(
+        "用例ID,用例名称,用例分类,文本语料,预期结果\n"
+        "A,播放器,快路径,打开播放器,显示播放器\n"
+        "A,播放器,慢路径,点击黄色图标,图标打开\n"
+        "A,播放器,快路径,返回,回上一级\n"
+        "A,播放器,中路径,点击标题,进入详情\n",
+        encoding="utf-8",
+    )
+    case, = load_cases(source)
+    assert case.path_labels == ["快路径", "慢路径", "中路径"]
+    assert [round_.category for round_ in case.rounds] == ["快路径", "慢路径", "快路径", "中路径"]
+    assert [step.source_row for step in case.steps] == [2, 3, 4, 5]

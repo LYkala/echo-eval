@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -17,7 +18,6 @@ from echo_eval.capture.host_mic import (
     start_host_mic_record,
 )
 from echo_eval.capture.offline_asr_frames import extract_asr_frames_from_video
-from echo_eval.capture.offline_latency import measure_latency_offline
 from echo_eval.capture.post_speech import poll_post_speech, post_speech_meta
 from echo_eval.capture.scrcpy_record import (
     ScrcpyError,
@@ -37,7 +37,9 @@ from echo_eval.config import (
     load_packages_map,
 )
 from echo_eval.device.adb import AdbClient, AdbError
-from echo_eval.device.launch_ads import LAUNCH_AD_WINDOW_SEC, launch_package_from_utterance, skip_launch_ad
+from echo_eval.device.app_cleanup import CaseAppCleanup
+from echo_eval.device.launch_ads import LAUNCH_AD_WINDOW_SEC, launch_app_name, skip_launch_ad
+from echo_eval.device.secperf import summarize_secperf
 from echo_eval.device.system_controls import read_system_snapshot
 from echo_eval.judge.asr import judge_asr_utterance
 from echo_eval.judge.mos import judge_mos_utterance
@@ -48,7 +50,6 @@ from echo_eval.precondition import (
     build_coverage_report,
     prepare_case_precondition,
     print_coverage_report,
-    resolve_opened_package,
 )
 from echo_eval.precondition.cache import PreconditionCache
 from echo_eval.precondition.deterministic import match_system_setting
@@ -78,6 +79,9 @@ class RunResult:
     run_dir: str
     error: str = ""
     evaluation_path: str = ""
+    path_labels: list[str] = field(default_factory=list)
+    started_at: str = ""
+    finished_at: str = ""
     report_path: str = ""
 
 
@@ -115,7 +119,7 @@ class _DeviceCapture:
     tts_meta: list[dict[str, Any]]
     home_after_pull: dict[str, Any]
     extract_frames_flag: bool
-    opened_package: str = ""
+    latency_summary: dict[str, Any] = field(default_factory=dict)
     precondition_info: dict[str, Any] = field(default_factory=dict)
 
 
@@ -215,16 +219,16 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
     lat = payload.get("latency") or {}
     if lat:
         latency_heading = (
-            "## 文字指令时延（接口返回后读取 S50 时间 → 画面首变）"
+            "## 文字指令时延（接口返回后读取 S50 时间 → 目标动作开始）"
             if lat.get("start_event") == "text_broadcast_return"
-            else "## 端到端时延（离线：说完→画面首变，忽略底部文字）"
+            else "## 端到端时延（播放结束后读取 S50 时间 → 目标动作开始）"
         )
         lines.extend(
             [
                 "",
                 latency_heading,
                 "",
-                f"- mode: `{lat.get('mode') or 'offline_video'}`",
+                f"- mode: `{lat.get('mode') or 'secperf'}`",
                 f"- utterances: `{lat.get('total')}`",
                 f"- measured: `{lat.get('measured')}`",
                 f"- no_action: `{lat.get('no_action')}`",
@@ -238,7 +242,8 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
             lines.append(
                 f"- step{row.get('index')}: status=`{row.get('status')}` "
                 f"latency_sec=`{row.get('latency_sec')}` "
-                f"frame=`{row.get('action_frame') or '—'}`"
+                f"start=`{row.get('start_at') or '—'}` end=`{row.get('action_started_at') or '—'}` "
+                f"path=`{row.get('actual_path') or '—'}` action=`{row.get('action') or '—'}`"
             )
 
     mos = payload.get("mos") or {}
@@ -328,6 +333,7 @@ def _prog_device(
     device_status: str,
     device_label: str,
     status: str | None = None,
+    run_dir: Path | None = None,
 ) -> None:
     update_case(
         index=index,
@@ -336,6 +342,7 @@ def _prog_device(
         status=status or ("running" if device_status == "running" else None),
         device_status=device_status,
         device_label=device_label,
+        run_dir=str(run_dir) if run_dir else None,
         phase="device",
         phase_label=f"设备:{device_label}",
         touch_device_current=True,
@@ -350,6 +357,7 @@ def _prog_judge(
     judge_label: str,
     status: str | None = None,
     run_dir: str | Path | None = None,
+    error: str | None = None,
 ) -> None:
     update_case(
         index=index,
@@ -359,6 +367,7 @@ def _prog_judge(
         judge_status=judge_status,
         judge_label=judge_label,
         run_dir=str(run_dir) if run_dir else None,
+        error=error,
         phase="judge",
         phase_label=f"评判:{judge_label}",
         touch_judge_current=True,
@@ -372,11 +381,36 @@ def capture_one_case(
     case_index: int = 1,
     case_total: int = 1,
     extract_frames_flag: bool = True,
-    previous_package: str = "",
     precondition_cache: PreconditionCache | None = None,
     judge_backend: JudgeBackend = "auto",
+    app_cleanup: CaseAppCleanup | None = None,
 ) -> _DeviceCapture:
-    """Device path: precondition → TTS → record → pull → Home. No frames/judge."""
+    """Capture the device evidence and clean up apps before starting the next case."""
+    adb = AdbClient(serial=cfg.adb.resolved_serial, adb_path=cfg.adb.adb_path)
+    cleanup = app_cleanup if app_cleanup is not None else CaseAppCleanup()
+    try:
+        return _capture_one_case(
+            case, cfg, adb=adb, app_cleanup=cleanup, case_index=case_index, case_total=case_total,
+            extract_frames_flag=extract_frames_flag, precondition_cache=precondition_cache, judge_backend=judge_backend,
+        )
+    except BaseException:
+        cleanup.stop(adb, case_id=case.case_id)
+        raise
+
+
+def _capture_one_case(
+    case: EvalCase,
+    cfg: AppConfig,
+    *,
+    adb: AdbClient,
+    app_cleanup: CaseAppCleanup,
+    case_index: int,
+    case_total: int,
+    extract_frames_flag: bool,
+    precondition_cache: PreconditionCache | None,
+    judge_backend: JudgeBackend,
+) -> _DeviceCapture:
+    device_started_at = datetime.now(timezone.utc).isoformat()
     _prog_device(
         case,
         index=case_index,
@@ -386,10 +420,11 @@ def capture_one_case(
         status="running",
     )
     serial = cfg.adb.resolved_serial
-    adb = AdbClient(serial=serial, adb_path=cfg.adb.adb_path)
     state = adb.device_state()
     if not state or not state.ok:
         adb.connect(timeout_sec=cfg.adb.connect_timeout_sec)
+    # Retry only packages left over from a failed or interrupted cleanup.
+    app_cleanup.stop(adb, case_id=case.case_id)
     use_scrcpy = bool(cfg.capture.use_scrcpy)
     if not use_scrcpy and not adb.has_screenrecord():
         raise AdbError("设备无 screenrecord（可改 capture.backend: scrcpy）")
@@ -415,12 +450,14 @@ def capture_one_case(
         "input_mode": input_mode,
         "scene": case.scene,
         "priority": case.priority,
+        "path_labels": case.path_labels,
         "precondition_steps": list(case.precondition_steps),
         "round_count": int(getattr(case, "round_count", 1) or 1),
         "rounds": [
             {
                 "round_index": r.round_index,
                 "source_row": r.source_row,
+                "category": r.category,
                 "utterances": list(r.utterances),
                 "expected": r.expected,
             }
@@ -431,6 +468,7 @@ def capture_one_case(
                 "text": s.text,
                 "wait_sec": s.wait_sec,
                 "round_index": int(getattr(s, "round_index", 1) or 1),
+                "source_row": s.source_row,
             }
             for s in case.steps
         ],
@@ -448,19 +486,19 @@ def capture_one_case(
         device_status="running",
         device_label=f"预置条件（{case_index}/{case_total}）",
         status="running",
+        run_dir=run_dir,
     )
     pre_info = prepare_case_precondition(
         case,
         cfg,
         adb=adb,
-        previous_package=previous_package,
         cache=precondition_cache,
+        app_cleanup=app_cleanup,
     )
     precondition_path = run_dir / "precondition.json"
     precondition_path.write_text(
         json.dumps(pre_info, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    opened_package = str(pre_info.get("opened_package") or "")
     scrcpy_args = list(cfg.capture.scrcpy_extra_args or [])
     recording_volume_settings = []
     if use_scrcpy and "--no-audio" not in scrcpy_args:
@@ -480,10 +518,8 @@ def capture_one_case(
     )
     stimulus_steps: list[dict[str, Any]] = []
     total_execution = 0.0
-    launch_packages = {}
-    if cfg.run.skip_launch_ads:
-        packages_path = cfg.precondition.resolved_packages_path()
-        launch_packages = {**load_object_packages(packages_path), **load_packages_map(packages_path)}
+    packages_path = cfg.precondition.resolved_packages_path()
+    launch_packages = {**load_object_packages(packages_path), **load_packages_map(packages_path)}
     round_expectations = {round_.round_index: round_.expected.strip() for round_ in case.rounds}
     case_expectations = case.exceptions()
     for i, step in enumerate(case.steps, 1):
@@ -506,7 +542,7 @@ def capture_one_case(
             duration = tts.duration_sec or wav_duration_sec(Path(tts.path))
             audio_meta = {"wav": tts.path, "backend": tts.backend, "duration_sec": duration}
         wait_sec = float(step.wait_sec)
-        if text_mode and cfg.latency.enabled:
+        if cfg.latency.enabled:
             # Leave a full observation window before dispatching the next command.
             wait_sec = max(wait_sec, float(cfg.latency.window_sec))
         post = wait_sec
@@ -514,7 +550,9 @@ def capture_one_case(
             post = max(post, float(cfg.asr.window_sec))
         if cfg.mos.enabled:
             post = max(post, float(cfg.mos.window_sec))
-        launch_package = launch_package_from_utterance(step.text, launch_packages)
+        launch_name = launch_app_name(step.text)
+        app_package = launch_packages.get(launch_name, "")
+        launch_package = app_package if cfg.run.skip_launch_ads else ""
         if launch_package:
             next_step = case.steps[i] if i < len(case.steps) else None
             if next_step is not None and "跳过" in next_step.text:
@@ -527,11 +565,14 @@ def capture_one_case(
                 "index": i,
                 "text": step.text,
                 "round_index": step.round_index,
+                "source_row": step.source_row,
                 "expected": round_expectations.get(
                     step.round_index,
                     case_expectations[i - 1] if len(case_expectations) == len(case.steps) else "",
                 ),
                 "launch_package": launch_package,
+                "app_package": app_package,
+                "observe_app_launch": bool(launch_name and launch_name == case.object_name and not app_package),
                 "wait_sec": wait_sec,
                 **audio_meta,
             }
@@ -552,6 +593,7 @@ def capture_one_case(
     remote_dir = cfg.capture.remote_dir.rstrip("/")
     remote_file = f"{remote_dir}/{cfg.capture.remote_filename.lstrip('/')}"
     remote_on_device = remote_file if remote_file.startswith("/") else f"/{remote_file}"
+    recorder_pid_file = f"{remote_on_device}.{uuid.uuid4().hex}.pid" if not use_scrcpy else ""
     local_video = run_dir / "capture.mp4"
     mos_from_video = _mos_use_video_deferred(cfg)
 
@@ -560,6 +602,7 @@ def capture_one_case(
         adb.rm_remote(remote_on_device)
 
     timeline: dict[str, Any] = {
+        "device_started_at": device_started_at,
         "clock_source": "s50_adb",
         "input_mode": input_mode,
         "head_delay_sec": head,
@@ -584,9 +627,22 @@ def capture_one_case(
     scrcpy_meta = None
     proc = None
 
-    recording_reference = adb.device_system_time()
-    last_device_time = recording_reference
-    timeline["record_started_at"] = recording_reference.isoformat()
+    def save_secperf() -> dict[str, Any]:
+        raw, error = "", ""
+        if timeline["steps"]:
+            try:
+                raw = adb.read_secperf_log()
+            except (AdbError, OSError) as exc:
+                error = str(exc)
+                print(f"[echo-eval][warn] SecPerf case={case.case_id}: {error}", flush=True)
+        summary = summarize_secperf(
+            raw, timeline["steps"], text_mode=text_mode, enabled=cfg.latency.enabled,
+            window_sec=cfg.latency.window_sec, read_error=error,
+        )
+        (run_dir / "latency_summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+        return summary
 
     def sample_device_time() -> tuple[str, float]:
         nonlocal last_device_time
@@ -596,36 +652,49 @@ def capture_one_case(
         last_device_time = observed
         return observed.isoformat(), round((observed - recording_reference).total_seconds(), 3)
 
-    recording_timer = time.monotonic()
-    if use_scrcpy:
-        try:
-            scrcpy_proc, scrcpy_meta = start_scrcpy_record(
-                local_video,
-                serial=serial,
-                duration_sec=duration_sec,
-                scrcpy_path=cfg.capture.scrcpy_path,
-                adb_path=cfg.adb.adb_path,
-                audio_codec=cfg.capture.scrcpy_audio_codec,
-                audio_encoder=cfg.capture.scrcpy_audio_encoder,
-                max_size=int(cfg.capture.scrcpy_max_size),
-                video_bit_rate=str(cfg.capture.scrcpy_video_bit_rate),
-                extra_args=scrcpy_args,
-                require_audio=bool(cfg.capture.scrcpy_require_audio),
-            )
-        except ScrcpyError:
-            stop_scrcpy_record(scrcpy_proc)
-            raise
-    else:
-        proc = adb.screenrecord_start(remote_on_device, duration_sec)
-    if head > 0:
-        time.sleep(head)
-
     try:
+        for attempt in range(2 if use_scrcpy else 1):
+            recording_reference = adb.device_system_time()
+            recording_timer = time.monotonic()
+            if use_scrcpy:
+                scrcpy_proc, scrcpy_meta = start_scrcpy_record(
+                    local_video,
+                    serial=serial,
+                    duration_sec=duration_sec,
+                    scrcpy_path=cfg.capture.scrcpy_path,
+                    adb_path=cfg.adb.adb_path,
+                    audio_codec=cfg.capture.scrcpy_audio_codec,
+                    audio_encoder=cfg.capture.scrcpy_audio_encoder,
+                    max_size=int(cfg.capture.scrcpy_max_size),
+                    video_bit_rate=str(cfg.capture.scrcpy_video_bit_rate),
+                    extra_args=scrcpy_args,
+                    require_audio=bool(cfg.capture.scrcpy_require_audio),
+                    stop_early=True,
+                )
+            else:
+                proc = adb.screenrecord_start(remote_on_device, duration_sec, pid_file=recorder_pid_file)
+            if head > 0:
+                time.sleep(head)
+
+            # A startup retry is safe here because the case hasn't sent any utterance.
+            if scrcpy_proc is not None and scrcpy_meta is not None:
+                try:
+                    wait_scrcpy_started(scrcpy_proc, scrcpy_meta)
+                except ScrcpyError as exc:
+                    if attempt > 0:
+                        raise
+                    stop_scrcpy_record(scrcpy_proc)
+                    scrcpy_proc = None
+                    print(f"[echo-eval][warn] scrcpy 启动失败，重试一次 case={case.case_id}：{exc}", flush=True)
+                    time.sleep(0.3)
+                    continue
+            break
+
+        last_device_time = recording_reference
+        timeline["record_started_at"] = recording_reference.isoformat()
         if recording_volume_settings:
             # scrcpy's output capture can move the media stream to an output
             # with its own volume index. Set the same baseline on that output.
-            assert scrcpy_proc is not None and scrcpy_meta is not None
-            wait_scrcpy_started(scrcpy_proc, scrcpy_meta)
             recording_volume_steps = []
             pre_info["recording_volume_steps"] = recording_volume_steps
             try:
@@ -746,6 +815,9 @@ def capture_one_case(
                 status="running",
             )
             before_controls = read_system_snapshot(adb)
+            if item["observe_app_launch"]:
+                app_cleanup.begin_foreground_check(adb)
+            app_cleanup.remember(item["app_package"])
             started_at, start_offset = sample_device_time()
             if text_mode:
                 adb.send_sec_control_text(item["text"])
@@ -766,6 +838,8 @@ def capture_one_case(
                     "play_ended_at": ended_at,
                     "play_end_offset_sec": end_offset,
                 }
+            step_record = {**item, **timing}
+            timeline["steps"].append(step_record)
 
             mos_info: dict[str, Any] = {"enabled": bool(cfg.mos.enabled)}
             mic_proc = None
@@ -798,13 +872,13 @@ def capture_one_case(
                         {"ok": False, "error": str(e), "path": "", "source": "host_mic"}
                     )
 
-            # ASR: live 现场截屏；offline 等视频就绪后抽帧；时延始终离线
+            # ASR may use live images or extract them from the video later.
             asr_mode = str(cfg.asr.capture_mode or "offline").strip().lower()
             post_info: dict[str, Any] = {
                 "asr_enabled": asr_enabled,
                 "asr_capture_mode": asr_mode,
                 "latency_enabled": bool(cfg.latency.enabled),
-                "latency_mode": "offline_after_pull",
+                "latency_mode": "secperf",
             }
             post_elapsed = 0.0
             launch_ad = None
@@ -869,6 +943,8 @@ def capture_one_case(
                 time.sleep(remain_wait)
 
             after_controls = read_system_snapshot(adb)
+            if item["observe_app_launch"]:
+                app_cleanup.finish_foreground_check(adb)
 
             asr_poll = post_info.get("asr") or {"enabled": asr_enabled}
             if asr_enabled:
@@ -880,31 +956,29 @@ def capture_one_case(
                     "early_stopped": asr_poll.get("early_stopped"),
                     "count": asr_poll.get("count"),
                 }
-            timeline["steps"].append(
-                {
-                    **item,
-                    **timing,
-                    "asr_poll": asr_poll,
-                    "post_speech": post_info,
-                    "mos_record": mos_info,
-                    "device_state": {"before": before_controls, "after": after_controls},
-                    "launch_ad": launch_ad,
-                    "latency": {
-                        "status": "pending_offline" if cfg.latency.enabled else "skipped",
-                        "mode": "offline_video",
-                    },
-                }
+            step_record.update(
+                asr_poll=asr_poll, post_speech=post_info, mos_record=mos_info,
+                device_state={"before": before_controls, "after": after_controls}, launch_ad=launch_ad,
             )
         if tail > 0:
             elapsed = time.monotonic() - recording_timer
             remain = duration_sec - elapsed
             time.sleep(max(0.0, min(tail, remain)))
+        stop_info: dict[str, Any] = {
+            "request_offset_sec": round(time.monotonic() - recording_timer, 3),
+            "requested": False,
+        }
+        timeline["recording_stop"] = stop_info
         if use_scrcpy:
             assert scrcpy_proc is not None and scrcpy_meta is not None
             scrcpy_done = wait_scrcpy_record(
                 scrcpy_proc,
                 scrcpy_meta,
                 ffmpeg_path=cfg.capture.ffmpeg_path,
+            )
+            stop_info.update(
+                requested=bool(scrcpy_done.get("stop_requested")),
+                warning=scrcpy_done.get("stop_warning") or "",
             )
             timeline["scrcpy_record"] = {
                 "audio": scrcpy_done.get("audio"),
@@ -915,6 +989,13 @@ def capture_one_case(
             }
         else:
             assert proc is not None
+            try:
+                stop_info["requested"] = adb.screenrecord_stop(
+                    proc, remote_path=remote_on_device, pid_file=recorder_pid_file,
+                )
+            except AdbError as exc:
+                stop_info["warning"] = f"ADB 录屏主动停止失败，将等待录屏上限：{exc}"
+                print(f"[echo-eval][warn] {stop_info['warning']}", flush=True)
             adb.screenrecord_wait(proc, duration_sec=duration_sec)
     except Exception:
         if use_scrcpy:
@@ -925,8 +1006,23 @@ def capture_one_case(
                     proc.kill()
             except Exception:
                 pass
+        if timeline["steps"]:
+            try:
+                save_secperf()
+                (run_dir / "timeline.json").write_text(
+                    json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8",
+                )
+            except OSError as exc:
+                print(f"[echo-eval][warn] 保存中断用例的 SecPerf 结果失败: {exc}", flush=True)
         raise
+    finally:
+        if recorder_pid_file:
+            try:
+                adb.rm_remote(recorder_pid_file)
+            except (AdbError, OSError) as exc:
+                print(f"[echo-eval][warn] 清理 ADB 录屏 PID 文件失败: {exc}", flush=True)
 
+    latency_summary = save_secperf()
     if use_scrcpy:
         _prog_device(
             case,
@@ -1084,13 +1180,15 @@ def capture_one_case(
         index=case_index,
         total=case_total,
         device_status="running",
-        device_label=f"回桌面（{case_index}/{case_total}）",
+        device_label=f"清理应用与回桌面（{case_index}/{case_total}）",
         status="running",
     )
+    timeline["app_cleanup"] = app_cleanup.stop(adb, case_id=case.case_id)
     home_after_pull = _return_to_system_home(
         cfg, adb=adb, case_id=case.case_id, phase="after_pull", wait=True
     )
     timeline["return_home_after_pull"] = home_after_pull
+    timeline["device_finished_at"] = datetime.now(timezone.utc).isoformat()
     (run_dir / "timeline.json").write_text(
         json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -1120,7 +1218,7 @@ def capture_one_case(
         tts_meta=[] if text_mode else stimulus_steps,
         home_after_pull=home_after_pull,
         extract_frames_flag=extract_frames_flag,
-        opened_package=opened_package,
+        latency_summary=latency_summary,
         precondition_info=pre_info,
     )
 
@@ -1267,95 +1365,6 @@ def judge_one_capture(
                 json.dumps(asr_summary, ensure_ascii=False, indent=2), encoding="utf-8"
             )
 
-        latency_summary: dict[str, Any] = {
-            "enabled": bool(cfg.latency.enabled),
-            "mode": "offline_video",
-            "start_event": "text_broadcast_return" if text_mode else "voice_playback_end",
-            "total": 0,
-            "measured": 0,
-            "no_action": 0,
-            "mean_sec": None,
-            "utterances": [],
-        }
-        if cfg.latency.enabled:
-            _prog_judge(
-                case,
-                index=idx,
-                judge_status="running",
-                judge_label="离线时延（录像抽帧）",
-                status="running",
-            )
-            vals: list[float] = []
-            lat_dir = cap.run_dir / "latency_frames"
-            step_rows = list((cap.timeline or {}).get("steps") or [])
-            for step in step_rows:
-                if not isinstance(step, dict):
-                    continue
-                start_offset = step.get("latency_start_offset_sec" if text_mode else "play_end_offset_sec")
-                baseline_offset = step.get("broadcast_start_offset_sec" if text_mode else "play_offset_sec")
-                try:
-                    lat = measure_latency_offline(
-                        cap.local_video,
-                        play_end_offset_sec=float(start_offset if start_offset is not None else 0.0),
-                        play_start_offset_sec=(
-                            float(baseline_offset) if baseline_offset is not None else None
-                        ),
-                        latency=cfg.latency,
-                        out_dir=lat_dir,
-                        step_index=int(step.get("index") or 0),
-                        ffmpeg_path=cfg.capture.ffmpeg_path,
-                    )
-                except Exception as e:
-                    lat = {
-                        "enabled": True,
-                        "status": "error",
-                        "latency_sec": None,
-                        "action_frame": "",
-                        "action_offset_sec": None,
-                        "mode": "offline_video",
-                        "error": str(e),
-                    }
-                if text_mode:
-                    lat.pop("play_end_offset_sec", None)
-                    lat["latency_start_offset_sec"] = start_offset
-                step["latency"] = lat
-                status = str(lat.get("status") or "no_action")
-                sec = lat.get("latency_sec")
-                latency_summary["total"] += 1
-                if status == "measured" and sec is not None:
-                    latency_summary["measured"] += 1
-                    vals.append(float(sec))
-                elif status == "no_action":
-                    latency_summary["no_action"] += 1
-                latency_summary["utterances"].append(
-                    {
-                        "index": step.get("index"),
-                        "status": status,
-                        "latency_sec": sec,
-                        "start_offset_sec": start_offset,
-                        "action_frame": lat.get("action_frame") or "",
-                        "action_offset_sec": lat.get("action_offset_sec"),
-                        "mode": lat.get("mode") or "offline_video",
-                        "error": lat.get("error") or "",
-                    }
-                )
-            if vals:
-                latency_summary["mean_sec"] = round(sum(vals) / len(vals), 2)
-            # Persist updated timeline latency fields
-            try:
-                tl_path = cap.run_dir / "timeline.json"
-                if tl_path.is_file() and cap.timeline is not None:
-                    tl_path.write_text(
-                        json.dumps(cap.timeline, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
-            except OSError:
-                pass
-            (cap.run_dir / "latency_summary.json").write_text(
-                json.dumps(latency_summary, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-
         mos_summary: dict[str, Any] = {
             "enabled": bool(cfg.mos.enabled),
             "total": 0,
@@ -1427,7 +1436,7 @@ def judge_one_capture(
             "run_dir": str(cap.run_dir),
             "evaluation": evaluation,
             "asr": asr_summary,
-            "latency": latency_summary,
+            "latency": cap.latency_summary,
             "mos": mos_summary,
             "tts": cap.tts_meta,
             "frame_count": len(frame_paths),
@@ -1453,6 +1462,7 @@ def judge_one_capture(
             judge_label=review or "评判完成",
             status=final_status,
             run_dir=cap.run_dir,
+            error=review,
         )
         return RunResult(
             case_id=case.case_id,
@@ -1462,9 +1472,12 @@ def judge_one_capture(
             error=review,
             evaluation_path=str(evaluation.get("evaluation_path") or ""),
             report_path=str(report_path),
+            path_labels=case.path_labels,
+            started_at=str(cap.timeline.get("device_started_at") or ""),
+            finished_at=str(cap.timeline.get("device_finished_at") or ""),
         )
     except Exception as e:
-        err = str(e)
+        err = str(e).strip() or type(e).__name__
         print(f"[echo-eval][warn] judge failed case={case.case_id}: {err}", flush=True)
         _prog_judge(
             case,
@@ -1473,6 +1486,7 @@ def judge_one_capture(
             judge_label=f"评判失败: {err[:80]}",
             status="error",
             run_dir=cap.run_dir,
+            error=err,
         )
         report_path = cap.run_dir / "report.md"
         payload = {
@@ -1496,6 +1510,9 @@ def judge_one_capture(
             run_dir=str(cap.run_dir),
             error=err,
             report_path=str(report_path) if report_path.exists() else "",
+            path_labels=case.path_labels,
+            started_at=str(cap.timeline.get("device_started_at") or ""),
+            finished_at=str(cap.timeline.get("device_finished_at") or ""),
         )
 
 
@@ -1507,8 +1524,8 @@ def run_one_case(
     extract_frames_flag: bool = True,
     case_index: int = 1,
     case_total: int = 1,
-    previous_package: str = "",
     precondition_cache: PreconditionCache | None = None,
+    app_cleanup: CaseAppCleanup | None = None,
 ) -> RunResult:
     """Synchronous path (device + judge). Used when judge_async is false."""
     cap = capture_one_case(
@@ -1517,9 +1534,9 @@ def run_one_case(
         case_index=case_index,
         case_total=case_total,
         extract_frames_flag=extract_frames_flag,
-        previous_package=previous_package,
         precondition_cache=precondition_cache,
         judge_backend=judge_backend,
+        app_cleanup=app_cleanup,
     )
     return judge_one_capture(cap, cfg, judge_backend=judge_backend)
 
@@ -1544,6 +1561,7 @@ def _mark_wake_failed(
         judge_label="跳过（唤醒失败）",
         phase="wake_failed",
         phase_label=f"唤醒失败（{index}/{total}）",
+        error=msg,
         touch_device_current=True,
     )
     return RunResult(
@@ -1574,6 +1592,7 @@ def _mark_case_skipped(
         judge_label="跳过",
         phase="skipped",
         phase_label=f"跳过（{index}/{total}）",
+        error=reason,
         touch_device_current=True,
     )
     return RunResult(
@@ -1589,7 +1608,7 @@ def run_excel(
     excel_path: Path | str,
     *,
     config_path: Path | str | None = None,
-    case_id: str | None = None,
+    case_id: str | list[str] | None = None,
     judge_backend: JudgeBackend = "auto",
     fail_fast: bool = False,
     extract_frames_flag: bool = True,
@@ -1647,7 +1666,8 @@ def run_excel(
                 ),
             )
             for c in cases
-        ]
+        ],
+        path_labels_by_id={case.case_id: case.path_labels for case in cases},
     )
     summary = BatchSummary(
         excel=str(Path(excel_path).resolve()),
@@ -1656,9 +1676,7 @@ def run_excel(
     total = len(cases)
     async_mode = bool(cfg.run.judge_async)
     workers = max(1, int(cfg.run.judge_parallel))
-    packages = load_packages_map(cfg.precondition.resolved_packages_path())
-    object_packages = load_object_packages(cfg.precondition.resolved_packages_path())
-    previous_package = ""
+    app_cleanup = CaseAppCleanup()
 
     if not async_mode:
         for idx, case in enumerate(cases, 1):
@@ -1679,11 +1697,8 @@ def run_excel(
                     extract_frames_flag=extract_frames_flag,
                     case_index=idx,
                     case_total=total,
-                    previous_package=previous_package,
                     precondition_cache=pre_cache,
-                )
-                previous_package = resolve_opened_package(
-                    case, packages=packages, object_packages=object_packages
+                    app_cleanup=app_cleanup,
                 )
             except PreconditionSkip as e:
                 result = _mark_case_skipped(
@@ -1721,6 +1736,7 @@ def run_excel(
                     judge_label="跳过",
                     phase="error",
                     phase_label=f"错误（{idx}/{total}）",
+                    error=err,
                     touch_device_current=True,
                 )
                 _return_to_system_home(
@@ -1752,12 +1768,9 @@ def run_excel(
                         case_index=idx,
                         case_total=total,
                         extract_frames_flag=extract_frames_flag,
-                        previous_package=previous_package,
                         precondition_cache=pre_cache,
                         judge_backend=judge_backend,
-                    )
-                    previous_package = cap.opened_package or resolve_opened_package(
-                        case, packages=packages, object_packages=object_packages
+                        app_cleanup=app_cleanup,
                     )
                     fut = pool.submit(
                         judge_one_capture,
@@ -1783,12 +1796,14 @@ def run_excel(
                         cfg, case_id=case.case_id, phase="after_wake_failed", wait=True
                     )
                 except Exception as e:
+                    err = str(e).strip() or type(e).__name__
+                    print(f"[echo-eval] device error case={case.case_id} ({idx}/{total}): {err}", flush=True)
                     result = RunResult(
                         case_id=case.case_id,
                         name=case.name,
                         passed=None,
                         run_dir="",
-                        error=str(e),
+                        error=err,
                     )
                     results_by_index[idx] = result
                     update_case(
@@ -1802,6 +1817,7 @@ def run_excel(
                         judge_label="跳过",
                         phase="error",
                         phase_label=f"设备错误（{idx}/{total}）",
+                        error=err,
                         touch_device_current=True,
                     )
                     _return_to_system_home(
@@ -1825,19 +1841,22 @@ def run_excel(
                 try:
                     results_by_index[idx] = fut.result()
                 except Exception as e:
+                    err = str(e).strip() or type(e).__name__
+                    print(f"[echo-eval] judge error case={case.case_id}: {err}", flush=True)
                     results_by_index[idx] = RunResult(
                         case_id=case.case_id,
                         name=case.name,
                         passed=None,
                         run_dir="",
-                        error=str(e),
+                        error=err,
                     )
                     _prog_judge(
                         case,
                         index=idx,
                         judge_status="error",
-                        judge_label=str(e)[:80],
+                        judge_label=err[:80],
                         status="error",
+                        error=err,
                     )
 
         for idx in sorted(results_by_index):

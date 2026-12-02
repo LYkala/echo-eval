@@ -38,8 +38,8 @@
 | 3. 开录 | 启动 `screenrecord`，计划时长见 §3 | — | **开始** |
 | 4. head | 开录后空等 `head_delay_sec`（默认 **1s**） | 1s | 是 |
 | 5. 播报循环 | 每步：播 wav → 句后采图（ASR+时延）∥主机麦 MOS → 再补足「等待时间」 | Σ(语音时长 + max(wait, 各指标窗)) | 是 |
-| 6. tail | 说完后再录 `tail_sec`（默认 **5s**） | ≤5s | 是 |
-| 7. 等录屏结束 | `screenrecord_wait` | 到计划结束为止 | 结束 |
+| 6. tail | 最后一条语料的观察窗口结束后，按 `tail_sec` 额外录制 | 默认 **0s** | 是 |
+| 7. 停录 | 发出停录信号，等 MP4 写完 | 取决于录屏进程 | 结束 |
 | 8. pull | 拉 `capture.mp4`，删设备端文件 | 视文件大小 | 否 |
 | 9. Home | 按 Home + `return_home_wait_sec`（默认 **2s**） | ≈2s | 否 |
 | 10. 交接 | 本条入评判队列 → **立刻开下一条设备** | ≈0 | 否 |
@@ -55,8 +55,7 @@ t≈1       播「小艺小艺」 → 语音时长 d1
           再等 2s（表「等待时间」）
           播「今天西安天气怎么样」 → d2
           再等 3s
-          再录约 5s（tail）
-          …录屏进程结束
+          发出停录信号，等 MP4 写完（默认 tail 为 0）
 随后       pull → Home（再等约 2s）→ 入评判队列 / 开下一条
 ```
 
@@ -75,10 +74,10 @@ duration_sec = max(5, ceil( head + Σ(d_i + wait_i) + tail + 2 ))
 | `head` | `run.head_delay_sec` | 1 |
 | `d_i` | 第 i 句 wav 时长 | — |
 | `wait_i` | 表「等待时间」列；缺省用 `run.step_wait_sec` | 3 |
-| `tail` | `run.tail_sec` | 5 |
+| `tail` | `run.tail_sec` | 0 |
 | `+2` | 固定缓冲 | 2 |
 
-播完后若仍早于计划结束时间，会再 sleep，然后等待 `screenrecord` 退出。
+计划时长是录屏上限。最后一条语料的观察窗口结束后，按 `tail` 补足可选的录制时间，再主动停录。
 
 **录屏覆盖范围** = head + 全部播报与步间等待 + tail。  
 **不含**：TTS 合成、pull、Home、抽帧、评判。
@@ -124,7 +123,7 @@ Web 控制台「当前任务」用两条进度条区分：**设备** / **评判*
 | 项 | 默认 | 作用 |
 |----|------|------|
 | `head_delay_sec` | 1 | 开录后、第一句前的静默 |
-| `tail_sec` | 5 | 最后一句后多录多久，便于界面出结果 |
+| `tail_sec` | 0 | 最后一次观察窗口结束后额外录制的时长 |
 | `step_wait_sec` | 3 | 表无「等待时间」时的默认步间等待；多轮对话的轮间距也靠它（无单独 `round_gap_sec`） |
 | `return_home_after_case` | true | 每条结束后是否按系统 Home |
 | `return_home_wait_sec` | 2 | Home 后等多久再开下一条 |

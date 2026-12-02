@@ -48,7 +48,7 @@ tts:
 run:
   step_wait_sec: 3
   head_delay_sec: 1
-  tail_sec: 5
+  tail_sec: 0
   # 每条结束后按系统 Home，再等待后再开下一条（失败仅告警）
   return_home_after_case: true
   return_home_wait_sec: 2
@@ -77,11 +77,12 @@ asr:
   # 多条用 | 分隔
   ignore_texts: "我还在听，说再见退出"
 
-# 端到端时延（P2）
+# 端到端时延（P2）：播放或文字下发结束 → SecPerf 目标动作开始
 latency:
   enabled: true
+  window_sec: 12.0
+  # 图像分析辅助参数
   fps: 10
-  window_sec: 8.0
   bottom_band_ratio: 0.22
   change_threshold: 6.0
 

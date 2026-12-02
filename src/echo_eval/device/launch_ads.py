@@ -15,9 +15,13 @@ _RESUMED = re.compile(r"(?:topResumedActivity|mResumedActivity|ResumedActivity)[
 _BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 
 
-def launch_package_from_utterance(text: str, packages: dict[str, str]) -> str:
+def launch_app_name(text: str) -> str:
     match = re.fullmatch(r"(?:请|帮我)?(?:打开|启动)\s*(.+?)[。！!]?\s*", text.strip())
-    return packages.get(match[1].strip().strip("【】[]"), "") if match else ""
+    return match[1].strip().strip("【】[]") if match else ""
+
+
+def launch_package_from_utterance(text: str, packages: dict[str, str]) -> str:
+    return packages.get(launch_app_name(text), "")
 
 
 def _bounds(node: ET.Element) -> tuple[int, ...]:
@@ -58,7 +62,7 @@ def find_skip_button(xml: str, package: str) -> tuple[int, int] | None:
     return next(iter(coordinates)) if len(coordinates) == 1 else None
 
 
-def _foreground_package(adb: AdbClient, timeout: float) -> str:
+def foreground_package(adb: AdbClient, timeout: float) -> str:
     result = adb.shell("dumpsys activity activities", timeout=timeout)
     match = _RESUMED.search(result.stdout or "")
     return match[1] if match else ""
@@ -77,14 +81,14 @@ def skip_launch_ad(adb: AdbClient, package: str) -> dict:
 
     try:
         while time.monotonic() < deadline:
-            if _foreground_package(adb, budget(1.5)) != package:
+            if foreground_package(adb, budget(1.5)) != package:
                 time.sleep(0.25)
                 continue
             dumped = True
             adb.shell(f"uiautomator dump --compressed {remote_xml}", timeout=budget(2.5))
             xml = adb.shell(f"cat {remote_xml}", timeout=budget(1)).stdout or ""
             position = find_skip_button(xml, package)
-            if position is None or _foreground_package(adb, budget(1.5)) != package:
+            if position is None or foreground_package(adb, budget(1.5)) != package:
                 return {"package": package, "status": "no_match"}
             adb.tap(*position, timeout=budget(2))
             return {"package": package, "status": "clicked", "position": position}

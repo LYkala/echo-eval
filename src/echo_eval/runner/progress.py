@@ -5,11 +5,25 @@ import json
 import os
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 _lock = threading.Lock()
+_FileResult = TypeVar("_FileResult")
+
+
+def _retry_windows_file_access(action: Callable[[], _FileResult]) -> _FileResult:
+    # A transient Windows file handle can block reads or atomic replacement.
+    for delay in (0.025, 0.05, 0.1, 0.2, 0.4, 0.8):
+        try:
+            return action()
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+    return action()
 
 
 def _path() -> Path | None:
@@ -24,19 +38,19 @@ def _now() -> str:
 
 
 def _read(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        text = _retry_windows_file_access(lambda: path.read_text(encoding="utf-8"))
+        return json.loads(text)
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
 
 
 def _write(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    _retry_windows_file_access(lambda: tmp.write_text(text, encoding="utf-8"))
+    _retry_windows_file_access(lambda: tmp.replace(path))
 
 
 def _recompute(data: dict[str, Any]) -> None:
@@ -60,7 +74,7 @@ def _recompute(data: dict[str, Any]) -> None:
     )
 
 
-def _pending_case(index: int, case_id: str, name: str) -> dict[str, Any]:
+def _pending_case(index: int, case_id: str, name: str, path_labels: list[str] | None) -> dict[str, Any]:
     return {
         "index": index,
         "case_id": case_id,
@@ -72,10 +86,13 @@ def _pending_case(index: int, case_id: str, name: str) -> dict[str, Any]:
         "device_label": "等待",
         "judge_status": "pending",
         "judge_label": "等待",
+        "path_labels": path_labels or [],
     }
 
 
-def init_progress(cases: list[tuple[str, str]]) -> None:
+def init_progress(
+    cases: list[tuple[str, str]], *, path_labels_by_id: dict[str, list[str]] | None = None
+) -> None:
     """cases: list of (case_id, name).
 
     If progress.json already lists sibling cases not in this batch (single-case /
@@ -87,6 +104,7 @@ def init_progress(cases: list[tuple[str, str]]) -> None:
         return
     batch = [(str(cid), str(name or cid)) for cid, name in cases]
     batch_ids = {cid for cid, _ in batch}
+    path_labels_by_id = path_labels_by_id or {}
 
     with _lock:
         existing = _read(path)
@@ -101,7 +119,7 @@ def init_progress(cases: list[tuple[str, str]]) -> None:
             }
             for cid, name in batch:
                 prev = by_id.get(cid) or {}
-                row = _pending_case(int(prev.get("index") or 0) or 0, cid, name)
+                row = _pending_case(int(prev.get("index") or 0) or 0, cid, name, path_labels_by_id.get(cid))
                 # Drop stale run_dir so harvest picks the new capture after rerun.
                 by_id[cid] = row
 
@@ -159,7 +177,8 @@ def init_progress(cases: list[tuple[str, str]]) -> None:
             "judge_phase_label": "评判：等待",
             "updated_at": _now(),
             "cases": [
-                _pending_case(i + 1, cid, name) for i, (cid, name) in enumerate(batch)
+                _pending_case(i + 1, cid, name, path_labels_by_id.get(cid))
+                for i, (cid, name) in enumerate(batch)
             ],
         }
         _write(path, data)
@@ -182,6 +201,7 @@ def update_case(
     judge_status: str | None = None,
     judge_label: str | None = None,
     run_dir: str | None = None,
+    error: str | None = None,
     touch_device_current: bool = False,
     touch_judge_current: bool = False,
 ) -> None:
@@ -220,9 +240,14 @@ def update_case(
             }
             cases.append(row)
 
+        now = _now()
         row["name"] = name or row.get("name") or ""
         if device_status is not None:
             row["device_status"] = device_status
+            if device_status == "running" and not row.get("started_at"):
+                row["started_at"] = now
+            if device_status in ("done", "error", "skipped") and row.get("started_at") and not row.get("finished_at"):
+                row["finished_at"] = now
         if device_label is not None:
             row["device_label"] = device_label
         if judge_status is not None:
@@ -231,6 +256,8 @@ def update_case(
             row["judge_label"] = judge_label
         if run_dir is not None and str(run_dir).strip():
             row["run_dir"] = str(run_dir).strip()
+        if error is not None:
+            row["error"] = error
         if status is not None:
             row["status"] = status
         if phase is not None:
@@ -262,7 +289,7 @@ def update_case(
             if data.get("phase") != "paused" and data.get("device_done", 0) >= data.get("total", 0):
                 data["phase"] = "judging"
                 data["phase_label"] = data["judge_phase_label"]
-        data["updated_at"] = _now()
+        data["updated_at"] = now
         _write(path, data)
         print(
             f"[echo-eval] progress {index}/{data['total']} {case_id} "

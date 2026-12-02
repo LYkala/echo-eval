@@ -66,7 +66,7 @@ export default function GuidePage() {
               </li>
               <li>
                 <h3 className="font-semibold">配置大模型判分</h3>
-                <p>在「系统配置 → 模型配置」选中 <code>vl_eval</code>，填写支持图片输入的模型 ID、OpenAI 兼容 API 基础地址，以及该地址对应的 API Key，点击保存。正式判分时在「开始测试」选择 <code>vl</code>。</p>
+                <p>在「系统配置 → 模型配置」选中 <code>vl_eval</code>，填写支持图片输入的模型 ID、OpenAI 兼容 API 基础地址，以及该地址对应的 API Key，点击保存。「开始测试」默认勾选「开启模型评判秒控结果」。</p>
               </li>
             </ol>
           </GuideSection>
@@ -111,7 +111,8 @@ export default function GuidePage() {
 
           <GuideSection id="run">
             <div className="space-y-4 rounded-lg border bg-card p-4 sm:p-5">
-              <p>在「开始测试」选好数据集、输入方式和评判后端。填写用例编号可跑单条，留空则跑整份数据集。首次联调可先跑单条；「打开演示任务」可以预览已有结果。</p>
+              <p>在「开始测试」选好数据集和输入方式。填写用例编号可跑单条，留空则跑整份数据集。首次联调可先跑单条，也可用「打开演示任务」预览已有结果。</p>
+              <p>「开启模型评判秒控结果」默认勾选，使用系统配置中的 <code>vl_eval</code> 评判。取消勾选后，有截图且预期结果非空即判 GUI 通过。「TTS MOS」默认关闭，可按本次测试勾选。</p>
               <p>用例表里的「等待时间」优先于页面的默认等待时间。遇到支持的 App 开屏广告时，可尝试启用「打开 App 后尝试点击开屏广告的『跳过』」。</p>
               <dl className="grid gap-3 border-t pt-4 sm:grid-cols-3">
                 <div><dt className="font-semibold">暂停</dt><dd className="text-muted-foreground">当前设备用例收尾后生效，已提交的评判继续完成。</dd></div>
@@ -124,11 +125,11 @@ export default function GuidePage() {
 
           <GuideSection id="results">
             <div className="space-y-4 rounded-lg border bg-card p-4 sm:p-5">
-              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。结束后可重跑单条用例或全部失败用例，重跑结果会覆盖任务中对应的旧结果。</p>
+              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。任务结束后可重跑单条用例，也可重跑原任务内全部非成功用例，包括失败、错误、跳过、已停止和未执行的用例。重跑结果会覆盖对应的旧结果。</p>
               <dl className="divide-y border-y">
                 <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">GUI 成功率</dt><dd>按预期结果评判界面证据。音量、亮度和静音先看截图，截图不足时参考当前轮次的 ADB 前后读数。</dd></div>
                 <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">ASR 准确率</dt><dd>在语音模式下，将 S50 显示的识别结果与正式语料对比。</dd></div>
-                <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">时延</dt><dd>语音模式在电脑播完后、文字模式在 ADB 广播返回后，立即读取 S50 系统时间作为起点。终点取录屏画面首变。</dd></div>
+                <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">时延</dt><dd>语音播放结束或 ADB 广播返回后，立即读取 S50 系统时间作为起点。终点取 SecPerf 记录的目标动作开始时间。用例详情和导出表逐句展示实测快慢路径。</dd></div>
                 <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">MOS</dt><dd>评估设备回复音质。音频可从 scrcpy 录屏或电脑麦克风获得；无有效回复时可显示 N/A。</dd></div>
               </dl>
               <p className="break-words text-muted-foreground">任务日志默认在 <code>artifacts/web/jobs/</code>，用例录屏、时间线和评判内容在各用例的输出目录。清理任务媒体可释放磁盘空间并保留文字评判结果。</p>

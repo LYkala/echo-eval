@@ -1,0 +1,138 @@
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from echo_eval.runner.run_export import HEADERS, export_results
+
+
+SOURCE_HEADERS = ("用例 ID", "用例名称", "轮次", "文本语料", "预期结果", "用例分类")
+
+
+def _write_json(folder: Path, filename: str, data) -> None:
+    (folder / filename).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def test_xlsx_export_preserves_template_and_matches_each_source_row(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    from openpyxl.styles import PatternFill
+
+    source = tmp_path / "评测集.xlsx"
+    output = tmp_path / "结果.xlsx"
+    book = openpyxl.Workbook()
+    notes = book.active
+    notes.title = "总览"
+    notes["A1"] = "原始说明"
+    notes["B1"] = "=1+2"
+    notes.merge_cells("A2:B2")
+    sheet = book.create_sheet("用例库")
+    book.active = sheet
+    sheet.append(SOURCE_HEADERS)
+    sheet.append(("SYS-1", "多轮样例", 7, "打开设置", "打开设置页", "快路径"))
+    sheet.append(("SYS-2", "其它用例", 1, "调低音量", "音量调低", "快路径"))
+    sheet.append(("SYS-1", None, 2, "点击显示\n点第二个图标", "打开显示页", "慢路径"))
+    sheet.append(("SYS-3", "未执行用例", 1, "打开闹钟", "看到闹钟", "快路径"))
+    sheet.freeze_panes = "B2"
+    sheet["F4"].fill = PatternFill(fill_type="solid", fgColor="00FF11")
+    sheet.row_dimensions[4].height = 42
+    book.save(source)
+    original = source.read_bytes()
+
+    artifacts = tmp_path / "artifacts"
+    capture = artifacts / "capture"
+    capture.mkdir(parents=True)
+    _write_json(capture, "evaluation.json", {"result_parsed": [
+        {"round": 2, "result": "failed", "reason": "未进入显示页"},
+        {"round": 7, "result": "success", "reason": "已经进入设置页"},
+        {"final_result": "整体", "result": "failed", "reason": "部分完成"},
+    ]})
+    _write_json(capture, "timeline.json", {
+        "record_started_at": "2026-12-01T07:00:00.125Z",
+        "steps": [
+            {"index": 1, "source_row": 2, "latency_started_at": "2026-12-01T07:00:01.376001Z",
+             "latency_start_offset_sec": 1.25,
+             "latency": {"status": "measured", "action_offset_sec": 1.25, "latency_sec": 0}},
+            {"index": 2, "source_row": 4, "latency_start_offset_sec": 4,
+             "latency": {"status": "no_action", "latency_sec": None}},
+            {"index": 3, "source_row": 4, "latency_start_offset_sec": 8,
+             "latency": {"status": "pending"}},
+        ],
+    })
+    _write_json(capture, "latency_summary.json", {"utterances": [
+        {"index": 3, "status": "measured", "latency_sec": 0.5, "action_offset_sec": 8.5},
+    ]})
+
+    export_results(source, output, [
+        {"case_id": "SYS-1", "status": "failed", "run_dir": str(capture)},
+        {"case_id": "SYS-2", "status": "error", "error": "=模型服务不可用"},
+    ], artifacts)
+
+    assert source.read_bytes() == original
+    result = openpyxl.load_workbook(output)
+    try:
+        assert result.sheetnames == ["总览", "用例库"]
+        assert result["总览"]["B1"].value == "=1+2"
+        assert result["总览"].max_column == 2
+        assert "A2:B2" in result["总览"].merged_cells
+        assert result.active.title == "用例库"
+        data = result.active
+        assert data.freeze_panes == "B2"
+        assert data.row_dimensions[4].height == 42
+        assert data["F4"].fill.fgColor.rgb == sheet["F4"].fill.fgColor.rgb
+        assert data["G4"].fill.fgColor.rgb == data["F4"].fill.fgColor.rgb
+        assert [cell.value for cell in data[1]] == [*SOURCE_HEADERS, *HEADERS]
+        assert [cell.value for cell in data[2][6:]] == [
+            "通过", "已经进入设置页", "2026-12-01T15:00:01.376+08:00", "2026-12-01T15:00:01.376+08:00", 0, None,
+        ]
+        assert data["H3"].value == "=模型服务不可用"
+        assert data["H3"].data_type == "s"
+        assert [cell.value for cell in data[4][6:]] == [
+            "失败", "未进入显示页", "2026-12-01T15:00:04.125+08:00\n2026-12-01T15:00:08.125+08:00",
+            "—\n2026-12-01T15:00:08.625+08:00", "—\n0.5", None,
+        ]
+        assert [cell.value for cell in data[5][6:]] == ["未执行", None, None, None, None, None]
+    finally:
+        result.close()
+
+
+def test_csv_export_preserves_input_and_protects_generated_text(tmp_path):
+    source = tmp_path / "数据.csv"
+    output = tmp_path / "结果.csv"
+    rows = [
+        SOURCE_HEADERS,
+        ("VOICE-1", "旧版两句", 1, "1. 打开设置\n2. 点击显示", "1. 打开设置页\n2. 进入显示页", "中路径"),
+        ("VOICE-2", "停止用例", 1, "打开闹钟", "显示闹钟页", "快路径"),
+    ]
+    with source.open("w", encoding="gbk", newline="") as file:
+        csv.writer(file).writerows(rows)
+    artifacts = tmp_path / "artifacts"
+    capture = artifacts / "history"
+    capture.mkdir(parents=True)
+    _write_json(capture, "run_meta.json", {"evaluation": {"result_parsed": [
+        {"expectation": "打开设置页", "result": "success", "reason": "设置页正确"},
+        {"expectation": "进入显示页", "result": "success", "reason": "显示页正确"},
+    ]}})
+    _write_json(capture, "timeline.json", {"steps": [
+        {"index": 1, "play_ended_at": "2026-12-01T07:00:02.000+00:00", "play_end_offset_sec": 2,
+         "latency": {"status": "measured", "latency_sec": 0.25, "action_offset_sec": 2.25}},
+        {"index": 2, "play_ended_at": "2026-12-01T07:00:04.100001+00:00",
+         "latency": {"mode": "secperf", "status": "action_before_start", "actual_path": "slow",
+                     "start_at": "2026-12-01T07:00:04.100001+00:00", "latency_sec": -0.100001,
+                     "action_started_at": "2026-12-01T15:00:04.000+08:00"}},
+    ]})
+
+    export_results(source, output, [
+        {"case_id": "VOICE-1", "status": "passed", "run_dir": str(capture)},
+        {"case_id": "VOICE-2", "status": "cancelled", "error": "  =2+2"},
+    ], artifacts)
+
+    with output.open("r", encoding="utf-8-sig", newline="") as f:
+        result = list(csv.reader(f))
+    assert [row[:6] for row in result] == [[str(value) for value in row] for row in rows]
+    assert result[0][6:] == list(HEADERS)
+    assert result[1][6:] == [
+        "通过", "设置页正确\n显示页正确", "2026-12-01T15:00:02.000+08:00\n2026-12-01T15:00:04.100001+08:00",
+        "2026-12-01T15:00:02.250+08:00\n2026-12-01T15:00:04.000+08:00", "0.25\n-0.100001", "—\n慢路径",
+    ]
+    assert result[2][6:] == ["已停止", "'  =2+2", "", "", "", ""]

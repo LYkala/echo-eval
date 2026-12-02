@@ -71,7 +71,7 @@ capture: {}
     cfg = load_config(p)
     assert cfg.latency.enabled is True
     assert cfg.latency.fps == 10.0
-    assert cfg.latency.window_sec == 8.0
+    assert cfg.latency.window_sec == 12.0
     assert cfg.mos.enabled is True
     assert cfg.mos.window_sec == 5.0
 

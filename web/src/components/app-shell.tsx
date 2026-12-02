@@ -148,7 +148,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <p className="truncate text-sm text-muted-foreground">语音助手无线评测</p>
           </div>
         </header>
-        <main className="flex-1 overflow-auto px-4 py-5 lg:px-8 lg:py-6">{children}</main>
+        <main
+          className={cn(
+            "flex-1 overflow-auto px-4 py-5 lg:px-8 lg:py-6",
+            pathname === "/datasets" && "flex flex-col"
+          )}
+        >
+          {children}
+        </main>
       </div>
     </div>
   );
