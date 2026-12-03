@@ -29,7 +29,7 @@
 sh ./start-cloud.sh
 ```
 
-首次运行会生成 `.env`、打印 `admin` 的初始密码、安装项目依赖并构建前端。默认地址为 `http://127.0.0.1:8780`。已有 `.env` 的部署继续使用文件里的启动配置和账号。
+首次运行会生成 `.env`、安装项目依赖并构建前端。默认地址为 `http://127.0.0.1:8780`，登录账号和密码为 `admin / 123456`。已有 `.env` 的部署使用文件里的账号。切换到默认值时，把 `ECHO_EVAL_WEB_USER` 和 `ECHO_EVAL_WEB_PASSWORD` 分别设为 `admin` 和 `123456`，再重启服务。自定义密码至少 16 个字符。
 
 调试时在笔记本运行 `ssh -N -L 8780:127.0.0.1:8780 用户名@云服务器IP`，再访问 `http://127.0.0.1:8780`。如需自定义端口或使用 HTTPS 域名，在首次启动时传入 `ECHO_EVAL_WEB_PORT` 或 `ECHO_EVAL_PUBLIC_ORIGIN`，已有部署可更新 `.env` 后重跑脚本。访问地址末尾省略 `/`。更改云主机端口时，同步更新反向代理目标或 SSH 隧道。
 
@@ -42,7 +42,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8780/api/ping
 curl -fsS -u admin http://127.0.0.1:8780/api/ping
 ```
 
-第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。停止可用 `Ctrl+C`。首次拿到密码后，若调试时需要关闭 SSH 会话，可先停掉前台实例，再用下面的命令启动。
+第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。停止可用 `Ctrl+C`。若调试时需要关闭 SSH 会话，可先停掉前台实例，再用下面的命令启动。
 
 ```bash
 umask 077

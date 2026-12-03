@@ -61,20 +61,15 @@ fi
 if [ ! -f .env ]; then
     web_port=${ECHO_EVAL_WEB_PORT:-8780}
     origin=${ECHO_EVAL_PUBLIC_ORIGIN:-http://127.0.0.1:$web_port}
-    password=$(od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')
-    if [ "${#password}" -ne 48 ]; then
-        printf '%s\n' 'Could not generate the initial administrator password.' >&2
-        exit 1
-    fi
     if (
         set -C
         printf '%s\n' \
             'ECHO_EVAL_WEB_USER=admin' \
-            "ECHO_EVAL_WEB_PASSWORD=$password" \
+            'ECHO_EVAL_WEB_PASSWORD=123456' \
             "ECHO_EVAL_WEB_PORT=$web_port" \
             "ECHO_EVAL_PUBLIC_ORIGIN=$origin" > .env
     ); then
-        printf 'Initial administrator: admin\nInitial password: %s\n' "$password"
+        printf '%s\n' 'Default administrator: admin / 123456'
         printf '%s\n' 'After signing in, open System settings > Site Agent to generate the Agent token.'
     elif [ ! -f .env ]; then
         exit 1
@@ -87,8 +82,11 @@ port=$(node --env-file=.env -e '
         console.error("ECHO_EVAL_WEB_PORT must be between 1 and 65535.");
         process.exit(1);
     }
-    if (!process.env.ECHO_EVAL_WEB_USER || (process.env.ECHO_EVAL_WEB_PASSWORD || "").length < 16) {
-        console.error("Set ECHO_EVAL_WEB_USER and a password of at least 16 characters in .env.");
+    const user = process.env.ECHO_EVAL_WEB_USER || "";
+    const password = process.env.ECHO_EVAL_WEB_PASSWORD || "";
+    const defaultLogin = user === "admin" && password === "123456";
+    if (!user || (!defaultLogin && password.length < 16)) {
+        console.error("Set admin / 123456 or a custom account with a password of at least 16 characters in .env.");
         process.exit(1);
     }
     process.stdout.write(String(Number(port)));

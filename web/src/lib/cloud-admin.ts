@@ -10,7 +10,10 @@ async function same(a: string, b: string) {
 export async function rejectCloudAdmin(request: Request, fallbackOrigin: string): Promise<NextResponse | null> {
   const user = process.env.ECHO_EVAL_WEB_USER || "";
   const password = process.env.ECHO_EVAL_WEB_PASSWORD || "";
-  if (!user || password.length < 16) return new NextResponse("Cloud credentials are not configured", { status: 503 });
+  const defaultLogin = user === "admin" && password === "123456";
+  if (!user || (!defaultLogin && password.length < 16)) {
+    return new NextResponse("Cloud credentials are not configured", { status: 503 });
+  }
 
   const header = request.headers.get("authorization") || "";
   let credentials = "";
