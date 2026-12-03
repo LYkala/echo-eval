@@ -69,7 +69,7 @@ ECHO_EVAL_PUBLIC_HTTP_IP=ECS公网IP
 
 ### 通过公网 IP 使用 HTTPS
 
-使用 Caddy 给公网 IPv4 申请浏览器信任的证书。以应用端口 `8744` 为例，在 `.env` 中设置 `ECHO_EVAL_WEB_PORT=8744`，将 `ECHO_EVAL_PUBLIC_ORIGIN` 设为 `https://你的公网IP`，重启应用。确认 ECS 绑定的安全组允入 TCP `80` 和 `443`。`80` 用于证书验证及跳转，网页通过 `443` 访问。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
+使用 Caddy 给公网 IPv4 申请浏览器信任的证书。以应用端口 `8744` 为例，在 `.env` 中设置 `ECHO_EVAL_WEB_PORT=8744`，清空 `ECHO_EVAL_PUBLIC_HTTP_IP`，将 `ECHO_EVAL_PUBLIC_ORIGIN` 设为 `https://你的公网IP`，重启应用。确认 ECS 绑定的安全组允入 TCP `80` 和 `443`。`80` 用于证书验证及跳转，网页通过 `443` 访问。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
 
 Linux x86_64 可以从官方发行包安装 Caddy。已有近期的 Caddy 可直接使用。 [官方下载及校验值](https://github.com/caddyserver/caddy/releases/expanded_assets/v2.11.9)
 

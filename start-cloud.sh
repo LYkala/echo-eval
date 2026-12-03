@@ -91,7 +91,7 @@ launch_config=$(node --env-file=.env -e '
         process.exit(1);
     }
     process.stdout.write(`${Number(port)}:${publicIp}`);
-' "$public_ip")
+' -- "$public_ip")
 port=${launch_config%%:*}
 public_ip=${launch_config#*:}
 
