@@ -1,6 +1,6 @@
 # Echo Eval 上云部署指南
 
-当前代码支持单台 Linux 云主机、单个 Windows 现场 Agent 和一台 S50。浏览器和现场 Agent 通过 HTTPS 访问云端。Agent 主动领取任务，在现场通过局域网 ADB 控制 S50，负责语音外放、录屏、抽帧和读取 SecPerf。云端保存任务和证据，并代理视觉模型请求。
+当前代码支持单台 Linux 云主机、单个 Windows 现场 Agent 和一台 S50。公网部署使用 HTTPS，浏览器也可通过本指南的 HTTP 模式临时调试。Agent 主动领取任务，在现场通过局域网 ADB 控制 S50，负责语音外放、录屏、抽帧和读取 SecPerf。云端保存任务和证据，并代理视觉模型请求。
 
 ## 1. 公网部署前检查
 
@@ -17,7 +17,7 @@
 
 - 云主机使用 Linux，准备 Python 3.9+ 和 pip。在 Huawei Cloud EulerOS 2.0 上运行 `dnf install -y python3-pip`。脚本优先使用系统的 Node.js 22+ 和 npm，否则在 x86_64 或 aarch64 上将校验过的 Node.js 官方发行包安装到项目的 `.runtime`。首次构建需要访问 Node.js 下载站、npm 和 PyPI。 [HCE 2.0 软件仓库](https://repo.huaweicloud.com/hce/2.0/os/x86_64/Packages/) · [Node.js v22.23.5 发行包](https://nodejs.org/download/release/v22.23.5/)
 - 调试可走 SSH 隧道，使用 HTTPS 域名时可安装 Caddy。服务器需能访问视觉模型网关。上传唤醒录音或在云端预合成语音时，服务器需安装 FFmpeg，预合成还需验证 Edge TTS 出网。 [Caddy 安装](https://caddyserver.com/docs/install)
-- 公网地址可使用固定公网 IPv4 或指向云主机的域名。云端应用端口只监听本机回环，反向代理提供 HTTPS 入口。S50 的无线 ADB 端口留在现场局域网。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
+- 公网地址可使用固定公网 IPv4 或指向云主机的域名。应用端口默认监听本机回环，反向代理提供 HTTPS 入口。S50 的无线 ADB 端口留在现场局域网。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
 - 云主机与现场笔记本从 `feat/cloud-deployment` 分支取代码。将部署用的 `.env`、配置与评测产物保存在各自的机器。评测集和真实唤醒录音通过云端页面上传。
 - 云端只运行一个 Web 实例。云端磁盘与现场工作目录都需容纳录屏，按一次代表性批跑的实际产物大小估算容量及保留期。
 
@@ -50,7 +50,17 @@ mkdir -p artifacts
 nohup sh ./start-cloud.sh > artifacts/cloud-console.log 2>&1 </dev/null &
 ```
 
-### 通过公网 IP 访问
+### 通过公网 IP 临时使用 HTTP
+
+先停止同端口的现有评测服务。在 ECS 安全组入方向为操作电脑的公网 IP 放行 TCP `8744`，再在云服务器的项目目录执行下列命令，将 `ECS公网IP` 替换为云服务器的公网 IPv4。 [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
+
+```bash
+ECHO_EVAL_WEB_PORT=8744 ./start-cloud.sh --public-http ECS公网IP
+```
+
+脚本在本次运行中监听 `0.0.0.0:8744`，并自动将浏览器来源设为 `http://ECS公网IP:8744`。直接用浏览器访问该地址。HTTP 登录凭据在传输中没有加密，适合限制来源的临时界面调试。现场 Agent 通过公网连接时使用 HTTPS。
+
+### 通过公网 IP 使用 HTTPS
 
 使用 Caddy 给公网 IPv4 申请浏览器信任的证书。以应用端口 `8744` 为例，在 `.env` 中设置 `ECHO_EVAL_WEB_PORT=8744`，将 `ECHO_EVAL_PUBLIC_ORIGIN` 设为 `https://你的公网IP`，重启应用。确认 ECS 绑定的安全组允入 TCP `80` 和 `443`。`80` 用于证书验证及跳转，网页通过 `443` 访问。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
 

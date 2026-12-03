@@ -5,9 +5,22 @@ cd "$(dirname "$0")"
 project_root=$(pwd -P)
 umask 077
 
+public_ip=
+if [ "$#" -gt 0 ]; then
+    if [ "$#" -ne 2 ] || [ "$1" != "--public-http" ] || [ -z "$2" ]; then
+        printf '%s\n' 'Usage: ./start-cloud.sh [--public-http PUBLIC_IPV4]' >&2
+        exit 2
+    fi
+    public_ip=$2
+fi
+
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
     printf '%s\n' 'Python 3.9 or newer is required. On Huawei Cloud EulerOS 2.0, install python3-pip.' >&2
     exit 1
+fi
+if [ -n "$public_ip" ] && ! python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$public_ip" >/dev/null 2>&1; then
+    printf '%s\n' '--public-http requires an IPv4 address.' >&2
+    exit 2
 fi
 
 if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)' >/dev/null 2>&1 ||
@@ -61,7 +74,7 @@ if [ ! -f .env ]; then
             "ECHO_EVAL_WEB_PORT=$web_port" \
             "ECHO_EVAL_PUBLIC_ORIGIN=$origin" > .env
     ); then
-        printf 'Initial administrator: admin\nInitial password: %s\nConsole URL: %s\n' "$password" "$origin"
+        printf 'Initial administrator: admin\nInitial password: %s\n' "$password"
         printf '%s\n' 'After signing in, open System settings > Site Agent to generate the Agent token.'
     elif [ ! -f .env ]; then
         exit 1
@@ -78,8 +91,18 @@ port=$(node --env-file=.env -e '
         console.error("Set ECHO_EVAL_WEB_USER and a password of at least 16 characters in .env.");
         process.exit(1);
     }
-    process.stdout.write(port);
+    process.stdout.write(String(Number(port)));
 ')
+
+bind_host=127.0.0.1
+if [ -n "$public_ip" ]; then
+    bind_host=0.0.0.0
+    public_origin="http://$public_ip"
+    if [ "$port" != 80 ]; then
+        public_origin="$public_origin:$port"
+    fi
+    export ECHO_EVAL_PUBLIC_ORIGIN="$public_origin"
+fi
 
 export ECHO_EVAL_PYTHON="$project_root/.venv/bin/python"
 mkdir -p artifacts assets/tts_library
@@ -97,5 +120,9 @@ if [ ! -x node_modules/.bin/next ] || ! cmp -s package-lock.json node_modules/.e
 fi
 npm run build
 
+if [ -n "$public_ip" ]; then
+    printf 'Public HTTP URL: %s\n' "$ECHO_EVAL_PUBLIC_ORIGIN"
+    printf '%s\n' 'HTTP does not encrypt browser credentials. Limit access to trusted source addresses.' >&2
+fi
 export ECHO_EVAL_MODE=cloud ECHO_EVAL_ROOT="$project_root" PORT="$port" PYTHONDONTWRITEBYTECODE=1
-exec node --env-file="$project_root/.env" node_modules/next/dist/bin/next start -H 127.0.0.1 -p "$port"
+exec node --env-file="$project_root/.env" node_modules/next/dist/bin/next start -H "$bind_host" -p "$port"
