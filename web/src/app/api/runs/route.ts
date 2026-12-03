@@ -3,6 +3,7 @@ import { BUILTIN_DATASET_ID, BUILTIN_V012_ID, getDataset } from "@/lib/datasets"
 import { createAndStartJob, ensureDemoJob, listJobs, readJob } from "@/lib/jobs";
 import { runEnvCheck } from "@/lib/env-check";
 import { readRunParamDefaults, sanitizeOverrides, type RunParamOverrides } from "@/lib/run-params";
+import { cloudMode } from "@/lib/cloud-mode";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -43,11 +44,11 @@ export async function POST(req: Request) {
 
   const params = sanitizeOverrides(body.params);
   params.use_text_interface ??= readRunParamDefaults().use_text_interface;
-  const env = runEnvCheck(params.use_text_interface);
-  const backend = body.backend || "auto";
+  const backend = body.backend === "mock" || body.backend === "vl" ? body.backend : "auto";
+  const env = cloudMode() ? null : runEnvCheck(params.use_text_interface);
 
   // If environment not ready, only allow mock demo
-  if (!env.ok) {
+  if (env && !env.ok) {
     if (backend !== "mock" && !body.demo) {
       return NextResponse.json(
         {

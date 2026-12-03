@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { ENV_STEP_ORDER, type EnvStepId } from "@/lib/env-check";
+import { cloudEnvItem, ENV_STEP_ORDER, type EnvStepId } from "@/lib/env-check";
 import { spawnSync } from "child_process";
 import fs from "fs";
 import path from "path";
 import { repoRoot } from "@/lib/paths";
 import { pythonChildEnv } from "@/lib/python-env";
+import { cloudMode } from "@/lib/cloud-mode";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,6 +29,9 @@ export async function GET(req: Request) {
     );
   }
 
+  if (cloudMode()) {
+    return NextResponse.json({ step, label: known.label, item: cloudEnvItem(known) });
+  }
   const root = repoRoot();
   const script = path.join(root, "scripts", "env_doctor.py");
   console.log(`[echo-eval][env/step] repoRoot=${root}`);

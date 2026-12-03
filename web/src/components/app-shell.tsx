@@ -36,7 +36,7 @@ function groupOpen(pathname: string, children: NavChild[]): boolean {
   return children.some((c) => isActive(pathname, c.href));
 }
 
-export function AppShell({ children }: { children: React.ReactNode }) {
+export function AppShell({ children, cloud }: { children: React.ReactNode; cloud: boolean }) {
   const pathname = usePathname() || "/";
   const [mobileOpen, setMobileOpen] = useState(false);
   const [datasetsOpen, setDatasetsOpen] = useState(true);
@@ -127,11 +127,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           })}
         </nav>
         <div className="border-t border-border px-3 py-3 text-[11px] leading-relaxed text-muted-foreground">
-          本机控制台 · 端口 59371
-          <br />
-          <Link href="/check" className="underline-offset-2 hover:underline" onClick={() => setMobileOpen(false)}>
-            无脚本检查
-          </Link>
+          {cloud ? "云端控制台" : <>
+            本机控制台 · 端口 59372<br />
+            <Link href="/check" className="underline-offset-2 hover:underline" onClick={() => setMobileOpen(false)}>
+              无脚本检查
+            </Link>
+          </>}
         </div>
       </aside>
 
@@ -148,7 +149,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <p className="truncate text-sm text-muted-foreground">语音助手无线评测</p>
           </div>
         </header>
-        <main className="flex-1 overflow-auto px-4 py-5 lg:px-8 lg:py-6">{children}</main>
+        <main
+          className={cn(
+            "flex-1 overflow-auto px-4 py-5 lg:px-8 lg:py-6",
+            pathname === "/datasets" && "flex flex-col"
+          )}
+        >
+          {children}
+        </main>
       </div>
     </div>
   );

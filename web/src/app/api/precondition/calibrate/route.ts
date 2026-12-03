@@ -6,6 +6,7 @@ import {
 } from "@/lib/calibrate-jobs";
 import { runEnvCheck } from "@/lib/env-check";
 import { sanitizeOverrides, type RunParamOverrides } from "@/lib/run-params";
+import { cloudMode } from "@/lib/cloud-mode";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,6 +16,7 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+  if (cloudMode()) return NextResponse.json({ error: "请在现场执行端执行预置校准" }, { status: 409 });
   const body = (await req.json()) as {
     datasetId?: string;
     caseId?: string | null;

@@ -269,13 +269,13 @@ class AsrConfig:
 
 @dataclass
 class LatencyConfig:
-    """端到端时延（pull 后离线）：说完 → 画面首变（忽略底部识别条文字变化）。"""
+    """S50 端到端时延与图像检测辅助参数。"""
 
     enabled: bool = True
-    # 从 capture.mp4 抽帧帧率（需 ≥10 才能到约 0.1s）
+    # Legacy image-analysis helpers still consume these camera parameters.
     fps: float = 10.0
-    # 说完后搜索窗口；超时记 status=no_action（无操控）
-    window_sec: float = 8.0
+    # Minimum wait after dispatch when latency measurement is enabled.
+    window_sec: float = 12.0
     bottom_band_ratio: float = 0.22
     # 上半屏灰度指纹平均绝对差阈值
     change_threshold: float = 6.0
@@ -482,7 +482,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         head_delay_sec=float(
             run_raw.get("head_delay_sec") if run_raw.get("head_delay_sec") is not None else 1.0
         ),
-        tail_sec=float(run_raw.get("tail_sec") if run_raw.get("tail_sec") is not None else 5.0),
+        tail_sec=float(run_raw.get("tail_sec") if run_raw.get("tail_sec") is not None else 0.0),
         return_home_after_case=return_home,
         return_home_wait_sec=float(
             run_raw.get("return_home_wait_sec")
@@ -604,7 +604,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         enabled=lat_enabled,
         fps=float(lat_raw.get("fps") if lat_raw.get("fps") is not None else 10.0),
         window_sec=float(
-            lat_raw.get("window_sec") if lat_raw.get("window_sec") is not None else 8.0
+            lat_raw.get("window_sec") if lat_raw.get("window_sec") is not None else 12.0
         ),
         bottom_band_ratio=min(
             0.5,

@@ -12,14 +12,19 @@ const pauseLabels: Record<JobPauseState, string> = {
   resuming: "正在继续",
 };
 
-export function RunStatusBadge({ status, pauseState }: { status: string; pauseState?: JobPauseState }) {
+export function RunStatusBadge({ status, completed, pauseState }: {
+  status: string;
+  completed?: boolean;
+  pauseState?: JobPauseState;
+}) {
   if (pauseState) return <Badge variant="secondary">{pauseLabels[pauseState]}</Badge>;
-  if (status === "passed") return <Badge variant="pass">PASS</Badge>;
-  if (status === "failed") return <Badge variant="fail">FAIL</Badge>;
   if (status === "running" || status === "queued") {
     return <Badge variant="running">{status === "running" ? "进行中" : "排队中"}</Badge>;
   }
-  return <Badge variant="secondary">{status === "cancelled" ? "已停止" : status}</Badge>;
+  if (status === "cancelled") return <Badge variant="secondary">已停止</Badge>;
+  if (completed) return <Badge variant="pass">已完成</Badge>;
+  if (status === "error") return <Badge variant="fail">执行异常</Badge>;
+  return <Badge variant="secondary">未完成</Badge>;
 }
 
 export function RunTaskControls({ job, phase, disabled, onUpdate }: {

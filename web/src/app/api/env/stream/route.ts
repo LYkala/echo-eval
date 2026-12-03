@@ -14,7 +14,7 @@ export async function GET() {
       try {
         for (const ev of iterEnvCheck()) {
           send(ev);
-          if (ev.type === "done" && !ev.result.ok) {
+          if (ev.type === "done" && ev.result.demoMode) {
             ensureDemoJob();
           }
         }

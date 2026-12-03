@@ -212,7 +212,7 @@ precondition:
 ```yaml
 run:
   step_wait_sec: 3
-  tail_sec: 5
+  tail_sec: 0
   judge_async: true
   judge_parallel: 3
 ```

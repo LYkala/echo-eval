@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { cloudMode } from "@/lib/cloud-mode";
 import { repoRoot } from "@/lib/paths";
 import fs from "fs";
 import os from "os";
@@ -24,9 +25,9 @@ export async function GET() {
     hostname: os.hostname(),
     platform: process.platform,
     node: process.version,
-    portHint: Number(process.env.PORT || process.env.ECHO_EVAL_WEB_PORT || 59371),
-    hostRole: cloudLike ? "cloud_agent" : "local_pc",
-    hostLabel: cloudLike
+    portHint: Number(process.env.PORT || process.env.ECHO_EVAL_WEB_PORT || 59372),
+    hostRole: cloudMode() ? "cloud_control_plane" : cloudLike ? "cloud_agent" : "local_pc",
+    hostLabel: cloudMode() ? "云端控制台" : cloudLike
       ? "云端 Agent（不是你的 Windows 本机）"
       : "本机 PC1",
     hasEnvDoctor: fs.existsSync(script),

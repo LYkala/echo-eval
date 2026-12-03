@@ -1,30 +1,40 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { readJob } from "@/lib/jobs";
+import { loadJobPathLabels } from "@/lib/job-case-metadata";
+import { getJobCaseStatus, type JobCaseStatus } from "@/lib/job-case-status";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
-import { Badge } from "@/components/ui/badge";
-import { MetricsChips } from "@/components/case-metrics";
+import { caseListHref, caseListSearch, categoryLabels, pageSizes, parseCaseListQuery, resultLabels, type CaseListQuery } from "@/lib/run-case-list-query";
+import { buttonVariants } from "@/components/ui/button";
+import { RunCaseRow } from "@/components/run-case-row";
+import { RunExportButton } from "@/components/run-export-button";
 import { RunRerunControls } from "@/components/run-rerun-controls";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 
 export const dynamic = "force-dynamic";
 
-export default async function RunDetailPage({ params }: { params: Promise<{ id: string }> }) {
-  const { id } = await params;
+function countResults(cases: { status: JobCaseStatus }[]) {
+  const counts = new Map<string, number>([["all", cases.length]]);
+  for (const row of cases) counts.set(row.status, (counts.get(row.status) || 0) + 1);
+  return counts;
+}
+
+export default async function RunDetailPage({ params, searchParams }: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<CaseListQuery>;
+}) {
+  const [{ id }, query] = await Promise.all([params, searchParams]);
   const job = readJob(id);
   if (!job) notFound();
 
+  const { result: activeResult, category: activeCategory, pageSize, page: requestedPage } = parseCaseListQuery(query);
   const agg = aggregateJobMetrics(job.results || []);
   const progressCases = job.progress?.cases || [];
   const resultById = new Map((job.results || []).map((r) => [r.case_id, r]));
   const progressById = new Map(progressCases.map((c) => [c.case_id, c]));
   const running = ["queued", "running"].includes(job.status);
-  const jobStopped = !running;
   // Finished or cancelled (not demo): allow per-case rerun regardless of pass/fail.
-  const canRerunJob = !job.demo && jobStopped;
-  const failedCount = (job.results || []).filter(
-    (r) => r.passed === false || (r.passed === null && Boolean(r.error))
-  ).length;
+  const canRerunJob = !job.demo && !running;
 
   // Union progress + results so a single-case rerun (progress subset) does not
   // hide sibling history. Prefer results order when it already has siblings.
@@ -48,55 +58,57 @@ export default async function RunDetailPage({ params }: { params: Promise<{ id: 
     for (const id of resultIds) pushId(id);
   }
 
-  const rows = orderedIds
-    .map((caseId) => {
-      const r = resultById.get(caseId);
-      const c = progressById.get(caseId);
-      const started =
-        Boolean(r?.run_dir) ||
-        Boolean(c?.run_dir) ||
-        (c?.device_status && c.device_status !== "pending") ||
-        ["passed", "failed", "error", "skipped"].includes(
-          c?.judge_status || c?.status || ""
-        ) ||
-        typeof r?.passed === "boolean" ||
-        Boolean(r?.error);
-      if (!started && job.status === "cancelled") return null;
-      let status =
-        c?.status ||
-        (r?.passed === true ? "passed" : r?.passed === false ? "failed" : "pending");
-      // After stop/cancel, progress may still say running — don't show that.
-      if (
-        jobStopped &&
-        ["running", "queued", "pending"].includes(status) &&
-        (typeof r?.passed === "boolean" || Boolean(r?.error))
-      ) {
-        status =
-          r?.passed === true ? "passed" : r?.passed === false ? "failed" : "error";
-      } else if (jobStopped && ["running", "queued"].includes(status)) {
-        status = job.status === "cancelled" ? "cancelled" : status;
-      }
-      return {
-        case_id: caseId,
-        name: c?.name || r?.name || caseId,
-        passed: r?.passed ?? null,
-        error: r?.error || "",
-        run_dir: r?.run_dir || c?.run_dir || "",
-        metrics: r?.metrics,
-        device_label:
-          jobStopped && c?.device_status === "running"
-            ? "已停止"
-            : c?.device_label || c?.device_status || "",
-        judge_label:
-          jobStopped && ["pending", "queued", "running", "等待"].includes(c?.judge_status || c?.judge_label || "")
-            ? job.status === "cancelled"
-              ? "已停止"
-              : c?.judge_label || c?.judge_status || ""
-            : c?.judge_label || c?.judge_status || "",
-        status,
-      };
-    })
-    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+  const cases = orderedIds.map((caseId) => {
+    const r = resultById.get(caseId);
+    const c = progressById.get(caseId);
+    return { caseId, r, c, status: getJobCaseStatus(r, c, job.status) };
+  });
+  const resultCounts = countResults(cases);
+  let pathLabelsById = new Map<string, string[]>();
+  let casesByCategory = cases;
+  if (activeCategory !== "all") {
+    const categoryLabel = categoryLabels.get(activeCategory) ?? "";
+    pathLabelsById = await loadJobPathLabels(job);
+    casesByCategory = cases.filter(({ caseId, c, r }) =>
+      (c?.path_labels ?? r?.path_labels ?? pathLabelsById.get(caseId))?.includes(categoryLabel)
+    );
+  }
+  const filterCounts = activeCategory === "all" ? resultCounts : countResults(casesByCategory);
+  const filteredCases = activeResult === "all" ? casesByCategory : casesByCategory.filter((row) => row.status === activeResult);
+  const listQuery = { result: activeResult, category: activeCategory, pageSize };
+  const totalPages = Math.max(1, Math.ceil(filteredCases.length / pageSize));
+  const page = Math.min(totalPages, requestedPage);
+  const detailSearch = caseListSearch({ ...listQuery, page });
+  const offset = (page - 1) * pageSize;
+  const pageCases = filteredCases.slice(offset, offset + pageSize);
+  const numberedPages = Array.from(new Set([1, page - 1, page, page + 1, totalPages]))
+    .filter((number) => number >= 1 && number <= totalPages)
+    .sort((a, b) => a - b);
+  if (activeCategory === "all" && pageCases.some(({ c, r }) => c?.path_labels === undefined && r?.path_labels === undefined)) {
+    pathLabelsById = await loadJobPathLabels(job);
+  }
+
+  const visibleRows = pageCases.map(({ caseId, r, c, status }) => {
+    const stopped = job.status === "cancelled";
+    const judgeBusy = ["pending", "queued", "running", "等待"].includes(c?.judge_status || c?.judge_label || "");
+    const runDirMatches = (c?.run_dir || "") === (r?.run_dir || "");
+    const currentResult = status === "pending" || (c?.path_labels !== undefined && !runDirMatches)
+      ? undefined
+      : r;
+    return {
+      case_id: caseId,
+      name: c?.name || r?.name || caseId,
+      error: c?.error || currentResult?.error,
+      run_dir: c?.run_dir || currentResult?.run_dir,
+      metrics: currentResult?.metrics,
+      path_labels: c?.path_labels ?? r?.path_labels ?? pathLabelsById.get(caseId),
+      started_at: c?.started_at || currentResult?.started_at,
+      finished_at: c?.finished_at || currentResult?.finished_at,
+      device_label: stopped && c?.device_status === "running" ? "已停止" : c?.device_label || c?.device_status,
+      judge_label: stopped && judgeBusy ? "已停止" : c?.judge_label || c?.judge_status,
+      status,
+    };
+  });
 
   return (
     <div className="animate-rise space-y-6">
@@ -113,7 +125,7 @@ export default async function RunDetailPage({ params }: { params: Promise<{ id: 
           </p>
         </div>
         <div className="flex flex-col items-end gap-2">
-          <RunStatusBadge status={job.status} pauseState={job.pauseState} />
+          <RunStatusBadge status={job.status} completed={job.completed} pauseState={job.pauseState} />
           {running && !job.demo && (
             <RunTaskControls
               job={{ id: job.id, pauseState: job.pauseState, pauseSupported: job.pauseSupported }}
@@ -121,11 +133,10 @@ export default async function RunDetailPage({ params }: { params: Promise<{ id: 
             />
           )}
           {canRerunJob ? (
-            <RunRerunControls
-              jobId={job.id}
-              disabled={failedCount === 0}
-              label="重跑全部失败"
-            />
+            <div className="flex flex-wrap items-start justify-end gap-2">
+              <RunRerunControls jobId={job.id} />
+              <RunExportButton jobId={job.id} />
+            </div>
           ) : null}
         </div>
       </div>
@@ -133,15 +144,15 @@ export default async function RunDetailPage({ params }: { params: Promise<{ id: 
       <div className="grid grid-cols-3 gap-3 text-center">
         <div className="rounded-lg border bg-card/80 px-3 py-4">
           <div className="text-xs text-muted-foreground">GUI 通过</div>
-          <div className="text-2xl font-semibold">{job.passed ?? 0}</div>
+          <div className="text-2xl font-semibold">{resultCounts.get("passed") ?? 0}</div>
         </div>
         <div className="rounded-lg border bg-card/80 px-3 py-4">
           <div className="text-xs text-muted-foreground">GUI 失败</div>
-          <div className="text-2xl font-semibold">{job.failed ?? 0}</div>
+          <div className="text-2xl font-semibold">{resultCounts.get("failed") ?? 0}</div>
         </div>
         <div className="rounded-lg border bg-card/80 px-3 py-4">
           <div className="text-xs text-muted-foreground">错误</div>
-          <div className="text-2xl font-semibold">{job.errors ?? 0}</div>
+          <div className="text-2xl font-semibold">{resultCounts.get("error") ?? 0}</div>
         </div>
       </div>
 
@@ -160,7 +171,7 @@ export default async function RunDetailPage({ params }: { params: Promise<{ id: 
               时延均值{agg.latency_n ? ` · n=${agg.latency_n}` : ""}
             </div>
             <div className="text-2xl font-semibold">
-              {agg.latency_mean_sec != null ? `${agg.latency_mean_sec.toFixed(1)}s` : "—"}
+              {agg.latency_mean_sec != null ? `${agg.latency_mean_sec.toFixed(3)}s` : "—"}
             </div>
           </div>
           <div className="rounded-lg border bg-card/80 px-3 py-4">
@@ -174,60 +185,114 @@ export default async function RunDetailPage({ params }: { params: Promise<{ id: 
         </div>
       ) : null}
 
-      {job.error ? <p className="text-sm text-rose-700">{job.error}</p> : null}
+      {job.remote && job.note ? <p role="status" className="text-sm text-muted-foreground">{job.note}</p> : null}
+      {!job.completed && job.error ? <p className="text-sm text-rose-700">{job.error}</p> : null}
 
-      {!rows.length ? (
-        <p className="text-sm text-muted-foreground">暂无已执行用例记录。</p>
+      {cases.length ? (
+        <div id="case-results" className="scroll-mt-4 space-y-3">
+          <nav className="flex flex-wrap items-center gap-2" aria-label="按执行结果筛选">
+            {Array.from(resultLabels, ([result, label]) => (
+              <Link
+                key={result}
+                href={caseListHref(job.id, { ...listQuery, result })}
+                prefetch={false}
+                scroll={false}
+                aria-current={activeResult === result ? "page" : undefined}
+                className={buttonVariants({ size: "sm", variant: activeResult === result ? "default" : "outline" })}
+              >
+                {label} <span className="tabular-nums opacity-80">{filterCounts.get(result) || 0}</span>
+              </Link>
+            ))}
+          </nav>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <nav className="flex flex-wrap items-center gap-1.5" aria-label="按用例分类筛选">
+              {Array.from(categoryLabels, ([category, label]) => (
+                <Link
+                  key={category}
+                  href={caseListHref(job.id, { ...listQuery, category })}
+                  prefetch={false}
+                  scroll={false}
+                  aria-current={activeCategory === category ? "true" : undefined}
+                  className={buttonVariants({ size: "sm", variant: activeCategory === category ? "default" : "outline" })}
+                >
+                  {label}
+                </Link>
+              ))}
+            </nav>
+            <nav className="flex flex-wrap items-center gap-1.5" aria-label="每页条数">
+              <span className="mr-1 text-sm text-muted-foreground">每页</span>
+              {pageSizes.map((size) => (
+                <Link
+                  key={size}
+                  href={caseListHref(job.id, { ...listQuery, pageSize: size })}
+                  prefetch={false}
+                  scroll={false}
+                  aria-label={`每页 ${size} 条`}
+                  aria-current={size === pageSize ? "true" : undefined}
+                  className={buttonVariants({ size: "sm", variant: size === pageSize ? "default" : "outline" })}
+                >
+                  {size} 条
+                </Link>
+              ))}
+            </nav>
+          </div>
+          <p className="text-sm tabular-nums text-muted-foreground">
+            {visibleRows.length
+              ? `第 ${offset + 1}–${offset + visibleRows.length} 条，共 ${filteredCases.length} 条`
+              : "当前筛选没有匹配的用例。"}
+          </p>
+        </div>
       ) : (
-        <ul className="space-y-2">
-          {rows.map((r) => {
-            const body = (
-              <>
-                <span className="min-w-0">
-                  <span className="font-medium">{r.case_id}</span>
-                  <span className="ml-2 text-muted-foreground">{r.name}</span>
-                  {(r.device_label || r.judge_label) && (
-                    <span className="mt-0.5 block text-xs text-muted-foreground">
-                      设备：{r.device_label || "—"}
-                      <span className="mx-1.5 opacity-40">|</span>
-                      GUI：{r.judge_label || "—"}
-                    </span>
-                  )}
-                  <span className="mt-0.5 block">
-                    <MetricsChips metrics={r.metrics} />
-                  </span>
-                </span>
-                {r.passed === true ? (
-                  <Badge variant="pass">GUI PASS</Badge>
-                ) : r.passed === false ? (
-                  <Badge variant="fail">GUI FAIL</Badge>
-                ) : (
-                  <Badge variant="secondary">{r.status || "—"}</Badge>
-                )}
-              </>
-            );
-            return (
-              <li key={r.case_id} className="rounded-lg border bg-card/80 px-4 py-3">
-                <div className="flex items-center justify-between gap-3 text-sm">
-                  {r.run_dir ? (
-                    <Link
-                      href={`/runs/${job.id}/cases/${encodeURIComponent(r.case_id)}`}
-                      className="flex min-w-0 flex-1 items-center justify-between gap-3 hover:opacity-90"
-                    >
-                      {body}
-                    </Link>
-                  ) : (
-                    <div className="flex min-w-0 flex-1 items-center justify-between gap-3">{body}</div>
-                  )}
-                  {canRerunJob ? (
-                    <RunRerunControls jobId={job.id} caseId={r.case_id} label="重跑本条" />
-                  ) : null}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+        <p className="text-sm text-muted-foreground">暂无用例记录。</p>
       )}
+
+      {visibleRows.length ? (
+        <>
+          <ul className="space-y-2" aria-label="用例列表">
+            {visibleRows.map((row) => (
+              <RunCaseRow
+                key={row.case_id}
+                jobId={job.id}
+                row={row}
+                detailSearch={detailSearch}
+                canRerun={canRerunJob}
+                statusLabel={resultLabels.get(row.status) || row.status}
+              />
+            ))}
+          </ul>
+          {totalPages > 1 ? (
+            <nav className="flex flex-wrap items-center justify-end gap-2" aria-label="用例分页">
+              {page > 1 ? (
+                <Link href={`${caseListHref(job.id, { ...listQuery, page: page - 1 })}#case-results`} prefetch={false}
+                  className={buttonVariants({ size: "sm", variant: "outline" })}>上一页</Link>
+              ) : (
+                <span className={buttonVariants({ size: "sm", variant: "outline", className: "opacity-50" })}
+                  aria-disabled="true">上一页</span>
+              )}
+              {numberedPages.map((number, index) => (
+                <span key={number} className="flex items-center gap-2">
+                  {index > 0 && number - numberedPages[index - 1] > 1 ? <span aria-hidden="true">…</span> : null}
+                  {number === page ? (
+                    <span aria-current="page" aria-label={`第 ${number} 页`}
+                      className={buttonVariants({ size: "sm", variant: "default" })}>{number}</span>
+                  ) : (
+                    <Link href={`${caseListHref(job.id, { ...listQuery, page: number })}#case-results`} prefetch={false}
+                      aria-label={`第 ${number} 页`}
+                      className={buttonVariants({ size: "sm", variant: "outline" })}>{number}</Link>
+                  )}
+                </span>
+              ))}
+              {page < totalPages ? (
+                <Link href={`${caseListHref(job.id, { ...listQuery, page: page + 1 })}#case-results`} prefetch={false}
+                  className={buttonVariants({ size: "sm", variant: "outline" })}>下一页</Link>
+              ) : (
+                <span className={buttonVariants({ size: "sm", variant: "outline", className: "opacity-50" })}
+                  aria-disabled="true">下一页</span>
+              )}
+            </nav>
+          ) : null}
+        </>
+      ) : null}
     </div>
   );
 }

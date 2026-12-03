@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,7 @@ class ScrcpyRecording:
     started_at: float
     duration_sec: int
     cmd: list[str]
+    stop_early: bool = False
 
 
 def resolve_scrcpy_bin(scrcpy_path: str = "") -> str:
@@ -127,6 +130,7 @@ def start_scrcpy_record(
     video_bit_rate: str = "8M",
     extra_args: list[str] | None = None,
     require_audio: bool = True,
+    stop_early: bool = False,
 ) -> tuple[subprocess.Popen[str], ScrcpyRecording]:
     """
     Start scrcpy recording to a local file.
@@ -150,6 +154,15 @@ def start_scrcpy_record(
     env = os.environ.copy()
     if adb_path:
         env["ADB"] = str(Path(adb_path))
+    startupinfo = None
+    creationflags = 0
+    if stop_early and os.name == "nt":
+        # Give this recorder its own hidden console, even when the web worker
+        # has no console. A Ctrl+C sent there cannot interrupt the runner.
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+        creationflags = subprocess.CREATE_NEW_CONSOLE
     try:
         proc = subprocess.Popen(
             cmd,
@@ -157,6 +170,8 @@ def start_scrcpy_record(
             stderr=subprocess.PIPE,
             text=True,
             env=env,
+            startupinfo=startupinfo,
+            creationflags=creationflags,
         )
     except OSError as e:
         raise ScrcpyError(f"无法启动 scrcpy: {e}") from e
@@ -166,6 +181,7 @@ def start_scrcpy_record(
         started_at=time.time(),
         duration_sec=int(duration_sec),
         cmd=cmd,
+        stop_early=stop_early,
     )
     return proc, meta
 
@@ -178,8 +194,11 @@ def wait_scrcpy_started(
     deadline = time.monotonic() + timeout_sec
     while True:
         if proc.poll() is not None:
-            stdout, stderr = proc.communicate()
-            detail = (stderr or stdout or "").strip()[-500:]
+            try:
+                stdout, stderr = proc.communicate(timeout=1)
+                detail = "\n".join(part.strip() for part in (stdout, stderr) if part).strip()[-1200:]
+            except subprocess.TimeoutExpired:
+                detail = "读取 scrcpy 日志超时"
             raise ScrcpyError(f"scrcpy 在录屏就绪前退出 (exit={proc.returncode}): {detail}")
         try:
             if output.stat().st_size > 0:
@@ -192,6 +211,38 @@ def wait_scrcpy_started(
         time.sleep(min(0.1, remaining))
 
 
+def _interrupt_scrcpy(proc: subprocess.Popen[str]) -> None:
+    if os.name != "nt":
+        proc.send_signal(signal.SIGINT)
+        return
+    # Attaching from a separate process leaves the worker's console and
+    # standard streams alone. Ctrl+C asks scrcpy to finalize the MP4.
+    send_ctrl_c = """
+import ctypes
+import sys
+
+console = ctypes.WinDLL('kernel32', use_last_error=True)
+console.FreeConsole()
+if not console.AttachConsole(int(sys.argv[1])):
+    raise ctypes.WinError(ctypes.get_last_error())
+if not console.SetConsoleCtrlHandler(None, True):
+    raise ctypes.WinError(ctypes.get_last_error())
+if not console.GenerateConsoleCtrlEvent(0, 0):
+    raise ctypes.WinError(ctypes.get_last_error())
+"""
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", send_ctrl_c, str(proc.pid)],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise ScrcpyError(detail[-1] if detail else f"停止信号发送失败 (exit={result.returncode})")
+
+
 def wait_scrcpy_record(
     proc: subprocess.Popen[str],
     meta: ScrcpyRecording,
@@ -199,7 +250,16 @@ def wait_scrcpy_record(
     timeout_sec: float | None = None,
     ffmpeg_path: str = "",
 ) -> dict[str, Any]:
-    """Wait for scrcpy to finish; raise if recording file missing/empty."""
+    """Finalize a case recording or wait for a fixed-length capture."""
+    stop_requested = False
+    stop_warning = ""
+    if meta.stop_early and proc.poll() is None:
+        try:
+            _interrupt_scrcpy(proc)
+            stop_requested = True
+        except (OSError, ScrcpyError, subprocess.TimeoutExpired) as exc:
+            stop_warning = f"scrcpy 主动停止失败，将等待录屏上限：{exc}"
+            print(f"[echo-eval][warn] {stop_warning}", flush=True)
     limit = timeout_sec if timeout_sec is not None else float(meta.duration_sec) + 60.0
     try:
         stdout, stderr = proc.communicate(timeout=limit)
@@ -220,6 +280,8 @@ def wait_scrcpy_record(
         "stdout": (stdout or "")[-2000:],
         "stderr": (stderr or "")[-4000:],
         "cmd": meta.cmd,
+        "stop_requested": stop_requested,
+        "stop_warning": stop_warning,
     }
     if not ok:
         err = (stderr or stdout or "").strip() or f"exit={proc.returncode}"

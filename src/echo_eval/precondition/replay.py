@@ -1,4 +1,4 @@
-"""Per-case: force-stop previous → Home → replay precondition ADB."""
+"""Return Home and replay the case's ADB preconditions."""
 from __future__ import annotations
 
 import time
@@ -7,7 +7,8 @@ from typing import Any
 from echo_eval.cases.excel_cases import EvalCase
 from echo_eval.config import AppConfig, load_object_packages, load_packages_map
 from echo_eval.device.adb import AdbClient, AdbError
-from echo_eval.device.launch_ads import skip_launch_ad
+from echo_eval.device.app_cleanup import CaseAppCleanup
+from echo_eval.device.launch_ads import launch_app_name, skip_launch_ad
 from echo_eval.precondition.cache import PreconditionCache, StepCacheEntry
 from echo_eval.precondition.commands import run_cached_step_commands
 from echo_eval.precondition.deterministic import plan_deterministic_step, resolve_package
@@ -70,21 +71,14 @@ def prepare_case_precondition(
     cfg: AppConfig,
     *,
     adb: AdbClient,
-    previous_package: str = "",
     cache: PreconditionCache | None = None,
+    app_cleanup: CaseAppCleanup | None = None,
 ) -> dict[str, Any]:
-    """
-    Before utterance/record:
-      1) force-stop previous case package
-      2) Home
-      3) replay this case's precondition steps (cache and/or deterministic)
-    """
+    """Return Home and replay preconditions before recording starts."""
     pre = cfg.precondition
     info: dict[str, Any] = {
         "enabled": bool(pre.enabled),
         "case_id": case.case_id,
-        "previous_package": previous_package,
-        "force_stop": {},
         "home": False,
         "steps": [],
         "opened_package": "",
@@ -100,28 +94,6 @@ def prepare_case_precondition(
     object_packages = load_object_packages(pre.resolved_packages_path())
     cache = cache or PreconditionCache(pre.resolved_cache_dir())
 
-    # 1) force-stop previous
-    if previous_package:
-        try:
-            print(
-                f"[echo-eval] force-stop previous package={previous_package} "
-                f"before case={case.case_id}",
-                flush=True,
-            )
-            adb.force_stop(previous_package)
-            info["force_stop"] = {"package": previous_package, "ok": True}
-        except AdbError as e:
-            info["force_stop"] = {
-                "package": previous_package,
-                "ok": False,
-                "error": str(e),
-            }
-            print(
-                f"[echo-eval][warn] force-stop failed package={previous_package}: {e}",
-                flush=True,
-            )
-
-    # 2) Home
     try:
         adb.press_home()
         info["home"] = True
@@ -131,7 +103,6 @@ def prepare_case_precondition(
     except AdbError as e:
         print(f"[echo-eval][warn] home before precondition failed: {e}", flush=True)
 
-    # 3) replay steps
     prefix: list[str] = []
     opened = ""
     for i, text in enumerate(case.precondition_steps, 1):
@@ -197,6 +168,12 @@ def prepare_case_precondition(
             f"step={i}/{len(case.precondition_steps)} source={source} text={text}",
             flush=True,
         )
+        observe_app_launch = not package and bool(case.object_name) and launch_app_name(text) == case.object_name
+        if app_cleanup is not None:
+            if package:
+                app_cleanup.remember(package)
+            elif observe_app_launch:
+                app_cleanup.begin_foreground_check(adb)
         try:
             if plan is not None and plan.setting is not None:
                 commands = plan.setting.apply(adb)
@@ -254,6 +231,9 @@ def prepare_case_precondition(
                 flush=True,
             )
             time.sleep(settle)
+
+        if observe_app_launch and app_cleanup is not None:
+            opened = app_cleanup.finish_foreground_check(adb) or opened
 
         if package and cfg.run.skip_launch_ads and (
             (plan and plan.kind == "launch") or (entry and entry.kind == "launch")

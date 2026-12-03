@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import random
+import os
 import re
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ from echo_eval.config import REPO_ROOT
 from echo_eval.stimulus.tts import TtsError, wav_duration_sec
 
 
-WAKE_AUDIO_DIR = REPO_ROOT / "artifacts" / "web" / "wake-audio"
+WAKE_AUDIO_DIR = Path(os.environ.get("ECHO_EVAL_WAKE_DIR") or REPO_ROOT / "artifacts" / "web" / "wake-audio")
 
 
 def available_wake_audio(root: Path | None = None) -> list[Path]:

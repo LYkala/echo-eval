@@ -1,6 +1,7 @@
 "use client";
 
 import { Badge } from "@/components/ui/badge";
+import { CaseActualPaths } from "@/components/case-execution-details";
 
 type AsrUtterance = {
   index?: number;
@@ -12,9 +13,14 @@ type AsrUtterance = {
 
 type LatencyUtterance = {
   index?: number;
+  text?: string;
   status?: string;
   latency_sec?: number | null;
   action_frame?: string;
+  actual_path?: "fast" | "slow" | null;
+  start_at?: string;
+  action_started_at?: string;
+  error?: string;
 };
 
 type MosUtterance = {
@@ -35,6 +41,7 @@ type AsrSummary = {
 
 type LatencySummary = {
   enabled?: boolean;
+  mode?: string;
   start_event?: string;
   total?: number;
   measured?: number;
@@ -42,6 +49,25 @@ type LatencySummary = {
   mean_sec?: number | null;
   utterances?: LatencyUtterance[];
 };
+
+const secperfTime = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  fractionalSecondDigits: 3, hourCycle: "h23",
+});
+
+const latencyStatuses: Record<string, string> = {
+  action_before_start: "动作早于起点",
+  no_trace: "未匹配到语料日志",
+  ambiguous_trace: "匹配到多条日志",
+  log_unavailable: "日志读取失败",
+  invalid_clock: "设备时间无效",
+  skipped: "时延统计已关闭",
+};
+
+function displayLatencyTime(iso?: string) {
+  const ms = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(ms) ? <time dateTime={iso} title={iso}>{secperfTime.format(ms)}</time> : "—";
+}
 
 type MosSummary = {
   enabled?: boolean;
@@ -81,6 +107,7 @@ export function CaseMetricsPanels({
 }) {
   const showAsr = asr && (asr.enabled !== false || (asr.total ?? 0) > 0);
   const showLat = latency && (latency.enabled !== false || (latency.total ?? 0) > 0);
+  const fromSecperf = latency?.mode === "secperf";
   const showMos = mos && (mos.enabled !== false || (mos.total ?? 0) > 0);
   if (!showAsr && !showLat && !showMos) {
     return (
@@ -148,10 +175,10 @@ export function CaseMetricsPanels({
         <section className="space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="font-display text-xl font-semibold">
-              {latency.start_event === "text_broadcast_return" ? "文字指令时延" : "端到端时延"}
+              {fromSecperf ? "时延与实际执行类型" : latency.start_event === "text_broadcast_return" ? "文字指令时延" : "端到端时延"}
             </h2>
             <span className="text-xs text-muted-foreground">
-              {latency.start_event === "text_broadcast_return"
+              {fromSecperf ? "S50 SecPerf · 北京时间" : latency.start_event === "text_broadcast_return"
                 ? "广播返回后读取 S50 时间 → 画面首变"
                 : "说完 → 画面首变（忽略底部文字）"}
             </span>
@@ -162,26 +189,37 @@ export function CaseMetricsPanels({
               value={
                 latency.mean_sec === null || latency.mean_sec === undefined
                   ? "—"
-                  : `${Number(latency.mean_sec).toFixed(1)}s`
+                  : `${Number(latency.mean_sec).toFixed(fromSecperf ? 3 : 1)}s`
               }
             />
             <Stat label="已测到" value={latency.measured ?? 0} />
-            <Stat label="无操控" value={latency.no_action ?? 0} />
+            <Stat label={fromSecperf ? "未见目标动作" : "无操控"} value={latency.no_action ?? 0} />
             <Stat label="总句数" value={latency.total ?? 0} />
           </div>
           <ul className="space-y-2">
             {(latency.utterances || []).map((u, i) => (
               <li key={i} className="rounded-md border bg-card/70 px-3 py-2 text-sm">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">第 {u.index ?? i + 1} 句</span>
+                  <span className="font-medium">第 {u.index ?? i + 1} 句 {u.text || ""}</span>
+                  {fromSecperf ? <CaseActualPaths paths={u.actual_path ? [u.actual_path] : []} /> : null}
                   {u.status === "measured" ? (
                     <Badge variant="pass">{u.latency_sec != null ? `${u.latency_sec}s` : "已测"}</Badge>
                   ) : u.status === "no_action" ? (
-                    <Badge variant="secondary">无操控</Badge>
+                    <Badge variant="secondary">{fromSecperf ? "未见目标动作" : "无操控"}</Badge>
                   ) : (
-                    <Badge variant="secondary">{u.status || "—"}</Badge>
+                    <Badge variant="secondary">
+                      {latencyStatuses[u.status || ""] || u.status || "—"}
+                      {u.latency_sec != null ? ` · ${u.latency_sec}s` : ""}
+                    </Badge>
                   )}
                 </div>
+                {fromSecperf ? (
+                  <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
+                    <span>起点 {displayLatencyTime(u.start_at)}</span>
+                    <span>终点 {displayLatencyTime(u.action_started_at)}</span>
+                    {u.error ? <span className="break-all">{u.error}</span> : null}
+                  </div>
+                ) : null}
                 {u.action_frame ? (
                   <div className="mt-0.5 text-xs text-muted-foreground">首变帧：{u.action_frame}</div>
                 ) : null}
@@ -256,6 +294,7 @@ export function MetricsChips({
     asr_total?: number;
     latency_mean_sec?: number | null;
     latency_no_action?: number;
+    actual_paths?: Array<"fast" | "slow">;
     mos_mean?: number | null;
     mos_na?: number;
   } | null;
@@ -272,9 +311,9 @@ export function MetricsChips({
     );
   }
   if (metrics.latency_mean_sec != null) {
-    parts.push(`时延 ${Number(metrics.latency_mean_sec).toFixed(1)}s`);
+    parts.push(`时延 ${Number(metrics.latency_mean_sec).toFixed(metrics.actual_paths ? 3 : 1)}s`);
   } else if ((metrics.latency_no_action ?? 0) > 0) {
-    parts.push("时延 无操控");
+    parts.push(metrics.actual_paths ? "时延 未见目标动作" : "时延 无操控");
   }
   if (metrics.mos_mean != null) {
     parts.push(`MOS ${Number(metrics.mos_mean).toFixed(1)}`);

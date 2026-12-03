@@ -63,7 +63,7 @@ export type RunParamDefaults = {
 const FALLBACK_DEFAULTS: RunParamDefaults = {
   step_wait_sec: 3,
   head_delay_sec: 1,
-  tail_sec: 5,
+  tail_sec: 0,
   fps: 1,
   max_retries: 3,
   step_settle_sec: 1,
@@ -73,7 +73,7 @@ const FALLBACK_DEFAULTS: RunParamDefaults = {
   asr_interval_sec: 0.3,
   asr_early_stop: false,
   latency_enabled: true,
-  latency_window_sec: 8,
+  latency_window_sec: 12,
   mos_enabled: true,
   mos_window_sec: 5,
   mos_input_device: "",

@@ -1,6 +1,8 @@
 import { spawnSync } from "child_process";
 import fs from "fs";
 import path from "path";
+import { getAgentState } from "./agent-state";
+import { cloudMode } from "./cloud-mode";
 import { repoRoot } from "./paths";
 import { pythonChildEnv } from "./python-env";
 
@@ -52,6 +54,21 @@ export type EnvProgressEvent =
   | { type: "step_done"; step: EnvStepId; label: string; item: EnvCheckItem; index: number; total: number }
   | { type: "done"; result: EnvCheckResult }
   | { type: "error"; message: string };
+
+export function cloudEnvItem({ id, label }: (typeof ENV_STEP_ORDER)[number]): EnvCheckItem {
+  const agent = getAgentState();
+  const deviceCheck = id === "adb" || id === "device";
+  return {
+    key: id,
+    label,
+    ok: !deviceCheck || Boolean(agent?.deviceOk),
+    required: id === "device",
+    detail: deviceCheck ? (agent ? `${agent.agentId} · ${agent.detail}` : "等待现场执行端连接")
+      : id === "vl" ? "在云端模型配置中设置，执行判分时验证"
+      : id === "config" || id === "python" ? "云端控制台已就绪，设备配置由现场管理"
+      : "由现场执行端在用例运行时检查",
+  };
+}
 
 function pythonBin(): string {
   return process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3");
@@ -123,7 +140,7 @@ export function* iterEnvCheck(skipAudioStimulus = false): Generator<EnvProgressE
   for (let i = 0; i < steps.length; i++) {
     const meta = steps[i];
     yield { type: "step_start", step: meta.id, label: meta.label, index: i + 1, total };
-    const { item, serial: s, error } = runDoctorStep(meta.id);
+    const { item, serial: s, error } = cloudMode() ? { item: cloudEnvItem(meta) } : runDoctorStep(meta.id);
     if (s) serial = s;
     if (error) {
       fatal = error;
@@ -163,7 +180,7 @@ export function* iterEnvCheck(skipAudioStimulus = false): Generator<EnvProgressE
   const requiredFail = items.filter((it) => it.required && !it.ok);
   const result: EnvCheckResult = {
     ok: requiredFail.length === 0 && !fatal,
-    demoMode: requiredFail.length > 0,
+    demoMode: !cloudMode() && requiredFail.length > 0,
     items,
     serial,
     checkedAt: new Date().toISOString(),

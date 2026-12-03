@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+.venv
+artifacts
+vendor
+web/node_modules
+web/.next
+web/.next-dev
+web/tsconfig.tsbuildinfo
+__pycache__
+**/__pycache__
+configs/device.yaml
+configs/model.yaml
+assets/tts_library/**
+!assets/tts_library/.gitkeep

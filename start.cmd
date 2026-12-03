@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0" || goto :failed
 set "ECHO_EVAL_ROOT=%CD%"
-set "ECHO_EVAL_START_URL=http://127.0.0.1:59371"
+set "ECHO_EVAL_START_URL=http://127.0.0.1:59372"
 
 where.exe npm.cmd >nul 2>&1
 if errorlevel 1 (

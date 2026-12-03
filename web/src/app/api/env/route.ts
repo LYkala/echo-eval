@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   try {
     const result = runEnvCheck();
-    if (!result.ok) {
+    if (result.demoMode) {
       ensureDemoJob();
     }
     return NextResponse.json(result);

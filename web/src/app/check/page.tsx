@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { spawnSync } from "child_process";
 import fs from "fs";
 import path from "path";
+import { cloudMode } from "@/lib/cloud-mode";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -87,6 +89,7 @@ export default async function CheckPage({
 }: {
   searchParams: Promise<{ run?: string }>;
 }) {
+  if (cloudMode()) redirect("/env");
   const sp = await searchParams;
   const shouldRun = sp.run === "1";
   const results = shouldRun
@@ -153,8 +156,8 @@ export default async function CheckPage({
 
       <section className="rounded-lg border bg-card p-4 text-sm text-muted-foreground">
         <p className="font-medium text-foreground">Bash 手动命令</p>
-        <pre className="mt-2 overflow-auto rounded bg-black/90 p-3 text-xs text-green-100">{`curl http://127.0.0.1:59371/api/ping
-curl "http://127.0.0.1:59371/api/env/step?step=config"
+        <pre className="mt-2 overflow-auto rounded bg-black/90 p-3 text-xs text-green-100">{`curl http://127.0.0.1:59372/api/ping
+curl "http://127.0.0.1:59372/api/env/step?step=config"
 cd .. && python scripts/env_doctor.py --quick --step adb`}</pre>
       </section>
     </div>

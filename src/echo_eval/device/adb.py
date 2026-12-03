@@ -152,6 +152,15 @@ class AdbClient:
         if re.search(r"(?im)^\s*(?:error:|exception\b|security exception\b|securityexception\b)", output):
             raise AdbError(f"S50 文字接口调用失败: {output}")
 
+    def read_secperf_log(self) -> str:
+        package = SEC_CONTROL_TEST_RECEIVER.split("/", 1)[0]
+        result = self.run(
+            ["-s", self.serial, "exec-out", "run-as", package, "cat", "files/secperf/secperf.log"],
+            timeout=15,
+            text=False,
+        )
+        return result.stdout.decode("utf-8-sig", errors="replace")
+
     def device_system_time(self) -> datetime:
         """Read the device wall clock as a UTC datetime with subsecond precision."""
         proc = self.shell("date +%s.%N", timeout=5)
@@ -179,13 +188,16 @@ class AdbClient:
         self.shell(cmd, check=True, timeout=dur + 30)
 
     def screenrecord_start(
-        self, remote_path: str, duration_sec: int
+        self, remote_path: str, duration_sec: int, *, pid_file: str = ""
     ) -> subprocess.Popen[str]:
         """Start screenrecord in the background so host audio can play during capture."""
         if duration_sec < 1:
             raise AdbError("duration_sec 必须 >= 1")
         dur = int(duration_sec)
-        remote_cmd = f'screenrecord --time-limit {dur} "{remote_path}"'
+        remote_cmd = f"screenrecord --time-limit {dur} {shlex.quote(remote_path)}"
+        if pid_file:
+            # exec leaves the recorder running under the PID written by the shell.
+            remote_cmd = f'printf "%s\\n" "$$" > {shlex.quote(pid_file)} && exec {remote_cmd}'
         cmd = [self.adb_bin, "-s", self.serial, "shell", remote_cmd]
         try:
             return subprocess.Popen(
@@ -197,6 +209,21 @@ class AdbClient:
             )
         except OSError as e:
             raise AdbError(f"无法启动 screenrecord: {e}") from e
+
+    def screenrecord_stop(self, proc: subprocess.Popen[str], *, remote_path: str, pid_file: str) -> bool:
+        """Ask this device-side recorder to finalize the file before adb pull."""
+        if proc.poll() is not None:
+            return False
+        self.shell(
+            f"pid=$(cat {shlex.quote(pid_file)}) || exit 1; "
+            'case "$pid" in ""|*[!0-9]*) exit 1;; esac; '
+            '[ "$pid" -gt 1 ] && [ "$(cat /proc/$pid/comm)" = screenrecord ] || exit 1; '
+            'tr "\\000" "\\n" < "/proc/$pid/cmdline" | '
+            f"grep -Fqx -e {shlex.quote(remote_path)} || exit 1; "
+            'kill -INT "$pid"',
+            timeout=5,
+        )
+        return True
 
     def screenrecord_wait(
         self, proc: subprocess.Popen[str], *, duration_sec: int
@@ -241,10 +268,10 @@ class AdbClient:
             self.shell("input keyevent KEYCODE_HOME", check=True, timeout=timeout)
 
     def force_stop(self, package: str, *, timeout: float = 15) -> None:
-        """am force-stop <package> to clear previous case app process."""
+        """Stop the app process and remove its running activities."""
         pkg = (package or "").strip()
-        if not pkg:
-            raise AdbError("force_stop: package 为空")
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+", pkg):
+            raise AdbError(f"无效的 Android 包名: {pkg!r}")
         self.shell(f"am force-stop {pkg}", check=True, timeout=timeout)
 
     def tap(self, x: int, y: int, *, timeout: float = 10) -> None:

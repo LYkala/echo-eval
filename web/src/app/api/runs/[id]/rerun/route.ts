@@ -12,7 +12,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   } catch {
     body = {};
   }
-  const mode = body.mode === "case" ? "case" : "failed";
+  const mode = body.mode === "case" ? "case" : "non_success";
   try {
     const job = rerunJobOverwrite(id, {
       mode,

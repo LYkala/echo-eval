@@ -5,6 +5,7 @@ Phase 0–3: capture foundation + multi-frame VL judge (TestApp E1 port).
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -219,15 +220,29 @@ def cmd_precondition_calibrate(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    case_ids_file = getattr(args, "case_ids_file", None)
+    try:
+        case_id = args.case_id
+        if case_ids_file:
+            case_id = json.loads(case_ids_file.read_text(encoding="utf-8"))
+            if not isinstance(case_id, list) or not case_id or any(
+                not isinstance(item, str) or not item.strip() for item in case_id
+            ):
+                raise ValueError("用例编号文件必须是包含至少一个非空用例编号的 JSON 数组")
+    except (OSError, ValueError) as e:
+        print(f"run: FAIL\n{e}", file=sys.stderr)
+        return 2
+
+    case_selection = f"case_ids_file={case_ids_file}" if case_ids_file else f"case_id={case_id or '*'}"
     print(
-        f"run excel={args.excel} case_id={args.case_id or '*'} "
+        f"run excel={args.excel} {case_selection} "
         f"backend={args.backend} fail_fast={args.fail_fast}"
     )
     try:
         summary = run_excel(
             args.excel,
             config_path=args.config,
-            case_id=args.case_id,
+            case_id=case_id,
             judge_backend=args.backend,
             fail_fast=args.fail_fast,
             extract_frames_flag=not args.no_frames,
@@ -443,7 +458,9 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="TestApp 风格用例表（.xlsx/.csv；xlsx 需 openpyxl）",
     )
-    p_run.add_argument("--case-id", default=None, help="只跑指定用例编号")
+    case_selection = p_run.add_mutually_exclusive_group()
+    case_selection.add_argument("--case-id", default=None, help="只跑指定用例编号")
+    case_selection.add_argument("--case-ids-file", type=Path, help="从 JSON 字符串数组读取用例编号")
     p_run.add_argument(
         "--backend",
         choices=["auto", "vl", "mock"],

@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
+import { cloudMode } from "@/lib/cloud-mode";
 
 export const metadata: Metadata = { title: "使用指南 · 秒控测试平台" };
 
@@ -28,6 +29,7 @@ function PageLink({ href, children }: { href: string; children: ReactNode }) {
 }
 
 export default function GuidePage() {
+  const cloud = cloudMode();
   return (
     <div className="mx-auto max-w-6xl animate-rise space-y-8">
       <header className="space-y-3">
@@ -52,9 +54,12 @@ export default function GuidePage() {
         <div className="min-w-0 space-y-8 text-sm leading-relaxed xl:col-start-1 xl:row-start-1">
           <GuideSection id="setup">
             <ol className="list-decimal space-y-4 rounded-lg border bg-card py-4 pl-9 pr-4 marker:font-semibold marker:text-primary sm:pr-6">
-              <li>
+              {cloud ? <li>
+                <h3 className="font-semibold">启动现场执行端</h3>
+                <p>在与 S50 同一局域网的 Windows 笔记本配置 <code>configs/device.yaml</code>，填入 S50 地址、ADB、FFmpeg 和 scrcpy 路径。按照部署说明配置云端地址和 Agent 凭据后运行 <code>python -m echo_eval.cloud_agent</code>。通过「环境检查」确认现场 Agent 已连接。</p>
+              </li> : <><li>
                 <h3 className="font-semibold">启动 Windows 控制台</h3>
-                <p>在项目根目录双击 <code>start.cmd</code>，或在终端运行 <code>.\start.cmd</code>。启动后访问 <code>http://127.0.0.1:59371</code>。</p>
+                <p>在项目根目录双击 <code>start.cmd</code>，或在终端运行 <code>.\start.cmd</code>。启动后访问 <code>http://127.0.0.1:59372</code>。</p>
                 <p className="text-muted-foreground">脚本优先使用项目的 <code>.venv</code>，缺少前端依赖时执行 <code>npm ci</code>。再次运行会重启同一项目的旧服务，建议在测试结束后重启。</p>
                 <p className="text-muted-foreground">首次在电脑上使用时，准备 Node.js、Python、ADB 和 FFmpeg。带声录屏使用 scrcpy，读取 Excel 需要 Python 的 <code>openpyxl</code>。</p>
               </li>
@@ -63,10 +68,10 @@ export default function GuidePage() {
                 <p>让电脑和 S50 接入同一局域网，在 S50 开启无线 ADB，并在弹出授权提示时允许调试。</p>
                 <p>在「系统配置 → 设备与评测 → S50 设备连接」填写设备 IP 和 ADB 端口。填写设备序列号时会优先使用它。保存后运行「环境检查」，确认设备可连接，FFmpeg 和所选录屏工具可用。</p>
                 <p><PageLink href="/system-config">打开系统配置</PageLink></p>
-              </li>
+              </li></>}
               <li>
                 <h3 className="font-semibold">配置大模型判分</h3>
-                <p>在「系统配置 → 模型配置」选中 <code>vl_eval</code>，填写支持图片输入的模型 ID、OpenAI 兼容 API 基础地址，以及该地址对应的 API Key，点击保存。正式判分时在「开始测试」选择 <code>vl</code>。</p>
+                <p>在「系统配置 → 模型配置」选中 <code>vl_eval</code>，填写支持图片输入的模型 ID、OpenAI 兼容 API 基础地址，以及该地址对应的 API Key，点击保存。「开始测试」默认勾选「开启模型评判秒控结果」。</p>
               </li>
             </ol>
           </GuideSection>
@@ -74,10 +79,10 @@ export default function GuidePage() {
           <GuideSection id="dataset">
             <div className="space-y-3 rounded-lg border bg-card p-4 sm:p-5">
               <p>在「数据集」上传 Excel 或 CSV，并选用本次评测集。重点检查用例 ID、文本语料和预期结果。同一用例 ID 的多行按顺序执行，每行填写对应语料和预期。</p>
-              <p>预置条件写每步的具体命令。可由 ADB 直接执行的预置会按规则处理。对需要界面回放的预置，在「预置校准」先点「查看覆盖情况」，按提示补做校准。启用覆盖检查时，预置未就绪的用例会被跳过。</p>
+              <p>预置条件写每步的具体命令。可由 ADB 直接执行的预置会按规则处理。{cloud ? "需界面回放的预置使用现场 CLI 校准。" : "对需要界面回放的预置，在「预置校准」先点「查看覆盖情况」，按提示补做校准。"}启用覆盖检查时，预置未就绪的用例会被跳过。</p>
               <div className="flex flex-wrap gap-x-4 gap-y-1">
                 <PageLink href="/datasets">打开数据集</PageLink>
-                <PageLink href="/datasets/calibrate">查看预置校准</PageLink>
+                {cloud ? null : <PageLink href="/datasets/calibrate">查看预置校准</PageLink>}
               </div>
             </div>
           </GuideSection>
@@ -111,7 +116,8 @@ export default function GuidePage() {
 
           <GuideSection id="run">
             <div className="space-y-4 rounded-lg border bg-card p-4 sm:p-5">
-              <p>在「开始测试」选好数据集、输入方式和评判后端。填写用例编号可跑单条，留空则跑整份数据集。首次联调可先跑单条；「打开演示任务」可以预览已有结果。</p>
+              <p>在「开始测试」选好数据集和输入方式。填写用例编号可跑单条，留空则跑整份数据集。首次联调可先跑单条，也可用「打开演示任务」预览已有结果。</p>
+              <p>「开启模型评判秒控结果」默认勾选，使用系统配置中的 <code>vl_eval</code> 评判。取消勾选后，有截图且预期结果非空即判 GUI 通过。「TTS MOS」默认关闭，可按本次测试勾选。</p>
               <p>用例表里的「等待时间」优先于页面的默认等待时间。遇到支持的 App 开屏广告时，可尝试启用「打开 App 后尝试点击开屏广告的『跳过』」。</p>
               <dl className="grid gap-3 border-t pt-4 sm:grid-cols-3">
                 <div><dt className="font-semibold">暂停</dt><dd className="text-muted-foreground">当前设备用例收尾后生效，已提交的评判继续完成。</dd></div>
@@ -124,11 +130,11 @@ export default function GuidePage() {
 
           <GuideSection id="results">
             <div className="space-y-4 rounded-lg border bg-card p-4 sm:p-5">
-              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。结束后可重跑单条用例或全部失败用例，重跑结果会覆盖任务中对应的旧结果。</p>
+              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。任务结束后可重跑单条用例，也可重跑原任务内全部非成功用例，包括失败、错误、跳过、已停止和未执行的用例。重跑结果会覆盖对应的旧结果。</p>
               <dl className="divide-y border-y">
                 <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">GUI 成功率</dt><dd>按预期结果评判界面证据。音量、亮度和静音先看截图，截图不足时参考当前轮次的 ADB 前后读数。</dd></div>
                 <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">ASR 准确率</dt><dd>在语音模式下，将 S50 显示的识别结果与正式语料对比。</dd></div>
-                <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">时延</dt><dd>语音模式在电脑播完后、文字模式在 ADB 广播返回后，立即读取 S50 系统时间作为起点。终点取录屏画面首变。</dd></div>
+                <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">时延</dt><dd>语音播放结束或 ADB 广播返回后，立即读取 S50 系统时间作为起点。终点取 SecPerf 记录的目标动作开始时间。用例详情和导出表逐句展示实测快慢路径。</dd></div>
                 <div className="grid gap-1 py-3 sm:grid-cols-[8.5rem_1fr]"><dt className="font-semibold">MOS</dt><dd>评估设备回复音质。音频可从 scrcpy 录屏或电脑麦克风获得；无有效回复时可显示 N/A。</dd></div>
               </dl>
               <p className="break-words text-muted-foreground">任务日志默认在 <code>artifacts/web/jobs/</code>，用例录屏、时间线和评判内容在各用例的输出目录。清理任务媒体可释放磁盘空间并保留文字评判结果。</p>

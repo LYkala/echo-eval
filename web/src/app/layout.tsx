@@ -1,6 +1,9 @@
 import type { Metadata } from "next";
 import { AppShell } from "@/components/app-shell";
+import { cloudMode } from "@/lib/cloud-mode";
 import "./globals.css";
+
+export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   title: "秒控测试平台",
@@ -11,7 +14,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
   return (
     <html lang="zh-CN">
       <body>
-        <AppShell>{children}</AppShell>
+        <AppShell cloud={cloudMode()}>{children}</AppShell>
       </body>
     </html>
   );

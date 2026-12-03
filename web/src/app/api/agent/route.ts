@@ -1,0 +1,216 @@
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { NextResponse } from "next/server";
+import { updateAgentState } from "@/lib/agent-state";
+import { cloudMode } from "@/lib/cloud-mode";
+import { jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
+import { repoRoot, webDataRoot } from "@/lib/paths";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const maxFileBytes = 256 * 1024 * 1024;
+const json = (value: unknown, status = 200) => NextResponse.json(value, { status });
+const digest = (value: string) => createHash("sha256").update(value).digest();
+const safeJob = /^job_[0-9A-Za-z_-]+$/;
+const evidenceNames = /^(?:(?:capture\.mp4|case\.json|precondition\.json|timeline\.json|run_meta\.json|evaluation\.json|report\.md|(?:asr|latency|mos)_summary\.json)|(?:frames|steps|asr_frames|latency_frames|mos_audio|wake_check|post_speech_frames)\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|wav))$/i;
+
+function agentFor(req: Request): string | null {
+  const token = process.env.ECHO_EVAL_AGENT_TOKEN || "";
+  const id = req.headers.get("x-echo-agent") || "";
+  if (!cloudMode() || token.length < 32 || id !== (process.env.ECHO_EVAL_AGENT_ID || "s50-site")) return null;
+  return timingSafeEqual(digest(req.headers.get("authorization") || ""), digest(`Bearer ${token}`)) ? id : null;
+}
+
+function getClaim(req: Request, id: string, claim: string): JobMeta | null {
+  if (typeof id !== "string" || !safeJob.test(id) || typeof claim !== "string" || !claim) return null;
+  const job = readJob(id);
+  return job?.status === "running" && job.remote?.agentId === agentFor(req) && job.remote?.claimId === claim ? job : null;
+}
+
+function evidenceDir(job: JobMeta, caseId: string) {
+  const key = createHash("sha256").update(caseId).digest("hex").slice(0, 24);
+  return path.join(jobDir(job.id), "attempts", String(job.remote?.attempt), "cases", key);
+}
+
+function remapCase(job: JobMeta, caseId: string): string {
+  const dir = evidenceDir(job, caseId);
+  return fs.existsSync(path.join(dir, "case.json")) ? dir : "";
+}
+
+function listFiles(root: string, rel = ""): string[] {
+  if (!fs.existsSync(path.join(root, rel))) return [];
+  return fs.readdirSync(path.join(root, rel), { withFileTypes: true }).flatMap((entry) => {
+    const file = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) return listFiles(root, file);
+    return entry.isFile() && (/\.(wav|mp3|m4a|ogg|flac|aac|webm)$/i.test(file) || file === "index.json") ? [file] : [];
+  });
+}
+
+function syncProgress(job: JobMeta, incoming: JobProgress) {
+  const current = {
+    ...incoming,
+    cases: incoming.cases.map((row) => ({ ...row, run_dir: remapCase(job, row.case_id) })),
+  };
+  job.progress = mergeProgressForRerun(job.progress, current, current.cases.map((row) => row.case_id)) ?? current;
+  const running = job.remote?.command;
+  job.progress.total = job.progress.cases.length;
+  job.progress.device_done = job.progress.cases.filter((row) => ["done", "error", "skipped"].includes(row.device_status || "")).length;
+  job.progress.judge_done = job.progress.cases.filter((row) => ["passed", "failed", "error", "skipped"].includes(row.judge_status || "")).length;
+  job.progress.done = job.progress.cases.filter((row) => ["passed", "failed", "error", "skipped", "cancelled"].includes(row.status)).length;
+  if (running === "pause") job.pauseState = incoming.phase === "paused" ? "paused" : "pausing";
+  else if (running !== "stop") job.pauseState = incoming.phase === "paused" ? "resuming" : undefined;
+  const p = path.join(jobDir(job.id), "progress.json");
+  fs.writeFileSync(`${p}.tmp`, JSON.stringify(job.progress));
+  fs.renameSync(`${p}.tmp`, p);
+}
+
+export async function POST(req: Request) {
+  const agentId = agentFor(req);
+  if (!agentId) return json({ error: "Agent 认证失败" }, 401);
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body.action !== "string") return json({ error: "无效消息" }, 400);
+  if (body.action === "claim") {
+    updateAgentState({ agentId, onlineAt: new Date().toISOString(), deviceOk: body.deviceOk === true,
+      detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });
+    const jobs = listJobs().filter((job) => job.remote);
+    const active = jobs.find((job) => job.status === "running");
+    if (active) return json({ job: null, blocked: active.id });
+    if (body.deviceOk !== true) return json({ job: null });
+    const job = jobs.filter((entry) => entry.status === "queued" && !entry.remote?.command)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+    if (!job?.remote) return json({ job: null });
+    // Claim and write occur synchronously in the single control-plane process.
+    job.remote = { ...job.remote, agentId, claimId: randomUUID() };
+    job.status = "running";
+    job.startedAt = new Date().toISOString();
+    job.note = undefined;
+    writeJob(job);
+    return json({ job: {
+      id: job.id, caseId: job.caseId, caseIds: job.remote.caseIds, params: job.params,
+      backend: job.backend === "mock" ? "mock" : "vl", attempt: job.remote.attempt,
+      claimId: job.remote.claimId, extension: path.extname(resolveJobDataset(job)),
+    } });
+  }
+
+  if (body.action === "recover") {
+    const active = listJobs().find((entry) => entry.status === "running" && entry.remote?.agentId === agentId);
+    if (!active?.remote?.claimId) return json({ job: null });
+    return json({ job: { id: active.id, claimId: active.remote.claimId, attempt: active.remote.attempt } });
+  }
+
+  const job = getClaim(req, body.id, body.claimId);
+  if (!job) {
+    if (body.action === "finish" && typeof body.id === "string" && safeJob.test(body.id)) {
+      const ended = readJob(body.id);
+      if (ended?.remote?.agentId === agentId && ended.remote.claimId === body.claimId && ended.finishedAt) {
+        return json({ ok: true });
+      }
+    }
+    return json({ error: "领用已失效" }, 409);
+  }
+  updateAgentState({ agentId, onlineAt: new Date().toISOString(), deviceOk: true, detail: "执行任务中" });
+  if (body.action === "progress") {
+    if (Array.isArray(body.progress?.cases) && body.progress.cases.length <= 20_000) syncProgress(job, body.progress);
+    if (Array.isArray(body.results)) mergeResults(job, body.results);
+    writeJob(job);
+    return json({ command: job.remote?.command ?? null });
+  }
+  if (body.action === "finish") {
+    if (Array.isArray(body.progress?.cases) && body.progress.cases.length <= 20_000) syncProgress(job, body.progress);
+    if (Array.isArray(body.results)) mergeResults(job, body.results);
+    if (typeof body.error === "string") job.error = body.error.slice(0, 8000);
+    const stopped = body.stopped === true || job.remote?.command === "stop";
+    job.status = stopped ? "cancelled"
+      : job.errors || (body.exitCode !== 0 && body.exitCode !== 1) ? "error"
+      : job.failed || body.exitCode === 1 ? "failed" : "passed";
+    if (job.status === "error" && !job.error && job.progress?.phase !== "finished") {
+      job.error = `现场执行中断（退出码 ${body.exitCode ?? "未知"}），可在现场日志查看详情。`;
+    }
+    if (stopped) {
+      job.progress = markProgressInterrupted(job.progress);
+      if (job.progress) fs.writeFileSync(path.join(jobDir(job.id), "progress.json"), JSON.stringify(job.progress));
+    }
+    job.pauseState = undefined;
+    job.note = undefined;
+    job.finishedAt = new Date().toISOString();
+    writeJob(job);
+    return json({ ok: true });
+  }
+  return json({ error: "未知操作" }, 400);
+}
+
+function mergeResults(job: JobMeta, incoming: JobCaseResult[]) {
+  const rows = new Map(job.results.map((row) => [row.case_id, row]));
+  for (const row of incoming) {
+    if (typeof row?.case_id !== "string" || row.case_id.length > 250) continue;
+    const { case_id, name, passed, error, started_at, finished_at, path_labels } = row;
+    const evidence_warning = typeof row.evidence_warning === "string" ? row.evidence_warning.slice(0, 2000) : undefined;
+    const run_dir = remapCase(job, case_id);
+    rows.set(case_id, { case_id, name, passed, error, evidence_warning, started_at, finished_at, path_labels, run_dir });
+  }
+  job.results = Array.from(rows.values());
+  job.passed = job.results.filter((row) => row.passed === true).length;
+  job.failed = job.results.filter((row) => row.passed === false).length;
+  job.errors = job.results.filter((row) => row.passed === null && row.error).length;
+}
+
+const assetRoots: Record<string, string> = { wake: "wake-audio", tts: "assets/tts_library" };
+
+export async function GET(req: Request) {
+  if (!agentFor(req)) return json({ error: "Agent 认证失败" }, 401);
+  const q = new URL(req.url).searchParams;
+  const job = getClaim(req, q.get("job") || "", q.get("claim") || "");
+  if (!job) return json({ error: "领用已失效" }, 409);
+  const kind = q.get("kind") || "dataset";
+  let file: string;
+  if (kind === "dataset") file = resolveJobDataset(job);
+  else if (Object.hasOwn(assetRoots, kind)) {
+    const root = kind === "wake" ? path.join(webDataRoot(), assetRoots[kind]) : path.join(repoRoot(), assetRoots[kind]);
+    const files = listFiles(root);
+    const name = q.get("name");
+    if (!name) return json({ files });
+    if (!files.includes(name)) return json({ error: "素材不存在" }, 404);
+    file = path.join(root, name);
+  } else return json({ error: "未知资源" }, 400);
+  const stream = Readable.toWeb(fs.createReadStream(file)) as ReadableStream<Uint8Array>;
+  return new NextResponse(stream, { headers: { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" } });
+}
+
+export async function PUT(req: Request) {
+  if (!agentFor(req)) return json({ error: "Agent 认证失败" }, 401);
+  const q = new URL(req.url).searchParams;
+  const id = q.get("job") || "", claim = q.get("claim") || "";
+  const job = getClaim(req, id, claim);
+  if (!job) return json({ error: "领用已失效" }, 409);
+  const caseId = q.get("case") || "", name = q.get("name") || "";
+  const sha = req.headers.get("x-content-sha256") || "";
+  if (!caseId || caseId.length > 250 || !evidenceNames.test(name) || name.includes("..") || !req.body || !/^[a-f0-9]{64}$/.test(sha)) {
+    return json({ error: "无效证据路径或校验值" }, 400);
+  }
+  const target = path.join(evidenceDir(job, caseId), name);
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  let bytes = 0;
+  const hash = createHash("sha256");
+  try {
+    await pipeline(Readable.fromWeb(req.body as Parameters<typeof Readable.fromWeb>[0]), new Transform({
+      transform(chunk: Buffer, _encoding, done) {
+        bytes += chunk.length;
+        if (bytes > maxFileBytes) return done(new Error("文件超过 256 MiB"));
+        hash.update(chunk);
+        done(null, chunk);
+      },
+    }), fs.createWriteStream(tmp));
+    if (hash.digest("hex") !== sha || !getClaim(req, id, claim)) return json({ error: "上传校验失败" }, 409);
+    fs.renameSync(tmp, target);
+    return json({ ok: true });
+  } catch {
+    return json({ error: "证据上传失败或文件超过 256 MiB" }, 400);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}

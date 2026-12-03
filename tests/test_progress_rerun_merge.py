@@ -75,3 +75,25 @@ def test_init_progress_keeps_siblings_on_partial_rerun(tmp_path: Path, monkeypat
     assert by_id2["case_b"]["device_status"] == "error"
     assert by_id2["case_b"]["judge_status"] == "skipped"
     assert by_id2["case_c"]["status"] == "passed"
+
+
+def test_case_execution_times_labels_and_full_error_survive_progress_updates(tmp_path, monkeypatch):
+    path = tmp_path / "progress.json"
+    monkeypatch.setenv("ECHO_EVAL_PROGRESS_FILE", str(path))
+    labels = {"SYS-001": ["快路径", "慢路径"]}
+    case = {"index": 1, "case_id": "SYS-001", "name": "测试"}
+    progress_mod.init_progress([("SYS-001", "测试")], path_labels_by_id=labels)
+
+    times = iter(["2026-12-01T08:00:00Z", "2026-12-01T08:00:01Z", "2026-12-01T08:00:03Z", "2026-12-01T08:00:04Z"])
+    monkeypatch.setattr(progress_mod, "_now", lambda: next(times))
+    progress_mod.update_case(**case, device_status="running")
+    progress_mod.update_case(**case, device_status="running")
+    progress_mod.update_case(**case, device_status="done")
+    error = "评判失败\n" + "详细原因" * 40
+    progress_mod.update_case(**case, status="error", judge_status="error", error=error)
+
+    row = json.loads(path.read_text(encoding="utf-8"))["cases"][0]
+    assert row["started_at"] == "2026-12-01T08:00:00Z"
+    assert row["finished_at"] == "2026-12-01T08:00:03Z"
+    assert row["path_labels"] == labels["SYS-001"]
+    assert row["error"] == error

@@ -14,6 +14,7 @@ class CaseStep:
     wait_sec: float = 3.0
     # 1-based round index within the same 用例 ID (v0.29 multi-row cases)
     round_index: int = 1
+    source_row: int | None = None
 
 
 @dataclass
@@ -25,6 +26,7 @@ class CaseRound:
     utterances: list[str] = field(default_factory=list)
     expected: str = ""
     precondition_raw: str = ""
+    category: str = ""
 
 
 @dataclass
@@ -56,6 +58,13 @@ class EvalCase:
     @property
     def round_count(self) -> int:
         return max(1, len(self.rounds) or (1 if self.steps else 0))
+
+    @property
+    def path_labels(self) -> list[str]:
+        return list(dict.fromkeys(
+            row.category for row in self.rounds
+            if row.category in ("快路径", "中路径", "慢路径")
+        ))
 
 
 def _cell_str(value: Any) -> str:
@@ -281,7 +290,8 @@ def _parse_rows(
         exec_notes = _col_str(row, col, "exec_notes")
         if not desc and exec_notes:
             desc = exec_notes
-        case_type = _col_str(row, col, "type") or _col_str(row, col, "category") or "GUI"
+        category = _col_str(row, col, "category")
+        case_type = _col_str(row, col, "type") or category or "GUI"
         expected = _col_str(row, col, "expected")
         object_name = _col_str(row, col, "object")
         scene = _col_str(row, col, "scene")
@@ -374,6 +384,7 @@ def _parse_rows(
             utterances=list(chat_texts),
             expected=expected,
             precondition_raw=pre_raw,
+            category=category,
         )
         draft["rounds"].append(rnd)
         for i, text in enumerate(chat_texts):
@@ -382,6 +393,7 @@ def _parse_rows(
                     text=text,
                     wait_sec=float(waits[i] if i < len(waits) else default_wait_sec),
                     round_index=round_index,
+                    source_row=row_idx,
                 )
             )
         draft["expected_chunks"].extend(_expected_chunks_from_cell(expected))
@@ -436,13 +448,14 @@ def parse_cases_file(
 def load_cases(
     path: Path | str,
     *,
-    case_id: str | None = None,
+    case_id: str | list[str] | None = None,
     default_wait_sec: float = 3.0,
 ) -> list[EvalCase]:
     cases = parse_cases_file(path, default_wait_sec=default_wait_sec)
-    if case_id:
-        # Single id or comma-separated list (order preserved by file order).
-        wanted = {x.strip() for x in str(case_id).split(",") if x.strip()}
+    if case_id or isinstance(case_id, list):
+        # Keep dataset order and only split the legacy string form.
+        ids = case_id.split(",") if isinstance(case_id, str) else case_id
+        wanted = {x.strip() for x in ids if x.strip()}
         if not wanted:
             raise ValueError("case_id 为空")
         cases = [c for c in cases if c.case_id in wanted]
