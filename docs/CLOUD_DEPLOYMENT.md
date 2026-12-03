@@ -35,7 +35,7 @@ export const config = { matcher: ["/((?!api/agent(?:/|$)|_next/static|_next/imag
 ## 2. 准备发布物与云主机
 
 - 云主机使用 Linux，例如 Ubuntu，安装 Docker Engine、Compose 插件与宿主机上的 Caddy。服务器需要能拉取镜像、安装构建依赖，并访问选用的视觉模型网关。启用云端预合成时，另外验证 Edge TTS 出网。 [Docker Engine 安装](https://docs.docker.com/engine/install/ubuntu/) · [Caddy 安装](https://caddyserver.com/docs/install)
-- 建立一个站点域名，例如 `echo-eval.example.com`，设置 DNS 和证书。开放 HTTPS 给现场笔记本与平台操作者。`59372` 保持只监听云主机回环地址，S50 的无线 ADB 端口留在现场局域网。使用 Caddy 自动申请公网证书时，按所选挑战方式提供验证入口。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
+- 建立一个站点域名，例如 `echo-eval.example.com`，设置 DNS 和证书。开放 HTTPS 给现场笔记本与平台操作者。`8780` 默认只监听云主机回环地址，S50 的无线 ADB 端口留在现场局域网。使用 Caddy 自动申请公网证书时，按所选挑战方式提供验证入口。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
 - 发布代码使用 `D:\project\echo-eval-cloud`。保留 `web`、`src`、`scripts`、`cases`、基础 `assets`、`configs` 中的模板和包名映射，以及根目录的构建文件和 `.env.cloud.example`。跳过 `.env` 和 `web/.env*`、实际设备和模型配置、`artifacts`、`node_modules`、`.next*` 与本机预合成音频库。评测集和真实唤醒录音通过云端页面重新上传。
 - 现场笔记本使用同一版本源码。云端只运行一个 Compose Web 副本。云端磁盘与现场工作目录都需容纳录屏，按一次代表性批跑的实际产物大小估算容量及保留期。
 
@@ -54,6 +54,7 @@ chmod 600 .env
 | `.env` 字段 | 配置 |
 | --- | --- |
 | `ECHO_EVAL_WEB_USER` | 控制台用户名，例如 `admin` |
+| `ECHO_EVAL_WEB_PORT` | 云主机回环端口，可选，默认 `8780`。更改时同步更新反向代理上游或 SSH 隧道目标 |
 | `ECHO_EVAL_WEB_PASSWORD` | 第一段随机值，至少 16 字符 |
 | `ECHO_EVAL_AGENT_TOKEN` | 第二段随机值，至少 32 字符，现场使用同一个值 |
 | `ECHO_EVAL_AGENT_ID` | 现场标识，默认 `s50-site`，与现场设置一致 |
@@ -66,12 +67,14 @@ docker compose -p echo-eval config --quiet
 docker compose -p echo-eval up -d --build
 docker compose -p echo-eval ps
 docker compose -p echo-eval logs --tail=80 echo-eval
-curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:59372/api/ping
-curl -fsS -u admin http://127.0.0.1:59372/api/ping
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8780/api/ping
+curl -fsS -u admin http://127.0.0.1:8780/api/ping
 docker compose -p echo-eval exec -T echo-eval sh -c 'test -w /app/artifacts && test -w /app/assets/tts_library'
 ```
 
-第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。云端 Web 对照的是宿主机 `59372`、容器 `59371` 这两个端口。
+第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。云端 Web 默认把宿主机 `8780` 映射到容器 `59371`。
+
+通过 SSH 隧道调试时，将 `.env` 的 `ECHO_EVAL_PUBLIC_ORIGIN` 设为 `http://127.0.0.1:8780`。在电脑上运行 `ssh -N -L 8780:127.0.0.1:8780 用户名@云服务器IP`，再访问 `http://127.0.0.1:8780`。
 
 在 `/etc/caddy/Caddyfile` 加入站点块，将域名改成实际使用的值。示例以可支持 `request_body` 的 Caddy 为前提。现有代理也可使用，需透传 `Authorization`，允许 256 MiB 证据上传，并给模型请求留出至少 125 秒。 [Caddy 请求体配置](https://caddyserver.com/docs/caddyfile/directives/request_body) · [Caddy 反向代理配置](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 
@@ -80,7 +83,7 @@ echo-eval.example.com {
     request_body {
         max_size 270000000
     }
-    reverse_proxy 127.0.0.1:59372 {
+    reverse_proxy 127.0.0.1:8780 {
         transport http {
             response_header_timeout 150s
         }
