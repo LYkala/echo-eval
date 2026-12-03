@@ -34,10 +34,11 @@ export const config = { matcher: ["/((?!api/agent(?:/|$)|_next/static|_next/imag
 
 ## 2. 准备发布物与云主机
 
-- 云主机使用 Linux，例如 Ubuntu，安装 Docker Engine 和 Compose 插件。调试可走 SSH 隧道，使用 HTTPS 域名时可安装 Caddy。服务器需要能拉取镜像、安装构建依赖，并访问选用的视觉模型网关。启用云端预合成时，另外验证 Edge TTS 出网。 [Docker Engine 安装](https://docs.docker.com/engine/install/ubuntu/) · [Caddy 安装](https://caddyserver.com/docs/install)
+- 云主机使用 Linux，准备 Python 3.9+ 和 pip。在 Huawei Cloud EulerOS 2.0 上运行 `dnf install -y python3-pip`。脚本优先使用系统的 Node.js 22+ 和 npm，否则在 x86_64 或 aarch64 上将校验过的 Node.js 官方发行包安装到项目的 `.runtime`。首次构建需要访问 Node.js 下载站、npm 和 PyPI。 [HCE 2.0 软件仓库](https://repo.huaweicloud.com/hce/2.0/os/x86_64/Packages/) · [Node.js v22.23.5 发行包](https://nodejs.org/download/release/v22.23.5/)
+- 调试可走 SSH 隧道，使用 HTTPS 域名时可安装 Caddy。服务器需能访问视觉模型网关。上传唤醒录音或在云端预合成语音时，服务器需安装 FFmpeg，预合成还需验证 Edge TTS 出网。 [Caddy 安装](https://caddyserver.com/docs/install)
 - 建立一个站点域名，例如 `echo-eval.example.com`，设置 DNS 和证书。开放 HTTPS 给现场笔记本与平台操作者。`8780` 默认只监听云主机回环地址，S50 的无线 ADB 端口留在现场局域网。使用 Caddy 自动申请公网证书时，按所选挑战方式提供验证入口。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
-- 发布代码使用 `D:\project\echo-eval-cloud`。保留 `web`、`src`、`scripts`、`cases`、基础 `assets`、`configs` 中的模板和包名映射，以及根目录的构建文件和 `.env.cloud.example`。跳过 `.env` 和 `web/.env*`、实际设备和模型配置、`artifacts`、`node_modules`、`.next*` 与本机预合成音频库。评测集和真实唤醒录音通过云端页面重新上传。
-- 现场笔记本使用同一版本源码。云端只运行一个 Compose Web 副本。云端磁盘与现场工作目录都需容纳录屏，按一次代表性批跑的实际产物大小估算容量及保留期。
+- 云主机与现场笔记本从 `feat/cloud-deployment` 分支取代码。将部署用的 `.env`、配置与评测产物保存在各自的机器。评测集和真实唤醒录音通过云端页面上传。
+- 云端只运行一个 Web 实例。云端磁盘与现场工作目录都需容纳录屏，按一次代表性批跑的实际产物大小估算容量及保留期。
 
 ## 3. 启动云端
 
@@ -47,23 +48,26 @@ export const config = { matcher: ["/((?!api/agent(?:/|$)|_next/static|_next/imag
 sh ./start-cloud.sh
 ```
 
-首次运行会生成 `.env`、打印 `admin` 的初始密码，并启动 Compose。默认地址为 `http://127.0.0.1:8780`。已有 `.env` 的部署继续使用文件里的启动配置和账号。
+首次运行会生成 `.env`、打印 `admin` 的初始密码、安装项目依赖并构建前端。默认地址为 `http://127.0.0.1:8780`。已有 `.env` 的部署继续使用文件里的启动配置和账号。
 
 调试时在笔记本运行 `ssh -N -L 8780:127.0.0.1:8780 用户名@云服务器IP`，再访问 `http://127.0.0.1:8780`。如需自定义端口或使用 HTTPS 域名，在首次启动时传入 `ECHO_EVAL_WEB_PORT` 或 `ECHO_EVAL_PUBLIC_ORIGIN`，已有部署可更新 `.env` 后重跑脚本。访问地址末尾省略 `/`。更改云主机端口时，同步更新反向代理目标或 SSH 隧道。
 
 登录后进入「系统配置 → 现场 Agent」，填写 Agent 标识（默认 `s50-site`），点击「生成令牌」。令牌只在生成时显示，复制给现场笔记本。任务空闲时可更换令牌，更新笔记本配置后重启 Agent。旧版 `.env` 中已配置的 Agent 令牌可继续使用，在网页生成新令牌后以网页配置为准。
 
-查看服务状态时，在同一个 Compose 项目名下操作，以便使用原命名卷。 [Compose 配置命令](https://docs.docker.com/reference/cli/docker/compose/config)
+默认以前台进程运行，保留该终端。另开终端检查监听状态和登录。
 
 ```bash
-docker compose -p echo-eval ps
-docker compose -p echo-eval logs --tail=80 echo-eval
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8780/api/ping
 curl -fsS -u admin http://127.0.0.1:8780/api/ping
-docker compose -p echo-eval exec -T echo-eval sh -c 'test -w /app/artifacts && test -w /app/assets/tts_library'
 ```
 
-第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。云端 Web 默认把宿主机 `8780` 映射到容器 `59371`。
+第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。停止可用 `Ctrl+C`。首次拿到密码后，若调试时需要关闭 SSH 会话，可先停掉前台实例，再用下面的命令启动。
+
+```bash
+umask 077
+mkdir -p artifacts
+nohup sh ./start-cloud.sh > artifacts/cloud-console.log 2>&1 </dev/null &
+```
 
 在 `/etc/caddy/Caddyfile` 加入站点块，将域名改成实际使用的值。示例以可支持 `request_body` 的 Caddy 为前提。现有代理也可使用，需透传 `Authorization`，允许 256 MiB 证据上传，并给模型请求留出至少 125 秒。 [Caddy 请求体配置](https://caddyserver.com/docs/caddyfile/directives/request_body) · [Caddy 反向代理配置](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 
@@ -123,7 +127,7 @@ try {
 3. **SecPerf 与时延。** 确认云端详情和导出出现实测路径、时延起点及终点。若动作已执行但没有时延，在现场查看 S50 固件是否支持从测试助手包读取 `files/secperf/secperf.log`，以及本轮是否产生了可匹配的目标动作。录屏正常不能替代 SecPerf 验证。
 4. **较大证据与任务控制。** 选择多轮用例生成一条超过 10 MiB 的实际录屏，回看该文件，核对无截断或哈希失败。再测暂停、继续、停止和非成功用例重跑。运行中查看现场 `run.log` 与云端任务状态，记录较慢网络下停止的回执时间。
 5. **启用模型与语音。** 用同一条用例打开模型评判，检查有逐轮判分理由。再关闭文字接口，测唤醒录音、实际外放、ASR 和 SecPerf。分别确认稳定后再跑整表。
-6. **重启验证。** 在无任务时重建容器一次，确认之前上传的评测集、模型配置、唤醒录音和历史报告仍可查看。
+6. **重启验证。** 在无任务时重启服务，确认之前上传的评测集、模型配置、唤醒录音和历史报告仍可查看。
 
 ## 6. 排障、恢复和备份
 
@@ -138,19 +142,19 @@ try {
 
 现场每次运行的工作目录默认为 `artifacts/agent/<任务ID>/<尝试次数>/`，其中 `run.log` 可用于排查。删除云端历史任务会清理云端证据，现场副本按现场的数据保留周期管理。
 
-云端有两个命名卷，`artifacts` 存评测集、任务、录屏、唤醒录音和配置，`speech` 存预合成语音。升级前等活动任务结束，暂停现场 Agent 和网页写入，备份两卷、`.env` 和当前发布物。下列命令在云容器运行、任务空闲时备份两卷中的内容。备份中包含模型凭据，按项目密钥的访问级别保存。 [Docker 命名卷说明](https://docs.docker.com/engine/storage/volumes/)
+云端在项目目录的 `artifacts` 下保存评测集、任务、证据和网页配置，在 `assets/tts_library` 保存预合成语音。升级前等活动任务结束，停止现场 Agent 和云端服务，再备份数据、`.env` 和当前发布物。备份含启动及模型凭据，按项目密钥的访问级别保存。
 
 ```bash
 umask 077
 backup="echo-eval-data-$(date +%F-%H%M%S).tar.gz"
-docker compose -p echo-eval exec -T echo-eval tar -C /app -czf - artifacts assets/tts_library > "$backup"
+tar -czf "$backup" .env artifacts assets/tts_library
 tar -tzf "$backup" >/dev/null
 ```
 
-升级时用同一个 Compose 项目名和命名卷重新构建，云端与现场代码一起更新。回滚可用上一版发布物重建，同样挂载原卷。常规重启或升级不要执行 `docker compose down -v`，该参数会删除命名卷。
+升级时在原项目目录拉取新代码并运行 `sh ./start-cloud.sh`。回滚时可切回上一版原生启动的发布物，继续使用同一项目路径下的数据。
 
 ## 本次验证范围
 
 在 Windows 隔离环境用当前生产构建验证了 Basic 登录、任务领取和默认值下发差异，并复现了请求体截断。另在临时副本应用第 1 节改动后，生产构建通过，12 MiB 模拟模型请求、64 MiB 证据上传以及约 12.1 MiB 唤醒录音上传均成功，匿名控制台和 Agent API 仍返回 `401`。Agent、SecPerf、导出和应用清理相关的 15 个测试通过。
 
-发布到公网前需把第 1 节改动应用到所部署的代码。实际 Linux Docker 镜像、HTTPS 入站、真实模型网关和现场 S50 需按第 5 节验收。
+发布到公网前需把第 1 节改动应用到所部署的代码。实际服务器上的原生进程、HTTPS 入站、真实模型网关和现场 S50 需按第 5 节验收。
