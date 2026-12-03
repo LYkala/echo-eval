@@ -1,0 +1,20 @@
+{
+    default_sni {$ECHO_EVAL_PUBLIC_IP}
+}
+
+https://{$ECHO_EVAL_PUBLIC_IP} {
+    tls {
+        issuer acme https://acme-v02.api.letsencrypt.org/directory {
+            profile shortlived
+            disable_tlsalpn_challenge
+        }
+    }
+    request_body {
+        max_size 270000000
+    }
+    reverse_proxy 127.0.0.1:{$ECHO_EVAL_WEB_PORT:8780} {
+        transport http {
+            response_header_timeout 150s
+        }
+    }
+}

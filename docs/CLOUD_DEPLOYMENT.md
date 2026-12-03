@@ -2,41 +2,22 @@
 
 当前代码支持单台 Linux 云主机、单个 Windows 现场 Agent 和一台 S50。浏览器和现场 Agent 通过 HTTPS 访问云端。Agent 主动领取任务，在现场通过局域网 ADB 控制 S50，负责语音外放、录屏、抽帧和读取 SecPerf。云端保存任务和证据，并代理视觉模型请求。
 
-## 1. 上线前处理的问题
-
-**当前副本可以在受限网络中做小文件联调。正式开放访问前，先处理下表中的访问控制和上传问题。**
+## 1. 公网部署前检查
 
 | 优先级 | 检查结果 | 处理方式 |
 | --- | --- | --- |
-| 上线前 | 锁文件中的 Next.js 为 `15.5.12`。官方公告确认这个版本受 App Router 中间件鉴权绕过影响，控制台依赖中间件登录。 | 升级并锁定已修复版本。本文以验证过的 `15.5.29` 为例。门户访问限制在企业 VPN 或指定来源地址内。 |
-| 上线前 | Next.js 默认缓存约 10 MiB 请求体。直连生产构建复现了 12 MiB 证据上传返回 `409`、12 MiB 模型请求返回 `400`，2 MiB 证据正常。HTTPS 代理放宽上限后，应用内仍可能截断。 | 从中间件匹配范围排除 `/api/agent` 及其子路径，保留这些路由自己的 Bearer 校验。控制台上传路径采用单独的请求体上限。 |
+| 构建 | Next.js 已锁定到 `15.5.29`，涵盖 App Router 中间件鉴权修复。 | 启动日志确认版本已更新。门户访问可限制在团队公网地址范围内。 |
+| 上传 | Agent 路由在 Bearer 校验后直接读取请求流。控制台上传由中间件限制为 25 MiB。 | HTTPS 代理允许 256 MiB 证据上传，模型请求按应用端 24 MiB 上限处理。 |
 | 首轮联调前 | 云端保存的部分运行默认值只更新网页。实测修改步骤等待和唤醒开关，两项都未进入未手动改过参数的任务。Agent 会使用现场 YAML 补齐缺项。 | 试运行以现场 YAML 为准，开测时显式调整本次参数。长期修复是在创建任务时把云端有效运行参数整体快照下发，ADB 地址、工具路径和音频设备继续由现场配置。 |
 | 运行限制 | Agent 在同一循环里上传证据和轮询任务。大录屏或慢链路会延迟暂停、停止回执，并可能暂时显示离线。当前只有一个活动任务，异常退出后它会占住队列。 | 试运行时先测有代表性的长视频，记录上传用时。异常退出按第 6 节恢复。正式长期运行宜把控制轮询与证据上传解耦。 |
 
 依据：[Next.js 官方安全公告](https://github.com/vercel/next.js/security/advisories/GHSA-267c-6grr-h53f)、[v15.5.29 发布说明](https://github.com/vercel/next.js/releases/tag/v15.5.29)、[Next.js 15 请求体限制](https://nextjs.org/docs/15/pages/api-reference/config/next-config-js/middlewareClientMaxBodySize)。
 
-### 上线候选代码的最小改动
-
-在准备发布的上云源码中执行以下命令，随发布物一并保留更新后的 `web/package-lock.json`。
-
-```bash
-cd web
-npm install --save-exact next@15.5.29
-```
-
-将 `web/src/middleware.ts` 的 matcher 改为下面的值。现有 Agent API 和模型代理的鉴权代码继续保留。
-
-```ts
-export const config = { matcher: ["/((?!api/agent(?:/|$)|_next/static|_next/image|favicon.ico).*)"] };
-```
-
-在 `web/next.config.ts` 的现有返回对象中增加 `experimental: { middlewareClientMaxBodySize: "25mb" }`，覆盖带表单封装的 20 MiB 唤醒录音。Agent 证据和模型请求分别仍由路由限制为 256 MiB 和 24 MiB。改完后在 `web` 目录执行 `npm run build`，再做第 5 节的上传和鉴权检查。
-
 ## 2. 准备发布物与云主机
 
 - 云主机使用 Linux，准备 Python 3.9+ 和 pip。在 Huawei Cloud EulerOS 2.0 上运行 `dnf install -y python3-pip`。脚本优先使用系统的 Node.js 22+ 和 npm，否则在 x86_64 或 aarch64 上将校验过的 Node.js 官方发行包安装到项目的 `.runtime`。首次构建需要访问 Node.js 下载站、npm 和 PyPI。 [HCE 2.0 软件仓库](https://repo.huaweicloud.com/hce/2.0/os/x86_64/Packages/) · [Node.js v22.23.5 发行包](https://nodejs.org/download/release/v22.23.5/)
 - 调试可走 SSH 隧道，使用 HTTPS 域名时可安装 Caddy。服务器需能访问视觉模型网关。上传唤醒录音或在云端预合成语音时，服务器需安装 FFmpeg，预合成还需验证 Edge TTS 出网。 [Caddy 安装](https://caddyserver.com/docs/install)
-- 建立一个站点域名，例如 `echo-eval.example.com`，设置 DNS 和证书。开放 HTTPS 给现场笔记本与平台操作者。`8780` 默认只监听云主机回环地址，S50 的无线 ADB 端口留在现场局域网。使用 Caddy 自动申请公网证书时，按所选挑战方式提供验证入口。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
+- 公网地址可使用固定公网 IPv4 或指向云主机的域名。云端应用端口只监听本机回环，反向代理提供 HTTPS 入口。S50 的无线 ADB 端口留在现场局域网。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
 - 云主机与现场笔记本从 `feat/cloud-deployment` 分支取代码。将部署用的 `.env`、配置与评测产物保存在各自的机器。评测集和真实唤醒录音通过云端页面上传。
 - 云端只运行一个 Web 实例。云端磁盘与现场工作目录都需容纳录屏，按一次代表性批跑的实际产物大小估算容量及保留期。
 
@@ -69,7 +50,40 @@ mkdir -p artifacts
 nohup sh ./start-cloud.sh > artifacts/cloud-console.log 2>&1 </dev/null &
 ```
 
-在 `/etc/caddy/Caddyfile` 加入站点块，将域名改成实际使用的值。示例以可支持 `request_body` 的 Caddy 为前提。现有代理也可使用，需透传 `Authorization`，允许 256 MiB 证据上传，并给模型请求留出至少 125 秒。 [Caddy 请求体配置](https://caddyserver.com/docs/caddyfile/directives/request_body) · [Caddy 反向代理配置](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+### 通过公网 IP 访问
+
+使用 Caddy 给公网 IPv4 申请浏览器信任的证书。以应用端口 `8744` 为例，在 `.env` 中设置 `ECHO_EVAL_WEB_PORT=8744`，将 `ECHO_EVAL_PUBLIC_ORIGIN` 设为 `https://你的公网IP`，重启应用。确认 ECS 绑定的安全组允入 TCP `80` 和 `443`。`80` 用于证书验证及跳转，网页通过 `443` 访问。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
+
+Linux x86_64 可以从官方发行包安装 Caddy。已有近期的 Caddy 可直接使用。 [官方下载及校验值](https://github.com/caddyserver/caddy/releases/expanded_assets/v2.11.9)
+
+```bash
+caddy_download=$(mktemp -d)
+(
+    set -e
+    cd "$caddy_download"
+    caddy_version=2.11.9
+    caddy_base="https://github.com/caddyserver/caddy/releases/download/v$caddy_version"
+    caddy_file="caddy_${caddy_version}_linux_amd64.tar.gz"
+    curl -fSLO "$caddy_base/$caddy_file"
+    printf '%s  %s\n' '5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb' "$caddy_file" | sha256sum -c -
+    tar -xzf "$caddy_file" caddy
+    install -m 0755 caddy /usr/local/bin/caddy
+)
+```
+
+在项目目录运行下列命令，替换 `你的公网IP`。这份配置在 `80` 和 `443` 可用时可独立启动。如果机器已有代理占用这两个端口，在现有代理中添加站点，使用相同的应用上游和证书设置。 [Caddy ACME 配置](https://caddyserver.com/docs/caddyfile/directives/tls)
+
+```bash
+export ECHO_EVAL_PUBLIC_IP=你的公网IP ECHO_EVAL_WEB_PORT=8744
+caddy validate --config configs/Caddyfile.public-ip --adapter caddyfile
+caddy start --config configs/Caddyfile.public-ip --adapter caddyfile
+```
+
+证书签发完成后，在浏览器打开 `https://你的公网IP`。也可从外部运行 `curl -i https://你的公网IP/api/ping`，TLS 成功且返回 `401` 表示公网入口已经和 Echo Eval 连通。常驻运行可使用 Caddy 的 systemd 服务管理证书续期和进程。 [Caddy 服务管理](https://caddyserver.com/docs/running)
+
+### 通过域名访问
+
+在 `/etc/caddy/Caddyfile` 加入站点块，将域名和上游改成实际使用的值。现有代理也可使用，需透传 `Authorization`，允许 256 MiB 证据上传，并给模型请求留出至少 125 秒。 [Caddy 请求体配置](https://caddyserver.com/docs/caddyfile/directives/request_body) · [Caddy 反向代理配置](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 
 ```caddyfile
 echo-eval.example.com {
@@ -135,7 +149,7 @@ try {
 | --- | --- |
 | 云端有任务，一直显示排队 | 检查现场 Agent 和 S50 连接、443、证书、Agent ID 与令牌。另一个活动任务也会让新任务继续排队。 |
 | `401` 或浏览器提交返回 `403` | Agent 的 Bearer 和网页 Basic 凭据是两套。确认代理保留认证头，`ECHO_EVAL_PUBLIC_ORIGIN` 与浏览器地址一致。 |
-| 大录屏上传 `409` 或 `413` | 对照 Next 日志是否有 `Request body exceeded`，检查实际运行版本是否包含第 1 节修复，确认代理和应用文件限制。大于 256 MiB 的单件证据保留在现场，详情会标记。 |
+| 大录屏上传 `409` 或 `413` | 对照 Next 日志是否有 `Request body exceeded`，确认实际运行版本、代理请求体限制和应用文件上限。大于 256 MiB 的单件证据保留在现场，详情会标记。 |
 | 模型 `400`、`413`、`502` 或 `504` | 查请求体限制、Base URL、模型是否支持图片、密钥、云主机出网和代理超时。模型代理应用侧约 125 秒截止，并限制单次请求为 24 MiB。 |
 | 界面显示的等待或唤醒设置未生效 | 检查当前用例在现场工作目录下的 `device.json` 与现场 `configs/device.yaml`。使用开测页显式覆盖需要验证的参数。 |
 | Agent 退出后任务仍运行 | 确认旧 Agent 和评测子进程都已退出。正常结束后只差上传，按原命令重启即可续传。若进程在执行阶段异常退出，用相同工作目录重启并加 `--recover-interrupted`，回传已完成用例可恢复的证据，并将任务标记为已停止。 |
@@ -155,6 +169,6 @@ tar -tzf "$backup" >/dev/null
 
 ## 本次验证范围
 
-在 Windows 隔离环境用当前生产构建验证了 Basic 登录、任务领取和默认值下发差异，并复现了请求体截断。另在临时副本应用第 1 节改动后，生产构建通过，12 MiB 模拟模型请求、64 MiB 证据上传以及约 12.1 MiB 唤醒录音上传均成功，匿名控制台和 Agent API 仍返回 `401`。Agent、SecPerf、导出和应用清理相关的 15 个测试通过。
+在 Windows 隔离环境用升级后的生产构建验证了 Basic 登录、任务领取和 Agent Bearer 鉴权。12 MiB 模拟模型请求、64 MiB 证据上传以及约 12.1 MiB 唤醒录音上传均成功，匿名控制台和 Agent API 返回 `401`。Agent、SecPerf、导出和应用清理相关的 15 个测试通过。
 
-发布到公网前需把第 1 节改动应用到所部署的代码。实际服务器上的原生进程、HTTPS 入站、真实模型网关和现场 S50 需按第 5 节验收。
+实际服务器上的 HTTPS 入站、真实模型网关和现场 S50 需按第 5 节验收。

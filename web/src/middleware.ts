@@ -3,9 +3,6 @@ import { rejectCloudAdmin } from "@/lib/cloud-admin";
 
 export async function middleware(request: NextRequest) {
   if (process.env.ECHO_EVAL_MODE !== "cloud") return NextResponse.next();
-  if (request.nextUrl.pathname === "/api/agent" || request.nextUrl.pathname.startsWith("/api/agent/")) {
-    return NextResponse.next();
-  }
   const rejected = await rejectCloudAdmin(request, request.nextUrl.origin);
   if (rejected) return rejected;
   const response = NextResponse.next();
@@ -13,4 +10,5 @@ export async function middleware(request: NextRequest) {
   return response;
 }
 
-export const config = { matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"] };
+// Agent handlers authenticate with Bearer tokens and stream request bodies directly.
+export const config = { matcher: ["/((?!api/agent(?:/|$)|_next/static|_next/image|favicon.ico).*)"] };
