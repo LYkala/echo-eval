@@ -52,13 +52,20 @@ nohup sh ./start-cloud.sh > artifacts/cloud-console.log 2>&1 </dev/null &
 
 ### 通过公网 IP 临时使用 HTTP
 
-先停止同端口的现有评测服务。在 ECS 安全组入方向为操作电脑的公网 IP 放行 TCP `8744`，再在云服务器的项目目录执行下列命令，将 `ECS公网IP` 替换为云服务器的公网 IPv4。 [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
+先停止同端口的现有评测服务。在 ECS 安全组入方向为操作电脑的公网 IP 放行 TCP `8744`。在云服务器项目根目录的 `.env` 中设置以下两项，将 `ECS公网IP` 替换为云服务器的公网 IPv4。 [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
 
-```bash
-ECHO_EVAL_WEB_PORT=8744 ./start-cloud.sh --public-http ECS公网IP
+```dotenv
+ECHO_EVAL_WEB_PORT=8744
+ECHO_EVAL_PUBLIC_HTTP_IP=ECS公网IP
 ```
 
-脚本在本次运行中监听 `0.0.0.0:8744`，并自动将浏览器来源设为 `http://ECS公网IP:8744`。直接用浏览器访问该地址。HTTP 登录凭据在传输中没有加密，适合限制来源的临时界面调试。现场 Agent 通过公网连接时使用 HTTPS。
+之后在项目根目录运行启动脚本。
+
+```bash
+./start-cloud.sh
+```
+
+脚本读取 `.env`，监听 `0.0.0.0:8744` 并自动将浏览器来源设为 `http://ECS公网IP:8744`。直接用浏览器访问该地址。清空 `ECHO_EVAL_PUBLIC_HTTP_IP` 后重启，恢复本机监听。一次性调试仍可用 `./start-cloud.sh --public-http ECS公网IP`，它会优先使用命令提供的 IP。HTTP 登录凭据在传输中没有加密，适合限制来源的临时界面调试。现场 Agent 通过公网连接时使用 HTTPS。
 
 ### 通过公网 IP 使用 HTTPS
 

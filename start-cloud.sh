@@ -18,10 +18,6 @@ if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&
     printf '%s\n' 'Python 3.9 or newer is required. On Huawei Cloud EulerOS 2.0, install python3-pip.' >&2
     exit 1
 fi
-if [ -n "$public_ip" ] && ! python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$public_ip" >/dev/null 2>&1; then
-    printf '%s\n' '--public-http requires an IPv4 address.' >&2
-    exit 2
-fi
 
 if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)' >/dev/null 2>&1 ||
    ! command -v npm >/dev/null 2>&1; then
@@ -76,11 +72,16 @@ if [ ! -f .env ]; then
     fi
 fi
 
-port=$(node --env-file=.env -e '
+launch_config=$(node --env-file=.env -e '
     const port = process.env.ECHO_EVAL_WEB_PORT || "8780";
+    const publicIp = process.argv[1] || process.env.ECHO_EVAL_PUBLIC_HTTP_IP || "";
     if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
         console.error("ECHO_EVAL_WEB_PORT must be between 1 and 65535.");
         process.exit(1);
+    }
+    if (publicIp && !require("node:net").isIPv4(publicIp)) {
+        console.error("Set an IPv4 address in ECHO_EVAL_PUBLIC_HTTP_IP or pass one to --public-http.");
+        process.exit(2);
     }
     const user = process.env.ECHO_EVAL_WEB_USER || "";
     const password = process.env.ECHO_EVAL_WEB_PASSWORD || "";
@@ -89,8 +90,10 @@ port=$(node --env-file=.env -e '
         console.error("Set admin / 123456 or a custom account with a password of at least 16 characters in .env.");
         process.exit(1);
     }
-    process.stdout.write(String(Number(port)));
-')
+    process.stdout.write(`${Number(port)}:${publicIp}`);
+' "$public_ip")
+port=${launch_config%%:*}
+public_ip=${launch_config#*:}
 
 bind_host=127.0.0.1
 if [ -n "$public_ip" ]; then
