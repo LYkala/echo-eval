@@ -52,10 +52,10 @@ nohup sh ./start-cloud.sh > artifacts/cloud-console.log 2>&1 </dev/null &
 
 ### 通过公网 IP 临时使用 HTTP
 
-先停止同端口的现有评测服务。在 ECS 安全组入方向为操作电脑的公网 IP 放行 TCP `8744`。在云服务器项目根目录的 `.env` 中设置以下两项，将 `ECS公网IP` 替换为云服务器的公网 IPv4。 [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
+先停止同端口的现有评测服务。在 ECS 安全组入方向为操作电脑的公网 IP 放行 TCP `8780`。在云服务器项目根目录的 `.env` 中设置以下两项，将 `ECS公网IP` 替换为云服务器的公网 IPv4。 [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
 
 ```dotenv
-ECHO_EVAL_WEB_PORT=8744
+ECHO_EVAL_WEB_PORT=8780
 ECHO_EVAL_PUBLIC_HTTP_IP=ECS公网IP
 ```
 
@@ -65,11 +65,11 @@ ECHO_EVAL_PUBLIC_HTTP_IP=ECS公网IP
 ./start-cloud.sh
 ```
 
-脚本读取 `.env`，监听 `0.0.0.0:8744` 并自动将浏览器来源设为 `http://ECS公网IP:8744`。直接用浏览器访问该地址。清空 `ECHO_EVAL_PUBLIC_HTTP_IP` 后重启，恢复本机监听。一次性调试仍可用 `./start-cloud.sh --public-http ECS公网IP`，它会优先使用命令提供的 IP。HTTP 登录凭据在传输中没有加密，适合限制来源的临时界面调试。现场 Agent 通过公网连接时使用 HTTPS。
+脚本读取 `.env`，监听 `0.0.0.0:8780` 并自动将浏览器来源设为 `http://ECS公网IP:8780`。直接用浏览器访问该地址。清空 `ECHO_EVAL_PUBLIC_HTTP_IP` 后重启，恢复本机监听。一次性调试仍可用 `./start-cloud.sh --public-http ECS公网IP`，它会优先使用命令提供的 IP。HTTP 登录凭据在传输中没有加密，适合限制来源的临时界面调试。现场 Agent 使用 HTTPS 或第 4 节的 SSH 隧道。
 
 ### 通过公网 IP 使用 HTTPS
 
-使用 Caddy 给公网 IPv4 申请浏览器信任的证书。以应用端口 `8744` 为例，在 `.env` 中设置 `ECHO_EVAL_WEB_PORT=8744`，清空 `ECHO_EVAL_PUBLIC_HTTP_IP`，将 `ECHO_EVAL_PUBLIC_ORIGIN` 设为 `https://你的公网IP`，重启应用。确认 ECS 绑定的安全组允入 TCP `80` 和 `443`。`80` 用于证书验证及跳转，网页通过 `443` 访问。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
+使用 Caddy 给公网 IPv4 申请浏览器信任的证书。以应用端口 `8780` 为例，在 `.env` 中设置 `ECHO_EVAL_WEB_PORT=8780`，清空 `ECHO_EVAL_PUBLIC_HTTP_IP`，将 `ECHO_EVAL_PUBLIC_ORIGIN` 设为 `https://你的公网IP`，重启应用。确认 ECS 绑定的安全组允入 TCP `80` 和 `443`。`80` 用于证书验证及跳转，网页通过 `443` 访问。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
 
 Linux x86_64 可以从官方发行包安装 Caddy。已有近期的 Caddy 可直接使用。 [官方下载及校验值](https://github.com/caddyserver/caddy/releases/expanded_assets/v2.11.9)
 
@@ -91,7 +91,7 @@ caddy_download=$(mktemp -d)
 在项目目录运行下列命令，替换 `你的公网IP`。这份配置在 `80` 和 `443` 可用时可独立启动。如果机器已有代理占用这两个端口，在现有代理中添加站点，使用相同的应用上游和证书设置。 [Caddy ACME 配置](https://caddyserver.com/docs/caddyfile/directives/tls)
 
 ```bash
-export ECHO_EVAL_PUBLIC_IP=你的公网IP ECHO_EVAL_WEB_PORT=8744
+export ECHO_EVAL_PUBLIC_IP=你的公网IP ECHO_EVAL_WEB_PORT=8780
 caddy validate --config configs/Caddyfile.public-ip --adapter caddyfile
 caddy start --config configs/Caddyfile.public-ip --adapter caddyfile
 ```
@@ -125,35 +125,23 @@ curl -fsS -u admin https://echo-eval.example.com/api/ping
 
 ## 4. 启动 Windows 现场 Agent
 
-在现场副本配置 `configs/device.yaml` 中的 S50 IP 或序列号，以及 ADB、FFmpeg、scrcpy 的路径。首次从模板生成，已有现场配置时保留其设备地址和路径。用同一 Windows 登录会话运行语音测试，以便使用扬声器或麦克风。
+在 Windows 笔记本拉取 `feat/cloud-deployment` 分支，准备 Python 3.9+、ADB、FFmpeg，以及带声录屏需要的 scrcpy。在现场副本的 `configs/device.yaml` 填写 S50 IP 或序列号，并在需要时填写工具路径。若配置文件缺失，启动脚本会先从模板复制。用同一 Windows 登录会话运行语音测试，以便使用扬声器或麦克风。
+
+双击项目根目录的 `start-agent.cmd`，或在 PowerShell 中运行：
 
 ```powershell
-Set-Location D:\project\echo-eval-cloud
-if (-not (Test-Path .\configs\device.yaml)) {
-    Copy-Item .\configs\device.yaml.example .\configs\device.yaml
-}
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e '.[yaml]' openpyxl
-Test-NetConnection echo-eval.example.com -Port 443
-curl.exe -sS -o NUL -w '%{http_code}\n' https://echo-eval.example.com/api/ping
-
-$env:ECHO_EVAL_CLOUD_URL = 'https://echo-eval.example.com'
-$env:ECHO_EVAL_AGENT_ID = 's50-site'
-$agentCredential = Get-Credential -UserName $env:ECHO_EVAL_AGENT_ID -Message '在密码栏输入云端 Agent 令牌'
-$env:ECHO_EVAL_AGENT_TOKEN = $agentCredential.GetNetworkCredential().Password
-try {
-    .\.venv\Scripts\python.exe -m echo_eval.cloud_agent --config configs/device.yaml
-} finally {
-    Remove-Item Env:ECHO_EVAL_AGENT_TOKEN -ErrorAction SilentlyContinue
-    Remove-Variable agentCredential
-}
+.\start-agent.cmd
 ```
 
-使用 SSH 隧道调试时，将 `ECHO_EVAL_CLOUD_URL` 设为 `http://127.0.0.1:8780`。Agent 标识和令牌使用控制台「现场 Agent」里设置的值。现场访问 `/api/ping` 预期返回 `401`，表示已连到需要认证的控制台。「环境检查」中的 S50 在线状态取自 Agent 上报，录屏、音频和 SecPerf 仍需通过实际任务验证。首次连接时在 S50 上允许这台笔记本进行无线调试。需要界面预置回放时，先把同一份评测集下载到现场，用现场 CLI 校准。若校准命令也启用模型，需为这条独立命令配置现场模型凭据。 [校准命令](PHASE4_RUN.md)
+1. 第一次选择连接地址。云端有 HTTPS 时输入 HTTPS 入口，例如 `https://echo-eval.example.com`。云端使用 HTTP 时输入可从笔记本登录的 SSH 目标，例如 `root@ECS公网IP`，再输入云端 Web 端口，按回车使用默认的 `8780`。脚本使用 Windows OpenSSH 建立隧道。首次连接时核对服务器指纹，SSH 可能提示输入服务器密码或密钥口令。
+2. 输入「系统配置 → 现场 Agent」中的 Agent 标识和令牌。标识默认 `s50-site`。令牌加密保存在当前 Windows 账户下，脚本自动创建 Python 虚拟环境并安装缺失依赖。
+3. 保留脚本窗口，在云端「环境检查」确认 Agent 和 S50 在线。按 `Ctrl+C` 停止。以后双击即可沿用配置。更换云端地址、端口或令牌时运行 `.\start-agent.cmd -Configure`。
+
+首次连接时在 S50 上允许这台笔记本进行无线调试。需要界面预置回放时，先把同一份评测集下载到现场，用现场 CLI 校准。若校准命令也启用模型，需为这条独立命令配置现场模型凭据。 [校准命令](PHASE4_RUN.md)
 
 ## 5. 依次做验收
 
-1. **认证和网络。** 从现场打开 HTTPS 地址，确认浏览器可登录，没有证书提示。匿名访问 `/api/ping` 和 `/api/agent` 应返回 `401`，正常 Agent 启动后网页应显示设备已连接。
+1. **认证和网络。** 从现场打开云端控制台并登录。匿名访问 `/api/ping` 和 `/api/agent` 应返回 `401`，正常 Agent 启动后网页应显示设备已连接。
 2. **单条文字用例。** 上传一份最小评测集，选择一个明确支持的动作，例如调大音量。勾选「使用 S50 文字接口（ADB）」，首轮关闭「开启模型评判秒控结果」，确认任务从待执行变为完成，并能播放录屏、打开截图、导出原 Excel 格式。此轮看采集与传输，功能结果还需目视核对。
 3. **SecPerf 与时延。** 确认云端详情和导出出现实测路径、时延起点及终点。若动作已执行但没有时延，在现场查看 S50 固件是否支持从测试助手包读取 `files/secperf/secperf.log`，以及本轮是否产生了可匹配的目标动作。录屏正常不能替代 SecPerf 验证。
 4. **较大证据与任务控制。** 选择多轮用例生成一条超过 10 MiB 的实际录屏，回看该文件，核对无截断或哈希失败。再测暂停、继续、停止和非成功用例重跑。运行中查看现场 `run.log` 与云端任务状态，记录较慢网络下停止的回执时间。
@@ -169,7 +157,7 @@ try {
 | 大录屏上传 `409` 或 `413` | 对照 Next 日志是否有 `Request body exceeded`，确认实际运行版本、代理请求体限制和应用文件上限。大于 256 MiB 的单件证据保留在现场，详情会标记。 |
 | 模型 `400`、`413`、`502` 或 `504` | 查请求体限制、Base URL、模型是否支持图片、密钥、云主机出网和代理超时。模型代理应用侧约 125 秒截止，并限制单次请求为 24 MiB。 |
 | 界面显示的等待或唤醒设置未生效 | 检查当前用例在现场工作目录下的 `device.json` 与现场 `configs/device.yaml`。使用开测页显式覆盖需要验证的参数。 |
-| Agent 退出后任务仍运行 | 确认旧 Agent 和评测子进程都已退出。正常结束后只差上传，按原命令重启即可续传。若进程在执行阶段异常退出，用相同工作目录重启并加 `--recover-interrupted`，回传已完成用例可恢复的证据，并将任务标记为已停止。 |
+| Agent 退出后任务仍运行 | 确认旧 Agent 和评测子进程都已退出。正常结束后只差上传，按原命令重启即可续传。若进程在执行阶段异常退出，在同一项目目录运行 `.\start-agent.cmd -RecoverInterrupted`，回传已完成用例可恢复的证据，并将任务标记为已停止。 |
 
 现场每次运行的工作目录默认为 `artifacts/agent/<任务ID>/<尝试次数>/`，其中 `run.log` 可用于排查。删除云端历史任务会清理云端证据，现场副本按现场的数据保留周期管理。
 
