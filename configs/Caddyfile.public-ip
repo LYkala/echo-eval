@@ -1,4 +1,5 @@
 {
+    admin {$ECHO_EVAL_CADDY_ADMIN:localhost:2019}
     default_sni {$ECHO_EVAL_PUBLIC_IP}
 }
 

@@ -69,34 +69,21 @@ ECHO_EVAL_PUBLIC_HTTP_IP=ECS公网IP
 
 ### 通过公网 IP 使用 HTTPS
 
-使用 Caddy 给公网 IPv4 申请浏览器信任的证书。以应用端口 `8780` 为例，在 `.env` 中设置 `ECHO_EVAL_WEB_PORT=8780`，清空 `ECHO_EVAL_PUBLIC_HTTP_IP`，将 `ECHO_EVAL_PUBLIC_ORIGIN` 设为 `https://你的公网IP`，重启应用。确认 ECS 绑定的安全组允入 TCP `80` 和 `443`。`80` 用于证书验证及跳转，网页通过 `443` 访问。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
-
-Linux x86_64 可以从官方发行包安装 Caddy。已有近期的 Caddy 可直接使用。 [官方下载及校验值](https://github.com/caddyserver/caddy/releases/expanded_assets/v2.11.9)
+确认 ECS 安全组已放行公网 TCP `80`，用于证书签发和续期验证，并为访问方放行 TCP `443`。停止旧的 Echo Eval 服务，在项目根目录运行下面的命令，将 `ECS公网IP` 替换为云服务器的公网 IPv4。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
 
 ```bash
-caddy_download=$(mktemp -d)
-(
-    set -e
-    cd "$caddy_download"
-    caddy_version=2.11.9
-    caddy_base="https://github.com/caddyserver/caddy/releases/download/v$caddy_version"
-    caddy_file="caddy_${caddy_version}_linux_amd64.tar.gz"
-    curl -fSLO "$caddy_base/$caddy_file"
-    printf '%s  %s\n' '5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb' "$caddy_file" | sha256sum -c -
-    tar -xzf "$caddy_file" caddy
-    install -m 0755 caddy /usr/local/bin/caddy
-)
+./start-cloud.sh --public-https ECS公网IP
 ```
 
-在项目目录运行下列命令，替换 `你的公网IP`。这份配置在 `80` 和 `443` 可用时可独立启动。如果机器已有代理占用这两个端口，在现有代理中添加站点，使用相同的应用上游和证书设置。 [Caddy ACME 配置](https://caddyserver.com/docs/caddyfile/directives/tls)
+脚本会同时启动 Echo Eval 和 Caddy。Web 服务监听 `127.0.0.1:8780`（可由 `ECHO_EVAL_WEB_PORT` 修改），Caddy 签发并自动续期证书。脚本优先使用兼容的系统 Caddy，或在 Linux x86_64、aarch64 上下载并校验官方版本。证书状态保存在项目的 `.runtime/caddy-data` 下。启用该模式需要能够监听 `80` 和 `443`。如果已有反向代理占用端口，可在现有代理中添加站点。 [Caddy 官方下载及校验值](https://github.com/caddyserver/caddy/releases/expanded_assets/v2.11.9) · [Caddy ACME 配置](https://caddyserver.com/docs/caddyfile/directives/tls)
 
-```bash
-export ECHO_EVAL_PUBLIC_IP=你的公网IP ECHO_EVAL_WEB_PORT=8780
-caddy validate --config configs/Caddyfile.public-ip --adapter caddyfile
-caddy start --config configs/Caddyfile.public-ip --adapter caddyfile
+长期使用时，在 `.env` 加入下面一行，以后只运行 `./start-cloud.sh`。同时配置了公网 HTTP 和 HTTPS 地址时，无参数启动优先使用 HTTPS。命令行参数可覆盖本次启动模式和地址。
+
+```dotenv
+ECHO_EVAL_PUBLIC_HTTPS_IP=ECS公网IP
 ```
 
-证书签发完成后，在浏览器打开 `https://你的公网IP`。也可从外部运行 `curl -i https://你的公网IP/api/ping`，TLS 成功且返回 `401` 表示公网入口已经和 Echo Eval 连通。常驻运行可使用 Caddy 的 systemd 服务管理证书续期和进程。 [Caddy 服务管理](https://caddyserver.com/docs/running)
+证书签发完成后，在浏览器打开 `https://ECS公网IP`。从笔记本运行 `curl.exe -i https://ECS公网IP/api/ping`，证书校验通过并返回 `401` 表示公网入口已连到 Echo Eval。然后运行 `.\start-agent.cmd -Configure`，在连接地址填入同一 HTTPS 地址。
 
 ### 通过域名访问
 
