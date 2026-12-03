@@ -56,7 +56,7 @@ export default function GuidePage() {
             <ol className="list-decimal space-y-4 rounded-lg border bg-card py-4 pl-9 pr-4 marker:font-semibold marker:text-primary sm:pr-6">
               {cloud ? <li>
                 <h3 className="font-semibold">启动现场执行端</h3>
-                <p>在与 S50 同一局域网的 Windows 笔记本配置 <code>configs/device.yaml</code>，填入 S50 地址、ADB、FFmpeg 和 scrcpy 路径。按照部署说明配置云端地址和 Agent 凭据后运行 <code>python -m echo_eval.cloud_agent</code>。通过「环境检查」确认现场 Agent 已连接。</p>
+                <p>进入「<PageLink href="/system-config">系统配置</PageLink> → 现场 Agent」生成令牌。在与 S50 同一局域网的 Windows 笔记本配置 <code>configs/device.yaml</code>，填入 S50 地址、ADB、FFmpeg 和 scrcpy 路径。设置云端地址、Agent 标识和令牌后运行 <code>python -m echo_eval.cloud_agent</code>。通过「环境检查」确认现场 Agent 已连接。</p>
               </li> : <><li>
                 <h3 className="font-semibold">启动 Windows 控制台</h3>
                 <p>在项目根目录双击 <code>start.cmd</code>，或在终端运行 <code>.\start.cmd</code>。启动后访问 <code>http://127.0.0.1:59372</code>。</p>

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { cloudAgentSettings } from "./cloud-agent-config";
 import { webDataRoot } from "./paths";
 
 export type AgentState = {
@@ -21,7 +22,10 @@ export function updateAgentState(state: AgentState) {
 export function getAgentState(): AgentState | null {
   try {
     const state = JSON.parse(fs.readFileSync(statePath(), "utf8")) as AgentState;
-    return Date.now() - Date.parse(state.onlineAt) < 60_000 ? state : null;
+    const { agentId, updatedAt } = cloudAgentSettings();
+    const onlineAt = Date.parse(state.onlineAt);
+    return state.agentId === agentId && (!updatedAt || onlineAt > Date.parse(updatedAt)) &&
+      Date.now() - onlineAt < 60_000 ? state : null;
   } catch {
     return null;
   }

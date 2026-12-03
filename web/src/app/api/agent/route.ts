@@ -1,11 +1,11 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { NextResponse } from "next/server";
 import { updateAgentState } from "@/lib/agent-state";
-import { cloudMode } from "@/lib/cloud-mode";
+import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
 import { jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
 import { repoRoot, webDataRoot } from "@/lib/paths";
 
@@ -14,15 +14,12 @@ export const dynamic = "force-dynamic";
 
 const maxFileBytes = 256 * 1024 * 1024;
 const json = (value: unknown, status = 200) => NextResponse.json(value, { status });
-const digest = (value: string) => createHash("sha256").update(value).digest();
 const safeJob = /^job_[0-9A-Za-z_-]+$/;
 const evidenceNames = /^(?:(?:capture\.mp4|case\.json|precondition\.json|timeline\.json|run_meta\.json|evaluation\.json|report\.md|(?:asr|latency|mos)_summary\.json)|(?:frames|steps|asr_frames|latency_frames|mos_audio|wake_check|post_speech_frames)\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|wav))$/i;
 
 function agentFor(req: Request): string | null {
-  const token = process.env.ECHO_EVAL_AGENT_TOKEN || "";
-  const id = req.headers.get("x-echo-agent") || "";
-  if (!cloudMode() || token.length < 32 || id !== (process.env.ECHO_EVAL_AGENT_ID || "s50-site")) return null;
-  return timingSafeEqual(digest(req.headers.get("authorization") || ""), digest(`Bearer ${token}`)) ? id : null;
+  const agentId = authenticateAgentBearer(req);
+  return agentId === req.headers.get("x-echo-agent") ? agentId : null;
 }
 
 function getClaim(req: Request, id: string, claim: string): JobMeta | null {
@@ -73,6 +70,7 @@ export async function POST(req: Request) {
   if (!agentId) return json({ error: "Agent 认证失败" }, 401);
   const body = await req.json().catch(() => null);
   if (!body || typeof body.action !== "string") return json({ error: "无效消息" }, 400);
+  if (agentId !== agentFor(req)) return json({ error: "Agent 认证失败" }, 401);
   if (body.action === "claim") {
     updateAgentState({ agentId, onlineAt: new Date().toISOString(), deviceOk: body.deviceOk === true,
       detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });

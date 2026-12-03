@@ -34,37 +34,28 @@ export const config = { matcher: ["/((?!api/agent(?:/|$)|_next/static|_next/imag
 
 ## 2. 准备发布物与云主机
 
-- 云主机使用 Linux，例如 Ubuntu，安装 Docker Engine、Compose 插件与宿主机上的 Caddy。服务器需要能拉取镜像、安装构建依赖，并访问选用的视觉模型网关。启用云端预合成时，另外验证 Edge TTS 出网。 [Docker Engine 安装](https://docs.docker.com/engine/install/ubuntu/) · [Caddy 安装](https://caddyserver.com/docs/install)
+- 云主机使用 Linux，例如 Ubuntu，安装 Docker Engine 和 Compose 插件。调试可走 SSH 隧道，使用 HTTPS 域名时可安装 Caddy。服务器需要能拉取镜像、安装构建依赖，并访问选用的视觉模型网关。启用云端预合成时，另外验证 Edge TTS 出网。 [Docker Engine 安装](https://docs.docker.com/engine/install/ubuntu/) · [Caddy 安装](https://caddyserver.com/docs/install)
 - 建立一个站点域名，例如 `echo-eval.example.com`，设置 DNS 和证书。开放 HTTPS 给现场笔记本与平台操作者。`8780` 默认只监听云主机回环地址，S50 的无线 ADB 端口留在现场局域网。使用 Caddy 自动申请公网证书时，按所选挑战方式提供验证入口。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
 - 发布代码使用 `D:\project\echo-eval-cloud`。保留 `web`、`src`、`scripts`、`cases`、基础 `assets`、`configs` 中的模板和包名映射，以及根目录的构建文件和 `.env.cloud.example`。跳过 `.env` 和 `web/.env*`、实际设备和模型配置、`artifacts`、`node_modules`、`.next*` 与本机预合成音频库。评测集和真实唤醒录音通过云端页面重新上传。
 - 现场笔记本使用同一版本源码。云端只运行一个 Compose Web 副本。云端磁盘与现场工作目录都需容纳录屏，按一次代表性批跑的实际产物大小估算容量及保留期。
 
 ## 3. 启动云端
 
-在云主机发布目录中创建 `.env`。用下列命令生成管理密码和 Agent 令牌，令牌需安全交付给现场。
+在云主机的项目根目录运行启动脚本。
 
 ```bash
-umask 077
-cp -n .env.cloud.example .env
-openssl rand -hex 24
-openssl rand -hex 32
-chmod 600 .env
+sh ./start-cloud.sh
 ```
 
-| `.env` 字段 | 配置 |
-| --- | --- |
-| `ECHO_EVAL_WEB_USER` | 控制台用户名，例如 `admin` |
-| `ECHO_EVAL_WEB_PORT` | 云主机回环端口，可选，默认 `8780`。更改时同步更新反向代理上游或 SSH 隧道目标 |
-| `ECHO_EVAL_WEB_PASSWORD` | 第一段随机值，至少 16 字符 |
-| `ECHO_EVAL_AGENT_TOKEN` | 第二段随机值，至少 32 字符，现场使用同一个值 |
-| `ECHO_EVAL_AGENT_ID` | 现场标识，默认 `s50-site`，与现场设置一致 |
-| `ECHO_EVAL_PUBLIC_ORIGIN` | 浏览器访问地址，如 `https://echo-eval.example.com`，有自定义端口时包含端口，末尾不加 `/` |
+首次运行会生成 `.env`、打印 `admin` 的初始密码，并启动 Compose。默认地址为 `http://127.0.0.1:8780`。已有 `.env` 的部署继续使用文件里的启动配置和账号。
 
-在同一个 Compose 项目名下部署和升级，可持续使用原命名卷。`config --quiet` 校验配置而不输出解析后的密钥。 [Compose 配置命令](https://docs.docker.com/reference/cli/docker/compose/config)
+调试时在笔记本运行 `ssh -N -L 8780:127.0.0.1:8780 用户名@云服务器IP`，再访问 `http://127.0.0.1:8780`。如需自定义端口或使用 HTTPS 域名，在首次启动时传入 `ECHO_EVAL_WEB_PORT` 或 `ECHO_EVAL_PUBLIC_ORIGIN`，已有部署可更新 `.env` 后重跑脚本。访问地址末尾省略 `/`。更改云主机端口时，同步更新反向代理目标或 SSH 隧道。
+
+登录后进入「系统配置 → 现场 Agent」，填写 Agent 标识（默认 `s50-site`），点击「生成令牌」。令牌只在生成时显示，复制给现场笔记本。任务空闲时可更换令牌，更新笔记本配置后重启 Agent。旧版 `.env` 中已配置的 Agent 令牌可继续使用，在网页生成新令牌后以网页配置为准。
+
+查看服务状态时，在同一个 Compose 项目名下操作，以便使用原命名卷。 [Compose 配置命令](https://docs.docker.com/reference/cli/docker/compose/config)
 
 ```bash
-docker compose -p echo-eval config --quiet
-docker compose -p echo-eval up -d --build
 docker compose -p echo-eval ps
 docker compose -p echo-eval logs --tail=80 echo-eval
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8780/api/ping
@@ -73,8 +64,6 @@ docker compose -p echo-eval exec -T echo-eval sh -c 'test -w /app/artifacts && t
 ```
 
 第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。云端 Web 默认把宿主机 `8780` 映射到容器 `59371`。
-
-通过 SSH 隧道调试时，将 `.env` 的 `ECHO_EVAL_PUBLIC_ORIGIN` 设为 `http://127.0.0.1:8780`。在电脑上运行 `ssh -N -L 8780:127.0.0.1:8780 用户名@云服务器IP`，再访问 `http://127.0.0.1:8780`。
 
 在 `/etc/caddy/Caddyfile` 加入站点块，将域名改成实际使用的值。示例以可支持 `request_body` 的 Caddy 为前提。现有代理也可使用，需透传 `Authorization`，允许 256 MiB 证据上传，并给模型请求留出至少 125 秒。 [Caddy 请求体配置](https://caddyserver.com/docs/caddyfile/directives/request_body) · [Caddy 反向代理配置](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 
@@ -125,7 +114,7 @@ try {
 }
 ```
 
-现场 HTTPS 探测预期返回 `401`，表示已连到需要认证的控制台。「环境检查」中的 S50 在线状态取自 Agent 上报，录屏、音频和 SecPerf 仍需通过实际任务验证。首次连接时在 S50 上允许这台笔记本进行无线调试。需要界面预置回放时，先把同一份评测集下载到现场，用现场 CLI 校准。若校准命令也启用模型，需为这条独立命令配置现场模型凭据。 [校准命令](PHASE4_RUN.md)
+使用 SSH 隧道调试时，将 `ECHO_EVAL_CLOUD_URL` 设为 `http://127.0.0.1:8780`。Agent 标识和令牌使用控制台「现场 Agent」里设置的值。现场访问 `/api/ping` 预期返回 `401`，表示已连到需要认证的控制台。「环境检查」中的 S50 在线状态取自 Agent 上报，录屏、音频和 SecPerf 仍需通过实际任务验证。首次连接时在 S50 上允许这台笔记本进行无线调试。需要界面预置回放时，先把同一份评测集下载到现场，用现场 CLI 校准。若校准命令也启用模型，需为这条独立命令配置现场模型凭据。 [校准命令](PHASE4_RUN.md)
 
 ## 5. 依次做验收
 
@@ -164,4 +153,4 @@ tar -tzf "$backup" >/dev/null
 
 在 Windows 隔离环境用当前生产构建验证了 Basic 登录、任务领取和默认值下发差异，并复现了请求体截断。另在临时副本应用第 1 节改动后，生产构建通过，12 MiB 模拟模型请求、64 MiB 证据上传以及约 12.1 MiB 唤醒录音上传均成功，匿名控制台和 Agent API 仍返回 `401`。Agent、SecPerf、导出和应用清理相关的 15 个测试通过。
 
-本次仓库变更只涉及指南，发布前需把第 1 节改动应用到所部署的代码。实际 Linux Docker 镜像、HTTPS 入站、真实模型网关和现场 S50 需按第 5 节验收。
+发布到公网前需把第 1 节改动应用到所部署的代码。实际 Linux Docker 镜像、HTTPS 入站、真实模型网关和现场 S50 需按第 5 节验收。

@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
-import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
-import { cloudMode } from "@/lib/cloud-mode";
+import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
 import { readJob } from "@/lib/jobs";
 import { repoRoot } from "@/lib/paths";
 import { pythonChildEnv } from "@/lib/python-env";
@@ -9,18 +8,16 @@ import { pythonChildEnv } from "@/lib/python-env";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const digest = (value: string) => createHash("sha256").update(value).digest();
 const maxBodyBytes = 24 * 1024 * 1024;
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string; claim: string }> }) {
   const { id, claim } = await ctx.params;
-  const token = process.env.ECHO_EVAL_AGENT_TOKEN || "";
-  if (!cloudMode() || token.length < 32 || !/^job_[0-9A-Za-z_-]+$/.test(id)
-    || !timingSafeEqual(digest(req.headers.get("authorization") || ""), digest(`Bearer ${token}`))) {
+  const agentId = authenticateAgentBearer(req);
+  if (!agentId || !/^job_[0-9A-Za-z_-]+$/.test(id)) {
     return NextResponse.json({ error: "Agent 认证失败" }, { status: 401 });
   }
   const job = readJob(id);
-  if (job?.status !== "running" || job.remote?.claimId !== claim || job.backend === "mock") {
+  if (job?.status !== "running" || job.remote?.agentId !== agentId || job.remote.claimId !== claim || job.backend === "mock") {
     return NextResponse.json({ error: "任务或模型评判领用无效" }, { status: 409 });
   }
   const reader = req.body?.getReader();
