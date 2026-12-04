@@ -13,18 +13,20 @@ $deviceConfig = Join-Path $root 'configs/device.yaml'
 function Get-CloudConnection([string]$Server) {
     $url = $null
     if ([uri]::TryCreate($Server, [UriKind]::Absolute, [ref]$url) -and
-        $url.Scheme -in @('http', 'https') -and $url.Host -and !$url.UserInfo -and
+        $url.Scheme -in @('ws', 'wss', 'http', 'https') -and $url.Host -and !$url.UserInfo -and
+        $url.Port -ne 0 -and
         $url.AbsolutePath -eq '/' -and !$url.Query -and !$url.Fragment) {
-        return @{ Url = $url.GetLeftPart([UriPartial]::Authority); SshTarget = $null }
+        $origin = $url.GetLeftPart([UriPartial]::Authority) -replace '^https:', 'wss:' -replace '^http:', 'ws:'
+        return @{ Url = $origin; SshTarget = $null }
     }
     if ($Server -match '^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$') {
-        return @{ Url = 'http://127.0.0.1:18780'; SshTarget = $Server }
+        return @{ Url = 'ws://127.0.0.1:18780'; SshTarget = $Server }
     }
-    throw 'Enter the full cloud address, for example http://server-ip:8780.'
+    throw 'Enter the full cloud WebSocket address, for example ws://server-ip:8780.'
 }
 
 function New-AgentSettings {
-    $server = (Read-Host 'Cloud address (for example http://server-ip:8780)').Trim()
+    $server = (Read-Host 'Cloud WebSocket address (for example ws://server-ip:8780)').Trim()
     $connection = Get-CloudConnection $server
     $serverPort = 8780
     if ($connection.SshTarget) {
@@ -92,7 +94,7 @@ try {
         }
         if ($LASTEXITCODE -ne 0) { throw 'Could not create the virtual environment. Install Python 3.9 or newer.' }
     }
-    & $python -c "import importlib.util, sys; sys.exit(not all(importlib.util.find_spec(name) for name in ('echo_eval', 'edge_tts', 'yaml', 'openpyxl')))"
+    & $python -c "import importlib.util, importlib.metadata, sys; packages = ('echo_eval', 'edge_tts', 'yaml', 'openpyxl', 'websockets'); available = all(importlib.util.find_spec(name) for name in packages); version = importlib.metadata.version('websockets') if available else ''; sys.exit(not version.startswith('15.') or version in ('15.0', '15.0.0'))"
     if ($LASTEXITCODE -ne 0) {
         Write-Host 'Installing Agent dependencies...'
         & $python -m pip install -e '.[yaml]' openpyxl

@@ -10,5 +10,5 @@ export async function middleware(request: NextRequest) {
   return response;
 }
 
-// Agent handlers authenticate with Bearer tokens and stream request bodies directly.
-export const config = { matcher: ["/((?!api/agent(?:/|$)|_next/static|_next/image|favicon.ico).*)"] };
+// The WebSocket gateway and its internal streaming handlers use device credentials.
+export const config = { matcher: ["/((?!ws/agent(?:/|$)|api/agent(?:/|$)|_next/static|_next/image|favicon.ico).*)"] };

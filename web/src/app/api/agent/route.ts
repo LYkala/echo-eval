@@ -4,7 +4,8 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { NextResponse } from "next/server";
-import { updateAgentState } from "@/lib/agent-state";
+import { connectAgentState, disconnectAgentState, getAgentState, updateAgentState } from "@/lib/agent-state";
+import { isAgentBridgeRequest } from "@/lib/agent-bridge";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
 import { jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
 import { repoRoot, webDataRoot } from "@/lib/paths";
@@ -24,8 +25,11 @@ function agentFor(req: Request): string | null {
 
 function getClaim(req: Request, id: string, claim: string): JobMeta | null {
   if (typeof id !== "string" || !safeJob.test(id) || typeof claim !== "string" || !claim) return null;
+  const agentId = agentFor(req);
+  const connectionId = req.headers.get("x-echo-agent-connection");
+  if (!agentId || !connectionId || getAgentState(agentId)?.connectionId !== connectionId) return null;
   const job = readJob(id);
-  return job?.status === "running" && job.remote?.agentId === agentFor(req) && job.remote?.claimId === claim ? job : null;
+  return job?.status === "running" && job.remote?.agentId === agentId && job.remote?.claimId === claim ? job : null;
 }
 
 function evidenceDir(job: JobMeta, caseId: string) {
@@ -66,14 +70,40 @@ function syncProgress(job: JobMeta, incoming: JobProgress) {
 }
 
 export async function POST(req: Request) {
+  if (!isAgentBridgeRequest(req)) return json({ error: "请通过 /ws/agent 连接" }, 426);
   const agentId = agentFor(req);
   if (!agentId) return json({ error: "Agent 认证失败" }, 401);
   const body = await req.json().catch(() => null);
   if (!body || typeof body.action !== "string") return json({ error: "无效消息" }, 400);
-  if (agentId !== agentFor(req)) return json({ error: "Agent 认证失败" }, 401);
-  if (body.action === "claim") {
-    updateAgentState({ agentId, onlineAt: new Date().toISOString(), deviceOk: body.deviceOk === true,
+  const connectionId = req.headers.get("x-echo-agent-connection");
+  if (!connectionId) return json({ error: "缺少连接信息" }, 400);
+  const onlineAt = new Date().toISOString();
+  if (body.action === "socket-auth") return json({ ok: true });
+  if (body.action === "socket-connect") {
+    connectAgentState({ agentId, connectionId, onlineAt, deviceOk: false, detail: "等待 S50 状态上报" });
+    return json({ ok: true });
+  }
+  if (body.action === "socket-disconnect") {
+    disconnectAgentState(agentId, connectionId);
+    return json({ ok: true });
+  }
+  if (body.action === "signal") {
+    const state = getAgentState(agentId);
+    if (state) updateAgentState({ ...state, connectionId, onlineAt });
+    const jobs = listJobs().filter((job) => job.remote);
+    const active = jobs.find((job) => job.status === "running");
+    const ownJob = active?.remote?.agentId === agentId ? active : undefined;
+    return json({
+      ready: !active && jobs.some((job) => job.status === "queued" && !job.remote?.command),
+      jobId: ownJob?.id,
+      command: ownJob?.remote?.command ?? null,
+    });
+  }
+  if (body.action === "heartbeat" || body.action === "claim") {
+    const updated = updateAgentState({ agentId, connectionId, onlineAt, deviceOk: body.deviceOk === true,
       detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });
+    if (!updated) return json({ error: "连接已失效" }, 409);
+    if (body.action === "heartbeat") return json({ ok: true });
     const jobs = listJobs().filter((job) => job.remote);
     const active = jobs.find((job) => job.status === "running");
     if (active) return json({ job: null, blocked: active.id });
@@ -110,7 +140,9 @@ export async function POST(req: Request) {
     }
     return json({ error: "领用已失效" }, 409);
   }
-  updateAgentState({ agentId, onlineAt: new Date().toISOString(), deviceOk: true, detail: "执行任务中" });
+  if (!updateAgentState({ agentId, connectionId, onlineAt, deviceOk: true, detail: "执行任务中" })) {
+    return json({ error: "连接已失效" }, 409);
+  }
   if (body.action === "progress") {
     if (Array.isArray(body.progress?.cases) && body.progress.cases.length <= 20_000) syncProgress(job, body.progress);
     if (Array.isArray(body.results)) mergeResults(job, body.results);
@@ -159,6 +191,7 @@ function mergeResults(job: JobMeta, incoming: JobCaseResult[]) {
 const assetRoots: Record<string, string> = { wake: "wake-audio", tts: "assets/tts_library" };
 
 export async function GET(req: Request) {
+  if (!isAgentBridgeRequest(req)) return json({ error: "请通过 /ws/agent 连接" }, 426);
   if (!agentFor(req)) return json({ error: "Agent 认证失败" }, 401);
   const q = new URL(req.url).searchParams;
   const job = getClaim(req, q.get("job") || "", q.get("claim") || "");
@@ -179,6 +212,7 @@ export async function GET(req: Request) {
 }
 
 export async function PUT(req: Request) {
+  if (!isAgentBridgeRequest(req)) return json({ error: "请通过 /ws/agent 连接" }, 426);
   if (!agentFor(req)) return json({ error: "Agent 认证失败" }, 401);
   const q = new URL(req.url).searchParams;
   const id = q.get("job") || "", claim = q.get("claim") || "";
@@ -186,7 +220,9 @@ export async function PUT(req: Request) {
   if (!job) return json({ error: "领用已失效" }, 409);
   const caseId = q.get("case") || "", name = q.get("name") || "";
   const sha = req.headers.get("x-content-sha256") || "";
-  if (!caseId || caseId.length > 250 || !evidenceNames.test(name) || name.includes("..") || !req.body || !/^[a-f0-9]{64}$/.test(sha)) {
+  const empty = req.headers.get("content-length") === "0";
+  if (!caseId || caseId.length > 250 || !evidenceNames.test(name) || name.includes("..") ||
+      (!req.body && !empty) || !/^[a-f0-9]{64}$/.test(sha)) {
     return json({ error: "无效证据路径或校验值" }, 400);
   }
   const target = path.join(evidenceDir(job, caseId), name);
@@ -195,7 +231,8 @@ export async function PUT(req: Request) {
   let bytes = 0;
   const hash = createHash("sha256");
   try {
-    await pipeline(Readable.fromWeb(req.body as Parameters<typeof Readable.fromWeb>[0]), new Transform({
+    const source = req.body ? Readable.fromWeb(req.body as Parameters<typeof Readable.fromWeb>[0]) : Readable.from([]);
+    await pipeline(source, new Transform({
       transform(chunk: Buffer, _encoding, done) {
         bytes += chunk.length;
         if (bytes > maxFileBytes) return done(new Error("文件超过 256 MiB"));

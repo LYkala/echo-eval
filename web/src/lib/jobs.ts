@@ -2,6 +2,7 @@ import { spawn, spawnSync, type ChildProcess } from "child_process";
 import fs from "fs";
 import path from "path";
 import { randomUUID } from "node:crypto";
+import { notifyAgentGateway } from "./agent-bridge";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
 import { resolveDownload } from "./datasets";
 import { getJobCaseStatus } from "./job-case-status";
@@ -275,6 +276,7 @@ export function writeJob(job: JobMeta): void {
   const target = path.join(dir, "job.json");
   fs.writeFileSync(`${target}.tmp`, JSON.stringify(job, null, 2));
   fs.renameSync(`${target}.tmp`, target);
+  if (cloudMode()) notifyAgentGateway("job");
 }
 
 function readProgress(id: string): JobProgress | undefined {

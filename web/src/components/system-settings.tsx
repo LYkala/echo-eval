@@ -2,7 +2,7 @@
 
 import { type FormEvent, useEffect, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
-import { CloudAgentSettingsForm } from "@/components/cloud-agent-settings-form";
+import Link from "next/link";
 import { DeviceSettingsForm } from "@/components/device-settings-form";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -142,12 +142,14 @@ export function SystemSettings({ cloud }: { cloud: boolean }) {
   const tabClass = "rounded-md px-4 py-2 text-sm font-medium text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=active]:bg-primary data-[state=active]:text-primary-foreground";
   return (
     <div className="animate-rise max-w-4xl space-y-5">
-      <h1 className="font-display text-3xl font-semibold">系统配置</h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="font-display text-3xl font-semibold">系统配置</h1>
+        {cloud && <Button asChild variant="outline"><Link href="/agents">中转设备管理</Link></Button>}
+      </div>
       <Tabs.Root defaultValue="device" className="space-y-4">
         <Tabs.List aria-label="系统配置分类" className="inline-flex flex-wrap gap-1 rounded-lg border bg-card p-1">
           <Tabs.Trigger value="device" className={tabClass}>设备与评测</Tabs.Trigger>
           <Tabs.Trigger value="models" className={tabClass}>模型配置</Tabs.Trigger>
-          {cloud && <Tabs.Trigger value="agent" className={tabClass}>现场 Agent</Tabs.Trigger>}
         </Tabs.List>
         <Tabs.Content value="device" forceMount className="data-[state=inactive]:hidden">
           <DeviceSettingsForm />
@@ -155,7 +157,6 @@ export function SystemSettings({ cloud }: { cloud: boolean }) {
         <Tabs.Content value="models" forceMount className="data-[state=inactive]:hidden">
           <ModelSettingsForm />
         </Tabs.Content>
-        {cloud && <Tabs.Content value="agent"><CloudAgentSettingsForm /></Tabs.Content>}
       </Tabs.Root>
     </div>
   );

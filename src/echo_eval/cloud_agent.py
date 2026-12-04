@@ -9,11 +9,14 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode
 
+from echo_eval.cloud_model_proxy import local_model_proxy
+from echo_eval.cloud_transport import WebSocketRpc, agent_origin
 from echo_eval.config import REPO_ROOT, apply_runtime_overrides, export_config_dict, load_config
 from echo_eval.device.adb import AdbClient, AdbError
 from echo_eval.device.app_cleanup import cleanup_interrupted_job
@@ -39,44 +42,59 @@ def write_json(file: Path, data: dict) -> None:
 
 
 class CloudClient:
+    endpoint = "/api/agent"
+
     def __init__(self, origin: str, agent_id: str, token: str):
-        self.origin = origin.rstrip("/")
-        self.endpoint = self.origin + "/api/agent"
-        self.headers = {"Authorization": f"Bearer {token}", "X-Echo-Agent": agent_id}
-        self.token = token
+        self.transport = WebSocketRpc(origin, {
+            "Authorization": f"Bearer {token}", "X-Echo-Agent": agent_id,
+        })
 
     def post(self, action: str, **payload) -> dict:
-        body = json.dumps({"action": action, **payload}, ensure_ascii=False).encode("utf-8")
-        req = Request(self.endpoint, data=body, headers={**self.headers, "Content-Type": "application/json"})
-        with urlopen(req, timeout=10) as response:
-            return json.load(response)
+        return self.transport.request("POST", self.endpoint, body={"action": action, **payload}, timeout=10)
 
     def download(self, job: dict, kind: str, dest: Path | None = None, name: str = "") -> dict:
         query = urlencode({"job": job["id"], "claim": job["claimId"], "kind": kind, "name": name})
-        with urlopen(Request(f"{self.endpoint}?{query}", headers=self.headers), timeout=30) as response:
-            if dest is None:
-                return json.load(response)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_suffix(dest.suffix + ".part")
+        path = f"{self.endpoint}?{query}"
+        if dest is None:
+            return self.transport.request("GET", path, timeout=30)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        try:
             with tmp.open("wb") as target:
-                while chunk := response.read(1024 * 1024):
-                    target.write(chunk)
+                self.transport.request("GET", path, target=target, timeout=30)
             tmp.replace(dest)
-            return {}
+        finally:
+            tmp.unlink(missing_ok=True)
+        return {}
 
     def upload(self, job: dict, case_id: str, name: str, file: Path) -> None:
         query = urlencode({"job": job["id"], "claim": job["claimId"], "case": case_id, "name": name})
         digest = hashlib.sha256()
+        length = 0
         with file.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                length += len(chunk)
                 digest.update(chunk)
             stream.seek(0)
-            request = Request(f"{self.endpoint}?{query}", data=stream, headers={
-                **self.headers, "Content-Length": str(file.stat().st_size), "X-Content-Sha256": digest.hexdigest(),
-            }, method="PUT")
-            with urlopen(request, timeout=30) as response:
-                if not json.load(response).get("ok"):
-                    raise RuntimeError("证据上传未确认")
+            response = self.transport.request("PUT", f"{self.endpoint}?{query}", source=stream,
+                                              length=length, sha256=digest.hexdigest(), timeout=30)
+            if not response.get("ok"):
+                raise URLError("证据上传未确认")
+
+    def model(self, job: dict, body: dict) -> dict:
+        job_id = quote(job["id"], safe="")
+        claim_id = quote(job["claimId"], safe="")
+        path = f"{self.endpoint}/model/{job_id}/{claim_id}/chat/completions"
+        return self.transport.request("POST", path, body=body, timeout=145)
+
+    def state(self) -> tuple[int, dict]:
+        return self.transport.state()
+
+    def wait_state(self, revision: int, timeout: float) -> None:
+        self.transport.wait_state(revision, timeout)
+
+    def close(self) -> None:
+        self.transport.close()
 
 
 def sync_assets(client: CloudClient, job: dict, kind: str, root: Path) -> None:
@@ -153,7 +171,13 @@ def notify(client: CloudClient, action: str, job: dict, **fields) -> dict:
     return client.post(action, id=job["id"], claimId=job["claimId"], **fields)
 
 
-def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path, marker: Path) -> subprocess.Popen:
+def terminal_cloud_error(error: Exception) -> bool:
+    return isinstance(error, HTTPError) and (error.code in (401, 403) or
+                                             (error.code == 409 and not error.url.endswith("/ws/agent")))
+
+
+def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path, marker: Path,
+                 relay: tuple[str, str] | None = None) -> subprocess.Popen:
     extension = job["extension"]
     if extension not in (".csv", ".xlsx", ".xlsm", ".txt"):
         raise ValueError("评测集格式无效")
@@ -174,12 +198,16 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
            "ECHO_EVAL_APP_CLEANUP_FILE": str(folder / "case-apps.json"),
            "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONPATH": str(REPO_ROOT / "src"), "PYTHONUNBUFFERED": "1"}
     if job["backend"] == "vl":
+        if relay is None:
+            raise RuntimeError("现场模型转发未启动")
+        endpoint, token = relay
         model = folder / "relay-model.json"
         write_json(model, {"models": {"vl_eval": {
-            "base_url": f"{client.origin}/api/agent/model/{job['id']}/{job['claimId']}",
-            "api_key": client.token, "model_id": "vl_eval", "timeout": 180, "max_retries": 1,
+            "base_url": endpoint, "api_key": token, "model_id": "vl_eval", "timeout": 180, "max_retries": 1,
         }}})
         env["VL_EVAL_CONFIG"] = str(model)
+        no_proxy = ",".join(filter(None, (env.get("no_proxy"), env.get("NO_PROXY"), "localhost", "127.0.0.1")))
+        env["no_proxy"] = env["NO_PROXY"] = no_proxy
     args = [sys.executable, "-B", "-m", "echo_eval", "run", "--config", str(device),
             "--excel", str(dataset), "--backend", job["backend"]]
     if case_ids := job.get("caseIds"):
@@ -200,6 +228,71 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
                                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
 
 
+def upload_results(client: CloudClient, job: dict, folder: Path, progress: dict, uploaded: set[str]) -> set[str]:
+    rows = case_rows(client, job, folder, progress, uploaded)
+    if rows:
+        notify(client, "progress", job, results=rows)
+    return {row["case_id"] for row in rows}
+
+
+def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subprocess.Popen,
+                   uploaded: set[str]) -> bool:
+    pause_file = folder / "pause"
+    last_progress = float("-inf")
+    pending_upload = None
+    stopped = False
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-evidence") as uploads:
+        try:
+            while worker.poll() is None:
+                revision, state = client.state()
+                command = state.get("command") if state.get("jobId") == job["id"] else None
+                if command == "pause" or not state:
+                    pause_file.touch()
+                try:
+                    if command != "stop" and time.monotonic() - last_progress >= 2:
+                        last_progress = time.monotonic()
+                        progress = read_json(folder / "progress.json")
+                        response = notify(client, "progress", job, progress=progress)
+                        # Use the newest server state when a control event arrived during the RPC.
+                        latest_revision, latest = client.state()
+                        command = (latest.get("command") if latest_revision != revision and
+                                   latest.get("jobId") == job["id"] else response.get("command"))
+                        state = latest
+                        if pending_upload is not None and pending_upload.done():
+                            finished_upload, pending_upload = pending_upload, None
+                            uploaded.update(finished_upload.result())
+                        if command != "stop" and pending_upload is None and any(
+                            row.get("status") in TERMINAL and row["case_id"] not in uploaded
+                            for row in progress.get("cases", [])
+                        ):
+                            pending_upload = uploads.submit(upload_results, client, job, folder, progress, uploaded.copy())
+                    if command == "stop":
+                        stopped_process(worker)
+                        cleanup_case_apps(folder)
+                        stopped = True
+                        break
+                    if command != "pause" and state:
+                        pause_file.unlink(missing_ok=True)
+                    elif command == "pause":
+                        pause_file.touch()
+                except (URLError, TimeoutError) as error:
+                    if terminal_cloud_error(error):
+                        raise
+                    pause_file.touch()
+                    print(f"进度或证据暂未上传，下次重试：{error}", flush=True)
+                client.wait_state(revision, max(0.0, last_progress + 2 - time.monotonic()))
+        except BaseException:
+            stopped_process(worker)
+            cleanup_case_apps(folder)
+            raise
+        if pending_upload is not None:
+            try:
+                uploaded.update(pending_upload.result())
+            except (URLError, TimeoutError) as error:
+                print(f"证据暂未上传，结束时重试：{error}", flush=True)
+    return stopped
+
+
 def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path, *, recover: bool) -> None:
     job = assignment["job"]
     folder = marker.parent / job["id"] / str(job["attempt"])
@@ -218,30 +311,10 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
     if assignment["state"] == "claimed":
         worker = None
         try:
-            worker = start_worker(client, job, folder, config, marker)
-            stopped = False
-            while worker.poll() is None:
-                progress = read_json(folder / "progress.json")
-                try:
-                    response = notify(client, "progress", job, progress=progress)
-                    command = response.get("command")
-                    if command == "stop":
-                        stopped_process(worker)
-                        cleanup_case_apps(folder)
-                        stopped = True
-                        break
-                    if command == "pause":
-                        (folder / "pause").touch()
-                    else:
-                        (folder / "pause").unlink(missing_ok=True)
-                    rows = case_rows(client, job, folder, progress, uploaded)
-                    if rows:
-                        notify(client, "progress", job, results=rows)
-                        uploaded.update(row["case_id"] for row in rows)
-                except (URLError, TimeoutError) as error:
-                    (folder / "pause").touch()
-                    print(f"进度或证据暂未上传，下次重试：{error}", flush=True)
-                time.sleep(2)
+            relay_context = local_model_proxy(client, job) if job.get("backend") == "vl" else nullcontext()
+            with relay_context as relay:
+                worker = start_worker(client, job, folder, config, marker, relay)
+                stopped = monitor_worker(client, job, folder, worker, uploaded)
             error = worker_error(folder / "run.log") if not stopped and worker.returncode not in (0, 1) else None
             if not stopped and worker.returncode not in (0, 1):
                 cleanup_case_apps(folder)
@@ -251,7 +324,7 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
         except (URLError, TimeoutError):
             raise
         except (Exception, KeyboardInterrupt) as error:
-            if worker is not None:
+            if worker is not None and worker.poll() is None:
                 stopped_process(worker)
                 cleanup_case_apps(folder)
             interrupted = isinstance(error, KeyboardInterrupt)
@@ -264,10 +337,9 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
             (folder / "relay-model.json").unlink(missing_ok=True)
     try:
         progress = read_json(folder / "progress.json")
-        results = case_rows(client, job, folder, progress, uploaded)
-        if results:
-            notify(client, "progress", job, results=results)
-            uploaded.update(row["case_id"] for row in results)
+        last_uploaded = upload_results(client, job, folder, progress, uploaded)
+        if last_uploaded:
+            uploaded.update(last_uploaded)
             assignment["uploadedCases"] = sorted(uploaded)
             write_json(marker, assignment)
         notify(client, "finish", job, progress=progress, exitCode=assignment.get("exitCode", 2),
@@ -294,23 +366,24 @@ def check_device(config: Path) -> tuple[bool, str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Echo Eval 现场执行 Agent")
     parser.add_argument("--cloud", default=os.environ.get("ECHO_EVAL_CLOUD_URL", ""),
-                        help="云端 HTTP 或 HTTPS 地址，例如 http://服务器IP:8780")
+                        help="云端 WebSocket 地址，例如 ws://服务器IP:8780")
     parser.add_argument("--config", type=Path, default=REPO_ROOT / "configs" / "device.yaml")
     parser.add_argument("--work", type=Path, default=REPO_ROOT / "artifacts" / "agent")
     parser.add_argument("--recover-interrupted", action="store_true")
     args = parser.parse_args()
-    url = urlsplit(args.cloud)
-    if not url.hostname or url.scheme not in {"http", "https"}:
-        parser.error("--cloud 需要有效的 HTTP 或 HTTPS 地址")
+    try:
+        origin = agent_origin(args.cloud)
+    except ValueError as error:
+        parser.error(str(error))
     token = os.environ.get("ECHO_EVAL_AGENT_TOKEN", "")
     if len(token) < 32:
         parser.error("ECHO_EVAL_AGENT_TOKEN 至少 32 字符")
-    client = CloudClient(args.cloud, os.environ.get("ECHO_EVAL_AGENT_ID", "s50-site"), token)
+    client = CloudClient(origin, os.environ.get("ECHO_EVAL_AGENT_ID", "s50-site"), token)
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     marker = work / "active.json"
     # Exclusive local process lock, automatically released on process exit.
-    with (work / "agent.lock").open("a+b") as lock:
+    with closing(client), (work / "agent.lock").open("a+b") as lock:
         if os.name == "nt":
             import msvcrt
             lock.seek(0)
@@ -318,28 +391,41 @@ def main() -> None:
         else:
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.recover_interrupted and not marker.exists():
-            job = client.post("recover").get("job")
-            if job:
-                write_json(marker, {"job": job, "state": "executing"})
+        recover_remote = args.recover_interrupted and not marker.exists()
+        next_heartbeat = 0.0
+        ok, detail = False, "现场 S50 尚未检查"
         while True:
             try:
+                if recover_remote:
+                    job = client.post("recover").get("job")
+                    if job:
+                        write_json(marker, {"job": job, "state": "executing"})
+                    recover_remote = False
                 assignment = read_json(marker)
                 if not assignment:
-                    ok, detail = check_device(args.config)
-                    job = client.post("claim", deviceOk=ok, detail=detail).get("job")
+                    revision, state = client.state()
+                    if not state or time.monotonic() >= next_heartbeat:
+                        ok, detail = check_device(args.config)
+                        client.post("heartbeat", deviceOk=ok, detail=detail)
+                        next_heartbeat = time.monotonic() + (20 if ok else 3)
+                        revision, state = client.state()
+                    job = client.post("claim", deviceOk=ok, detail=detail).get("job") if ok and state.get("ready") else None
                     if not job:
-                        time.sleep(3)
+                        client.wait_state(revision, max(0, next_heartbeat - time.monotonic()))
                         continue
                     assignment = {"job": job, "state": "claimed"}
                     write_json(marker, assignment)
                 run_claim(client, assignment, marker, args.config, recover=args.recover_interrupted)
+                next_heartbeat = 0.0
             except KeyboardInterrupt:
                 return
             except (URLError, TimeoutError) as error:
-                if isinstance(error, HTTPError) and error.code in (401, 409):
+                if terminal_cloud_error(error):
                     raise SystemExit(f"云端拒绝请求（{error.code}），请核对认证或任务领用状态") from error
-                print(f"云端暂不可用，保留现场进度并重试 ({type(error).__name__})", flush=True)
+                if isinstance(error, HTTPError) and error.code == 409:
+                    print("同一 ID 的 Agent 已在线，等待原连接断开。", flush=True)
+                else:
+                    print(f"云端暂不可用，保留现场进度并重试 ({type(error).__name__})", flush=True)
                 time.sleep(3)
 
 

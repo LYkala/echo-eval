@@ -7,8 +7,8 @@ import { cn } from "@/lib/utils";
 
 type NavChild = { href: string; label: string };
 type NavItem =
-  | { href: string; label: string; children?: undefined }
-  | { href?: undefined; label: string; children: NavChild[] };
+  | { href: string; label: string; children?: undefined; cloudOnly?: boolean }
+  | { href?: undefined; label: string; children: NavChild[]; cloudOnly?: undefined };
 
 const NAV: NavItem[] = [
   { href: "/env", label: "环境检查" },
@@ -22,6 +22,7 @@ const NAV: NavItem[] = [
   },
   { href: "/run", label: "开始测试" },
   { href: "/runs", label: "任务管理" },
+  { href: "/agents", label: "中转设备管理", cloudOnly: true },
   { href: "/wake-audio", label: "唤醒语音管理" },
   { href: "/system-config", label: "系统配置" },
   { href: "/guide", label: "使用指南" },
@@ -70,6 +71,7 @@ export function AppShell({ children, cloud }: { children: React.ReactNode; cloud
         </div>
         <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 py-3 text-sm">
           {NAV.map((item) => {
+            if (item.cloudOnly && !cloud) return null;
             if (item.children) {
               const open = datasetsOpen || groupOpen(pathname, item.children);
               return (

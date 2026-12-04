@@ -72,7 +72,7 @@ if [ ! -f .env ]; then
             "ECHO_EVAL_PUBLIC_ORIGIN=$origin" > .env
     ); then
         printf '%s\n' 'Default administrator: admin / 123456'
-        printf '%s\n' 'After signing in, open System settings > Site Agent to generate the Agent token.'
+        printf '%s\n' 'After signing in, open Relay Device Management to register an Agent.'
     elif [ ! -f .env ]; then
         exit 1
     fi
@@ -141,11 +141,12 @@ npm run build
 
 if [ "$public_mode" = http ]; then
     printf 'Public HTTP URL: %s\n' "$ECHO_EVAL_PUBLIC_ORIGIN"
-    printf '%s\n' 'Web and Agent use this URL. Limit access to trusted source addresses because HTTP is unencrypted.' >&2
+    printf 'Public Agent WebSocket URL: ws://%s\n' "${ECHO_EVAL_PUBLIC_ORIGIN#http://}"
+    printf '%s\n' 'Limit access to trusted source addresses because HTTP and WS are unencrypted.' >&2
 fi
-export ECHO_EVAL_MODE=cloud ECHO_EVAL_ROOT="$project_root" PORT="$port" PYTHONDONTWRITEBYTECODE=1
+export ECHO_EVAL_MODE=cloud ECHO_EVAL_ROOT="$project_root" ECHO_EVAL_WEB_HOST="$bind_host" PORT="$port" PYTHONDONTWRITEBYTECODE=1
 if [ "$public_mode" != https ]; then
-    exec node --env-file="$project_root/.env" node_modules/next/dist/bin/next start -H "$bind_host" -p "$port"
+    exec node --env-file="$project_root/.env" cloud-server.mjs
 fi
 
 caddyfile="$project_root/configs/Caddyfile.public-ip"
@@ -200,7 +201,7 @@ trap 'exit 129' HUP
 printf 'Starting public HTTPS at %s. Allow TCP 80 for certificate validation and TCP 443 for clients.\n' "$ECHO_EVAL_PUBLIC_ORIGIN"
 XDG_DATA_HOME="$project_root/.runtime/caddy-data" "$caddy_bin" run --config "$caddyfile" --adapter caddyfile &
 proxy_pid=$!
-node --env-file="$project_root/.env" node_modules/next/dist/bin/next start -H "$bind_host" -p "$port" &
+node --env-file="$project_root/.env" cloud-server.mjs &
 web_pid=$!
 
 while kill -0 "$web_pid" 2>/dev/null && kill -0 "$proxy_pid" 2>/dev/null; do

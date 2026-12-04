@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { NextResponse } from "next/server";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
+import { isAgentBridgeRequest } from "@/lib/agent-bridge";
 import { readJob } from "@/lib/jobs";
 import { repoRoot } from "@/lib/paths";
 import { pythonChildEnv } from "@/lib/python-env";
@@ -11,6 +12,7 @@ export const dynamic = "force-dynamic";
 const maxBodyBytes = 24 * 1024 * 1024;
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string; claim: string }> }) {
+  if (!isAgentBridgeRequest(req)) return NextResponse.json({ error: "请通过 /ws/agent 连接" }, { status: 426 });
   const { id, claim } = await ctx.params;
   const agentId = authenticateAgentBearer(req);
   if (!agentId || !/^job_[0-9A-Za-z_-]+$/.test(id)) {

@@ -4,27 +4,30 @@ import sys
 from echo_eval import cloud_agent
 
 
-def test_agent_claims_over_public_http(tmp_path, monkeypatch):
-    origin = "http://192.0.2.10:8780"
+def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
+    origin = "ws://192.0.2.10:8780"
     agent_id = "s50-site"
     token = "test-token-" + "0" * 32
     claims = []
 
     def claim(client, action, **payload):
-        assert client.endpoint == origin + "/api/agent"
-        assert client.headers == {"Authorization": f"Bearer {token}", "X-Echo-Agent": agent_id}
+        assert client.transport.endpoint == origin + "/ws/agent"
+        assert client.transport.headers == {"Authorization": f"Bearer {token}", "X-Echo-Agent": agent_id}
         claims.append((action, payload))
-        raise KeyboardInterrupt
+        if action == "claim":
+            raise KeyboardInterrupt
+        return {"ok": True}
 
     monkeypatch.setattr(sys, "argv", ["cloud_agent", "--cloud", origin, "--work", str(tmp_path)])
     monkeypatch.setenv("ECHO_EVAL_AGENT_ID", agent_id)
     monkeypatch.setenv("ECHO_EVAL_AGENT_TOKEN", token)
     monkeypatch.setattr(cloud_agent, "check_device", lambda _: (True, "device ready"))
     monkeypatch.setattr(cloud_agent.CloudClient, "post", claim)
+    monkeypatch.setattr(cloud_agent.CloudClient, "state", lambda _: (1, {"ready": bool(claims)}))
 
     cloud_agent.main()
 
-    assert claims == [("claim", {"deviceOk": True, "detail": "device ready"})]
+    assert claims == [(action, {"deviceOk": True, "detail": "device ready"}) for action in ("heartbeat", "claim")]
 
 
 def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):
@@ -106,6 +109,9 @@ def test_stop_runs_site_app_cleanup_after_worker_exits(tmp_path, monkeypatch):
             return self.returncode
 
     class Client:
+        def state(self):
+            return 1, {"jobId": "job_test", "command": "stop"}
+
         def post(self, action, **payload):
             if action == "progress":
                 return {"command": "stop"}
@@ -119,7 +125,7 @@ def test_stop_runs_site_app_cleanup_after_worker_exits(tmp_path, monkeypatch):
         process.returncode = 2
         events.append("stopped")
 
-    def start(client, job, folder, config, marker):
+    def start(client, job, folder, config, marker, relay):
         (folder / "case-apps.json").touch()
         return worker
 

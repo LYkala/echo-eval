@@ -56,8 +56,8 @@ export type EnvProgressEvent =
   | { type: "error"; message: string };
 
 export function cloudEnvItem({ id, label }: (typeof ENV_STEP_ORDER)[number]): EnvCheckItem {
-  const agent = getAgentState();
   const deviceCheck = id === "adb" || id === "device";
+  const agent = deviceCheck ? getAgentState() : null;
   return {
     key: id,
     label,
