@@ -7,7 +7,9 @@ const socketPath = "/ws/agent";
 const requestId = /^[a-f0-9]{32}$/;
 const agentIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const modelPath = /^\/api\/agent\/model\/job_[0-9a-zA-Z_-]+\/[0-9a-zA-Z_-]+\/chat\/completions$/;
-const actions = new Set(["heartbeat", "claim", "recover", "progress", "finish"]);
+const actions = new Set([
+  "heartbeat", "claim", "recover", "progress", "finish", "env-check-claim", "env-check-finish",
+]);
 const maxFile = 256 * 1024 * 1024;
 const maxChunk = 256 * 1024;
 const maxMessage = 25 * 1024 * 1024;

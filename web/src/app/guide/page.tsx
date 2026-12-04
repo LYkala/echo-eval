@@ -79,6 +79,7 @@ export default function GuidePage() {
                   <p>在「<PageLink href="/agents">设备管理</PageLink>」为每台 Windows 笔记本添加设备，复制设备 ID 和令牌。</p>
                   <p>让笔记本和 S50 接入同一局域网，在 S50 开启无线 ADB 并授权。在笔记本双击 <code>EchoEvalAgent.exe</code>，也可以在源码目录运行 <code>start-agent-gui.cmd</code>。</p>
                   <p>填写云端地址、设备 ID、令牌、S50 IP 和 ADB 端口后启动 Agent。公网 HTTPS 部署时将云端地址填为相应的 <code>wss://</code> 地址。在「设备管理」查看 Agent 在线与 S50 连接状态。</p>
+                  <p>打开「<PageLink href="/env">环境检查</PageLink>」，选择在线设备后点击「开始检查」，查看该笔记本的 ADB、S50 和录屏工具检查结果。</p>
                 </li>
               ) : (<>
               <li className="space-y-1 pb-4 pl-1.5">

@@ -17,6 +17,7 @@ export type CloudAgentRegistration = {
 export type CloudAgentDevice = Omit<CloudAgentRegistration, "authorizationChangedAt"> & {
   online: boolean;
   deviceOk: boolean | null;
+  envCheckSupported: boolean;
   s50Ip: string | null;
   lastSeenAt: string | null;
   detail: string;

@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 
+from echo_eval.cloud_env_check import inspect_agent_environment
 from echo_eval.cloud_model_proxy import local_model_proxy
 from echo_eval.cloud_transport import WebSocketRpc, agent_origin
 from echo_eval.config import REPO_ROOT, apply_runtime_overrides, export_config_dict, load_config
@@ -410,7 +411,24 @@ def check_device(config: Path) -> tuple[bool, str]:
 
 
 def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
-    return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None)
+    return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None, envCheckSupported=True)
+
+
+def run_environment_check(client: CloudClient, config: Path, check_id: str) -> tuple[bool, str] | None:
+    if not client.post("env-check-claim", checkId=check_id).get("ok"):
+        return None
+    try:
+        report = inspect_agent_environment(config)
+    except Exception as error:
+        print(f"[echo-eval][env-check] 现场检查异常 ({type(error).__name__})", flush=True)
+        client.post("env-check-finish", checkId=check_id, items=[], error="现场 Agent 无法完成环境检查。")
+        return None
+
+    client.post("env-check-finish", checkId=check_id, items=report.items)
+    ok = report.ready_serial is not None
+    detail = "现场 S50 ADB 检查完成" if ok else "S50 ADB 未连接，请查看环境检查结果。"
+    report_device(client, "heartbeat", ok, detail, _adb_endpoint_ip(report.ready_serial) if report.ready_serial else None)
+    return ok, detail
 
 
 def main() -> None:
@@ -451,6 +469,7 @@ def main() -> None:
         publish_status("connecting", "正在检查 S50 并连接云端。")
         recover_remote = args.recover_interrupted and not marker.exists()
         next_heartbeat = 0.0
+        last_env_check = None
         ok = False
         while True:
             try:
@@ -463,6 +482,16 @@ def main() -> None:
                 assignment = read_json(marker)
                 if not assignment:
                     revision, state = client.state()
+                    check_id = state.get("envCheckId")
+                    if isinstance(check_id, str) and check_id and check_id != last_env_check:
+                        last_env_check = check_id
+                        health = run_environment_check(client, args.config, check_id)
+                        if health is not None:
+                            ok, detail = health
+                            next_heartbeat = time.monotonic() + (HEARTBEAT_INTERVAL if ok else 3)
+                            publish_status("running", "已连接云端，等待任务。" if ok else detail,
+                                           cloud_connected=True, device_ok=ok)
+                        continue
                     heartbeat_due = not state or time.monotonic() >= next_heartbeat
                     job = None
                     if heartbeat_due or state.get("ready"):
@@ -470,6 +499,9 @@ def main() -> None:
                         if heartbeat_due or not ok:
                             report_device(client, "heartbeat", ok, detail, s50_ip)
                             revision, state = client.state()
+                            check_id = state.get("envCheckId")
+                            if isinstance(check_id, str) and check_id and check_id != last_env_check:
+                                continue
                         publish_status("running", "已连接云端，等待任务。" if ok else detail,
                                        cloud_connected=True, device_ok=ok)
                         next_heartbeat = time.monotonic() + (HEARTBEAT_INTERVAL if ok else 3)

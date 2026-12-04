@@ -23,6 +23,7 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
   const file = Buffer.alloc(chunkLength * 2 + 13, 3);
   const sha256 = createHash("sha256").update(file).digest("hex");
   let state = { ready: false, command: null };
+  const reportedChecks = [];
   const server = createServer(async (request, response) => {
     const reply = (data, status = 200) => response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
     if (!valid || request.headers.authorization !== `Bearer ${token}` || request.headers["x-echo-agent-bridge-key"] !== bridgeKey) {
@@ -39,6 +40,7 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
       return reply({ ok: true });
     }
     const body = JSON.parse(await bodyOf(request));
+    if (body.action === "env-check-claim" || body.action === "env-check-finish") reportedChecks.push(body);
     reply(body.action === "signal" ? state : { ok: true });
   });
   server.listen(0, "127.0.0.1");
@@ -78,6 +80,21 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
   assert.deepEqual(await nextMessage(), { type: "state", ...state });
   const messageId = () => randomUUID().replaceAll("-", "");
   const send = (message) => ws.send(JSON.stringify({ type: "request", ...message }));
+
+  const checkId = randomUUID();
+  state = { ready: false, command: null, envCheckId: checkId };
+  process.emit("echo-eval-cloud-agent-change");
+  assert.deepEqual(await nextMessage(), { type: "state", ...state });
+  const envMessages = [
+    { action: "env-check-claim", checkId },
+    { action: "env-check-finish", checkId, items: [{ key: "device", label: "S50", ok: false, detail: "离线", required: true }] },
+  ];
+  for (const body of envMessages) {
+    const id = messageId();
+    send({ id, method: "POST", path: "/api/agent", body });
+    assert.deepEqual(await nextMessage(), { type: "response", id, status: 200, body: { ok: true } });
+  }
+  assert.deepEqual(reportedChecks, envMessages);
 
   const downloadId = messageId();
   send({ id: downloadId, method: "GET", path: "/api/agent?kind=dataset", download: true });

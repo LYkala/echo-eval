@@ -20,7 +20,7 @@ python -m venv .venv
 
 1. 让笔记本和 S50 接入同一局域网，在 S50 开启并授权无线 ADB。本机模式在「系统配置 → 设备与评测 → S50 设备连接」填写设备 IP 和端口。上云模式使用笔记本 Agent 的设备配置。需要指定 ADB、FFmpeg 或 scrcpy 的路径时，在相应配置项填写可执行文件路径。
 2. 在「系统配置 → 模型配置」为 `vl_eval` 填写支持图片输入的模型 ID、OpenAI 兼容接口的基础地址和 API Key。「开始测试」默认勾选「开启模型评判秒控结果」。取消勾选后，有截图且预期结果非空即判 GUI 通过。
-3. 打开「环境检查」确认 S50 可连接，录屏工具和本次使用的模型可用。
+3. 打开「环境检查」确认 S50 和录屏工具可用。上云模式先选择在线的现场设备，再点击「开始检查」，从对应笔记本获取实际结果。模型配置在云端保存，随评判请求验证。
 
 设备配置默认读取 `configs/device.yaml`，再应用网页保存在 `artifacts/web/device-config.json` 中的设置。命令行可通过 `--config` 指定设备配置文件。模型配置可使用 `configs/model.yaml`，网页保存到 `artifacts/web/model-config.json`。环境变量 `VL_EVAL_CONFIG` 可指定优先使用的模型配置文件。初次配置可参考 [设备模板](configs/device.yaml.example) 和 [模型模板](configs/model.yaml.example)。
 

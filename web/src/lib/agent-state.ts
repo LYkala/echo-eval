@@ -8,6 +8,7 @@ export type AgentState = {
   agentId: string;
   onlineAt: string;
   deviceOk: boolean;
+  envCheckSupported?: boolean;
   s50Ip?: string | null;
   detail: string;
   connectionId?: string;
@@ -15,7 +16,7 @@ export type AgentState = {
 
 type StoredAgentState = AgentState & { disconnected?: boolean };
 type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
-  Partial<Pick<AgentState, "deviceOk" | "s50Ip" | "detail">>;
+  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "s50Ip" | "detail">>;
 const statePath = () => path.join(webDataRoot(), "agent.json");
 const heartbeatTimeoutMs = 60_000;
 
@@ -32,6 +33,7 @@ function isState(value: unknown): value is StoredAgentState {
   const state = value as Partial<StoredAgentState>;
   return validAgentId(state.agentId) && typeof state.onlineAt === "string" && Number.isFinite(Date.parse(state.onlineAt)) &&
     typeof state.deviceOk === "boolean" && typeof state.detail === "string" &&
+    (state.envCheckSupported === undefined || typeof state.envCheckSupported === "boolean") &&
     (state.s50Ip === undefined || state.s50Ip === null || validS50Ip(state.s50Ip)) &&
     (state.connectionId === undefined || typeof state.connectionId === "string") &&
     (state.disconnected === undefined || typeof state.disconnected === "boolean");
@@ -73,7 +75,10 @@ export function updateAgentState(state: AgentStateUpdate): boolean {
     ? previous.s50Ip
     : null;
   const s50Ip = deviceOk ? (state.s50Ip === undefined ? previousIp ?? null : state.s50Ip) : null;
-  states.set(state.agentId, { ...state, deviceOk, s50Ip, detail: state.detail ?? previous?.detail ?? "" });
+  states.set(state.agentId, {
+    ...state, deviceOk, s50Ip, detail: state.detail ?? previous?.detail ?? "",
+    envCheckSupported: state.envCheckSupported ?? previous?.envCheckSupported,
+  });
   writeStates(states);
   return true;
 }
@@ -82,7 +87,7 @@ export function disconnectAgentState(agentId: string, connectionId: string) {
   const states = readStates();
   const current = states.get(agentId);
   if (current?.connectionId !== connectionId || current.disconnected) return;
-  states.set(agentId, { ...current, s50Ip: null, disconnected: true });
+  states.set(agentId, { ...current, s50Ip: null, envCheckSupported: false, disconnected: true });
   writeStates(states);
 }
 
@@ -111,6 +116,7 @@ function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): C
     updatedAt: agent.updatedAt,
     online,
     deviceOk: state?.deviceOk ?? null,
+    envCheckSupported: online && state?.envCheckSupported === true,
     s50Ip: online && state?.deviceOk ? state.s50Ip ?? null : null,
     lastSeenAt: state?.onlineAt ?? null,
     detail: state?.detail ?? "",

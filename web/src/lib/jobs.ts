@@ -716,6 +716,13 @@ export function listJobs({ includeMetrics = true }: { includeMetrics?: boolean }
   return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+export function agentHasActiveJob(agentId: string, includeQueued = false): boolean {
+  return listJobs({ includeMetrics: false }).some(({ status, remote }) =>
+    (status === "running" && (remote?.agentId === agentId || remote?.targetAgentId === agentId)) ||
+    (includeQueued && status === "queued" && remote?.targetAgentId === agentId)
+  );
+}
+
 function summarizeJobVerdicts(job: JobMeta) {
   const results = new Map((job.results ?? []).map((row) => [row.case_id, row]));
   const progress = new Map((job.progress?.cases ?? []).map((row) => [row.case_id, row]));

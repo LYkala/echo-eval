@@ -4,10 +4,12 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { NextResponse } from "next/server";
+import { claimAgentEnvCheck, finishAgentEnvCheck, interruptAgentEnvCheck, pendingAgentEnvCheck, validEnvCheckId } from "@/lib/agent-env-check";
 import { connectAgentState, disconnectAgentState, getAgentState, reportedS50Ip, updateAgentState } from "@/lib/agent-state";
 import { isAgentBridgeRequest } from "@/lib/agent-bridge";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
-import { jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
+import type { EnvCheckItem } from "@/lib/env-check";
+import { agentHasActiveJob, jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
 import { repoRoot, webDataRoot } from "@/lib/paths";
 
 export const runtime = "nodejs";
@@ -26,6 +28,24 @@ function agentFor(req: Request): string | null {
 function queuedForAgent({ status, remote }: JobMeta, agentId: string): boolean {
   return status === "queued" && !!remote && !remote.command &&
     (!remote.targetAgentId || remote.targetAgentId === agentId);
+}
+
+function envCheckReport(body: { items?: unknown; error?: unknown }): { items: EnvCheckItem[]; error?: string } | null {
+  const error = typeof body.error === "string" ? body.error.trim().slice(0, 1000) : undefined;
+  if (body.error !== undefined && !error) return null;
+  const source = body.items ?? (error ? [] : undefined);
+  if (!Array.isArray(source) || source.length > 16 || (!source.length && !error)) return null;
+  const items: EnvCheckItem[] = [];
+  const keys = new Set<string>();
+  for (const item of source) {
+    if (!item || typeof item.key !== "string" || !/^[a-zA-Z0-9_-]{1,40}$/.test(item.key) || keys.has(item.key) ||
+        typeof item.label !== "string" || !item.label.trim() || typeof item.detail !== "string" ||
+        typeof item.ok !== "boolean" || typeof item.required !== "boolean") return null;
+    keys.add(item.key);
+    items.push({ key: item.key, label: item.label.trim().slice(0, 120), detail: item.detail.slice(0, 1500),
+      ok: item.ok, required: item.required });
+  }
+  return { items, error };
 }
 
 function getClaim(req: Request, id: string, claim: string): JobMeta | null {
@@ -90,6 +110,7 @@ export async function POST(req: Request) {
   }
   if (body.action === "socket-disconnect") {
     disconnectAgentState(agentId, connectionId);
+    interruptAgentEnvCheck(agentId, connectionId);
     return json({ ok: true });
   }
   if (body.action === "signal") {
@@ -99,18 +120,34 @@ export async function POST(req: Request) {
     const jobs = listJobs({ includeMetrics: false }).filter((job) => job.remote);
     const active = jobs.find((job) => job.status === "running");
     const ownJob = active?.remote?.agentId === agentId ? active : undefined;
+    const check = state.envCheckSupported ? pendingAgentEnvCheck(agentId, connectionId) : null;
     return json({
-      ready: !active && state.deviceOk && jobs.some((job) => queuedForAgent(job, agentId)),
+      ready: !active && !check && state.deviceOk && jobs.some((job) => queuedForAgent(job, agentId)),
       jobId: ownJob?.id,
       command: ownJob?.remote?.command ?? null,
+      envCheckId: !ownJob && check?.status === "queued" ? check.id : undefined,
     });
+  }
+  if (body.action === "env-check-claim" || body.action === "env-check-finish") {
+    const state = getAgentState(agentId);
+    const checkId = body.checkId;
+    if (state?.connectionId !== connectionId || !state.envCheckSupported || !validEnvCheckId(checkId)) {
+      return json({ ok: false });
+    }
+    if (body.action === "env-check-claim") {
+      return json({ ok: !agentHasActiveJob(agentId) && claimAgentEnvCheck(agentId, connectionId, checkId) });
+    }
+    const report = envCheckReport(body);
+    return json({ ok: !!report && finishAgentEnvCheck(agentId, connectionId, checkId, report.items, report.error) });
   }
   if (body.action === "heartbeat" || body.action === "claim") {
     const updated = updateAgentState({ agentId, connectionId, onlineAt, deviceOk: body.deviceOk === true,
+      envCheckSupported: typeof body.envCheckSupported === "boolean" ? body.envCheckSupported : undefined,
       s50Ip: reportedS50Ip(body.s50Ip),
       detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });
     if (!updated) return json({ error: "连接已失效" }, 409);
     if (body.action === "heartbeat") return json({ ok: true });
+    if (pendingAgentEnvCheck(agentId, connectionId)) return json({ job: null });
     const jobs = listJobs({ includeMetrics: false }).filter((job) => job.remote);
     const active = jobs.find((job) => job.status === "running");
     if (active) return json({ job: null, blocked: active.id });

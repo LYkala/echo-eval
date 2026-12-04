@@ -9,11 +9,11 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { CloudDeviceSelect, selectedCloudDevice, useCloudDevices } from "@/components/cloud-device-select";
 import { MetricsChips } from "@/components/case-metrics";
 import { PageHeading } from "@/components/page-heading";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
-import type { CloudAgentDevice } from "@/lib/cloud-agent-config";
 import type { RemoteRun } from "@/lib/cloud-mode";
 import type { JobPauseState } from "@/lib/jobs";
 import { cn } from "@/lib/utils";
@@ -331,8 +331,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const [msg, setMsg] = useState("");
   const [active, setActive] = useState<Job | null>(null);
   const activeJobId = active?.id;
-  const [agents, setAgents] = useState<CloudAgentDevice[] | null>(null);
-  const [agentLoadError, setAgentLoadError] = useState(false);
+  const { devices: agents, loadError: agentLoadError } = useCloudDevices(cloud && section === "run");
   const [pickedAgentId, setPickedAgentId] = useState("");
   const [calJob, setCalJob] = useState<CalibrateJob | null>(null);
   const [coverage, setCoverage] = useState<CoverageReport | null>(null);
@@ -800,7 +799,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
         }
       } catch (e) {
         if (signal.aborted) return;
-        const message = cloud ? `无法连接云端控制台 API：${String(e)}` : `无法连接本机 API: ${String(e)}。请检查 start.cmd 的启动终端，并打开 http://127.0.0.1:59372。`;
+        const message = `无法连接本机 API: ${String(e)}。请检查 start.cmd 的启动终端，并打开 http://127.0.0.1:59372。`;
         pushLog(message);
         setEnvError(message);
         setEnvProgress("API 不通，已停止");
@@ -916,7 +915,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
         setEnvChecking(false);
       }
     }
-  }, [cloud, pushLog]);
+  }, [pushLog]);
 
   useEffect(() => {
     setMounted(true);
@@ -953,35 +952,6 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       })();
     }
   }, [mounted, section, refreshDatasets, refreshParamDefaults, loadTtsVoices, refreshTtsLibrary, pushLog]);
-
-  useEffect(() => {
-    if (!cloud || section !== "run") return;
-    const controller = new AbortController();
-    let timer: number | undefined;
-
-    async function refreshAgents() {
-      try {
-        const response = await fetch("/api/config/agent", { cache: "no-store", signal: controller.signal });
-        if (!response.ok) throw new Error("读取设备失败");
-        const { items } = (await response.json()) as { items: CloudAgentDevice[] };
-        if (!Array.isArray(items)) throw new Error("设备列表格式不正确");
-        if (!controller.signal.aborted) {
-          setAgents(items);
-          setAgentLoadError(false);
-        }
-      } catch {
-        if (!controller.signal.aborted) setAgentLoadError(true);
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(refreshAgents, 5000);
-      }
-    }
-
-    void refreshAgents();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [cloud, section]);
 
   useEffect(() => {
     if (section !== "run") return;
@@ -1089,9 +1059,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const readyAgents = !agentLoadError && agents
     ? agents.filter(({ enabled, online, deviceOk }) => enabled && online && deviceOk === true)
     : [];
-  const selectedAgent = pickedAgentId
-    ? readyAgents.find(({ agentId }) => agentId === pickedAgentId)
-    : readyAgents.length === 1 ? readyAgents[0] : undefined;
+  const selectedAgent = selectedCloudDevice(readyAgents, pickedAgentId);
   const selectedAgentId = selectedAgent?.agentId ?? "";
   const activeAgentId = active?.remote?.targetAgentId ?? active?.remote?.agentId;
   const activeAgentName = agents?.find(({ agentId }) => agentId === activeAgentId)?.name;
@@ -1135,7 +1103,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
 
   const pageDesc =
     section === "env"
-      ? cloud ? "检查现场 Agent 与 S50 的连接状态，以及云端评判服务。" : "检查本机 ADB / 设备 / FFmpeg / TTS / VL 等依赖。"
+      ? "检查本机 ADB / 设备 / FFmpeg / TTS / VL 等依赖。"
       : section === "datasets"
         ? "上传、选用、下载或删除 Excel/CSV 用例集。"
         : section === "tts"
@@ -1373,7 +1341,6 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 <Button type="button" disabled={envChecking} onClick={() => void refreshEnv()}>
                   <RefreshCw className="size-4" aria-hidden="true" />{envChecking ? "检查中…" : env || envError ? "重新检查" : "开始检查"}
                 </Button>
-                {cloud ? <Button asChild variant="outline"><Link href="/agents">设备管理</Link></Button> : null}
               </div>
               {envError ? <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">{envError}</p> : null}
               <ul className="divide-y rounded-lg border">
@@ -1394,7 +1361,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2"><Terminal aria-hidden="true" className="size-4 text-primary" />调试日志</CardTitle>
-              <CardDescription>{cloud ? "显示控制台的环境检查请求与返回。" : <>与启动终端的 <code>[echo-eval]</code> 日志同步。</>}</CardDescription>
+              <CardDescription>与启动终端的 <code>[echo-eval]</code> 日志同步。</CardDescription>
             </CardHeader>
             <CardContent>
               <pre className="max-h-96 min-h-44 overflow-auto whitespace-pre-wrap rounded-lg bg-sidebar p-4 text-xs leading-6 text-sidebar-foreground [overflow-wrap:anywhere]">
@@ -1877,33 +1844,22 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
             <CardContent className="space-y-4">
               {datasetPicker}
               {cloud ? (
-                <div className="space-y-2">
-                  <Label htmlFor="run-agent">测试设备</Label>
-                  <select
-                    id="run-agent"
-                    className="flex h-11 w-full rounded-md border border-input bg-card px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-60"
-                    required
-                    disabled={busy || !readyAgents.length}
-                    value={selectedAgentId}
-                    aria-describedby={deviceHelp ? "run-agent-help" : undefined}
-                    onChange={(event) => setPickedAgentId(event.target.value)}
-                  >
-                    <option value="" disabled>选择测试设备</option>
-                    {readyAgents.map(({ agentId, name, s50Ip }) => (
-                      <option key={agentId} value={agentId}>
-                        {name}{name !== agentId ? " (" + agentId + ")" : ""} · {s50Ip ?? "S50 IP 未上报"}
-                      </option>
-                    ))}
-                  </select>
-                  {deviceHelp ? (
-                    <p id="run-agent-help" role="status" className="text-xs text-muted-foreground">
+                <CloudDeviceSelect
+                  id="run-agent"
+                  label="测试设备"
+                  devices={readyAgents}
+                  value={selectedAgentId}
+                  disabled={busy || !readyAgents.length}
+                  help={deviceHelp ? (
+                    <>
                       {deviceHelp}
                       {agents && !agentLoadError && !readyAgents.length ? (
                         <> <Link href="/agents" className="font-semibold text-primary underline">设备管理</Link></>
                       ) : null}
-                    </p>
-                  ) : null}
-                </div>
+                    </>
+                  ) : undefined}
+                  onChange={setPickedAgentId}
+                />
               ) : null}
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
