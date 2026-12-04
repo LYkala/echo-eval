@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { closeSync } from "node:fs";
 import { createServer } from "node:http";
 import next from "next";
 import { attachAgentGateway } from "./server-agent-ws.mjs";
@@ -8,6 +9,8 @@ const port = Number(process.env.PORT || 8780);
 const origin = `http://127.0.0.1:${port}`;
 const bridgeKey = randomBytes(32).toString("hex");
 const serverId = randomUUID();
+const ownsStartupLock = process.platform === "linux" && process.env.ECHO_EVAL_STARTUP_LOCK_FD === "9";
+delete process.env.ECHO_EVAL_STARTUP_LOCK_FD;
 process.env.ECHO_EVAL_AGENT_BRIDGE_KEY = bridgeKey;
 process.env.ECHO_EVAL_AGENT_SERVER_ID = serverId;
 
@@ -26,7 +29,13 @@ const server = createServer((request, response) => {
 });
 
 const gateway = attachAgentGateway(server, { origin, bridgeKey, serverId });
+server.once("error", (error) => {
+  console.error(error);
+  gateway.close();
+  process.exit(1);
+});
 server.listen(port, hostname, () => {
+  if (ownsStartupLock) closeSync(9);
   console.log(`Echo Eval is listening on ${hostname}:${port}`);
   console.log("Field Agent WebSocket endpoint: /ws/agent");
 });

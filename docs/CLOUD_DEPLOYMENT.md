@@ -23,11 +23,13 @@
 
 ## 3. 启动云端
 
-在 ECS 安全组入方向为访问电脑的公网出口 IP 放行 TCP `8780`。停止已有的 Echo Eval 云端进程，然后在云主机的项目根目录运行启动脚本。
+在 ECS 安全组入方向为访问电脑的公网出口 IP 放行 TCP `8780`。在云主机的项目根目录运行启动脚本。
 
 ```bash
 ./start-cloud.sh
 ```
+
+重复运行同一条命令会先停止同一项目目录的旧服务，再构建并启动。目标端口若仍被其他服务占用，脚本会显示冲突并退出，可在 `.env` 修改 `ECHO_EVAL_WEB_PORT` 后再启动。
 
 未保存公网模式时，脚本可读取华为云 ECS 的弹性公网 IP，启动公网 HTTP，并打印浏览器地址 `http://ECS公网IP:8780` 和 Agent 地址 `ws://ECS公网IP:8780`。首次运行会生成 `.env`、安装项目依赖并构建前端。新部署默认使用 `admin / 123456` 登录。已有 `.env` 的部署沿用其中的账号和端口。公网 HTTP 会明文传输凭据和评测证据，安全组应限制访问来源。 [华为云 ECS 元数据](https://support.huaweicloud.com/intl/en-us/usermanual-ecs/ecs_03_0166.html)
 
@@ -42,7 +44,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8780/api/ping
 curl -fsS -u admin http://127.0.0.1:8780/api/ping
 ```
 
-第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。停止可用 `Ctrl+C`。如果要在关闭终端后继续运行，可先停掉前台实例，再用下面的命令启动。
+第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。停止可用 `Ctrl+C`。如果要在关闭终端后继续运行，用下面的命令启动。
 
 ```bash
 umask 077
@@ -70,7 +72,7 @@ ECHO_EVAL_PUBLIC_HTTPS_IP=
 
 ### 通过公网 IP 使用 HTTPS
 
-确认 ECS 安全组已放行公网 TCP `80`，用于证书签发和续期验证，并为访问方放行 TCP `443`。停止旧的 Echo Eval 服务，在项目根目录运行下面的命令，将 `ECS公网IP` 替换为云服务器的公网 IPv4。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
+确认 ECS 安全组为证书签发和续期验证放行公网 TCP `80`，并为访问方放行 TCP `443`。在项目根目录运行下面的命令，将 `ECS公网IP` 替换为云服务器的公网 IPv4。 [Let's Encrypt IP 证书](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability) · [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
 
 ```bash
 ./start-cloud.sh --public-https ECS公网IP

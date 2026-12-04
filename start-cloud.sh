@@ -164,20 +164,46 @@ elif [ "$public_mode" = https ]; then
 fi
 
 export ECHO_EVAL_PYTHON="$project_root/.venv/bin/python"
+mkdir -p .runtime
+# The shell and the new Node process share this startup lock until it listens.
+exec 9>>"$project_root/.runtime/cloud-start.lock"
+python3 -c '
+import fcntl
+import sys
+
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("Another Echo Eval startup is in progress for this checkout.", file=sys.stderr)
+    sys.exit(1)
+'
 mkdir -p artifacts assets/tts_library
 if [ ! -x "$ECHO_EVAL_PYTHON" ]; then
-    python3 -m venv .venv
+    python3 -m venv .venv 9>&-
 fi
 if ! "$ECHO_EVAL_PYTHON" -c 'import edge_tts, openpyxl, yaml' >/dev/null 2>&1; then
-    "$ECHO_EVAL_PYTHON" -m pip install 'edge-tts>=7.0.0' 'openpyxl>=3.1' 'PyYAML>=6.0'
+    "$ECHO_EVAL_PYTHON" -m pip install 'edge-tts>=7.0.0' 'openpyxl>=3.1' 'PyYAML>=6.0' 9>&-
 fi
+
+python3 "$project_root/scripts/cloud_process.py" "$project_root" stop 9>&-
+node -e '
+    const [host, port] = process.argv.slice(1);
+    const probe = require("node:net").createServer();
+    probe.once("error", (error) => {
+        console.error(error.code === "EADDRINUSE"
+            ? `Port ${port} is still occupied. Check the service listening on ${host}:${port} or change ECHO_EVAL_WEB_PORT in .env.`
+            : `Cannot listen on ${host}:${port}: ${error.message}`);
+        process.exitCode = 1;
+    });
+    probe.listen(Number(port), host, () => probe.close());
+' -- "$bind_host" "$port" 9>&-
 
 cd web
 if [ ! -x node_modules/.bin/next ] || ! cmp -s package-lock.json node_modules/.echo-eval-lock.json; then
-    npm ci --include=dev --no-fund --no-audit
+    npm ci --include=dev --no-fund --no-audit 9>&-
     cp package-lock.json node_modules/.echo-eval-lock.json
 fi
-npm run build
+npm run build 9>&-
 
 if [ "$public_mode" = http ]; then
     printf 'Public HTTP URL: %s\n' "$ECHO_EVAL_PUBLIC_ORIGIN"
@@ -186,6 +212,7 @@ if [ "$public_mode" = http ]; then
 fi
 export ECHO_EVAL_MODE=cloud ECHO_EVAL_ROOT="$project_root" ECHO_EVAL_WEB_HOST="$bind_host" PORT="$port" PYTHONDONTWRITEBYTECODE=1
 if [ "$public_mode" != https ]; then
+    export ECHO_EVAL_STARTUP_LOCK_FD=9
     exec node --env-file="$project_root/.env" cloud-server.mjs
 fi
 
@@ -239,10 +266,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 printf 'Starting public HTTPS at %s. Allow TCP 80 for certificate validation and TCP 443 for clients.\n' "$ECHO_EVAL_PUBLIC_ORIGIN"
-XDG_DATA_HOME="$project_root/.runtime/caddy-data" "$caddy_bin" run --config "$caddyfile" --adapter caddyfile &
+XDG_DATA_HOME="$project_root/.runtime/caddy-data" "$caddy_bin" run --config "$caddyfile" --adapter caddyfile 9>&- &
 proxy_pid=$!
-node --env-file="$project_root/.env" cloud-server.mjs &
+ECHO_EVAL_STARTUP_LOCK_FD=9 node --env-file="$project_root/.env" cloud-server.mjs &
 web_pid=$!
+exec 9>&-
 
 while kill -0 "$web_pid" 2>/dev/null && kill -0 "$proxy_pid" 2>/dev/null; do
     sleep 1
