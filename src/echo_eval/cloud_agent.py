@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ from urllib.parse import quote, urlencode
 from echo_eval.cloud_model_proxy import local_model_proxy
 from echo_eval.cloud_transport import WebSocketRpc, agent_origin
 from echo_eval.config import REPO_ROOT, apply_runtime_overrides, export_config_dict, load_config
+from echo_eval.desktop_session import SESSION_ENV, check_stop, publish_status, wait_for_change
 from echo_eval.device.adb import AdbClient, AdbError
 from echo_eval.device.app_cleanup import cleanup_interrupted_job
 
@@ -208,8 +210,11 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
         env["VL_EVAL_CONFIG"] = str(model)
         no_proxy = ",".join(filter(None, (env.get("no_proxy"), env.get("NO_PROXY"), "localhost", "127.0.0.1")))
         env["no_proxy"] = env["NO_PROXY"] = no_proxy
-    args = [sys.executable, "-B", "-m", "echo_eval", "run", "--config", str(device),
-            "--excel", str(dataset), "--backend", job["backend"]]
+    log_path = folder / "run.log"
+    args = [sys.executable, "--internal-worker", str(log_path)] if getattr(sys, "frozen", False) else [
+        sys.executable, "-B", "-m", "echo_eval",
+    ]
+    args.extend(["run", "--config", str(device), "--excel", str(dataset), "--backend", job["backend"]])
     if case_ids := job.get("caseIds"):
         selection = folder / "case-ids.json"
         selection.write_text(json.dumps(case_ids, ensure_ascii=False), encoding="utf-8")
@@ -221,11 +226,15 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
         raise InterruptedError("开测前已请求停止")
     if command == "pause":
         (folder / "pause").touch()
+    check_stop()
     write_json(marker, {"job": job, "state": "executing"})
-    with (folder / "run.log").open("ab") as log:
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    if os.name == "nt" and os.environ.get(SESSION_ENV):
+        flags |= subprocess.CREATE_NO_WINDOW
+    with log_path.open("ab") as log:
         return subprocess.Popen(args, cwd=REPO_ROOT, env=env, stdout=log, stderr=log,
                                 start_new_session=os.name != "nt",
-                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+                                creationflags=flags)
 
 
 def upload_results(client: CloudClient, job: dict, folder: Path, progress: dict, uploaded: set[str]) -> set[str]:
@@ -244,6 +253,7 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-evidence") as uploads:
         try:
             while worker.poll() is None:
+                check_stop()
                 revision, state = client.state()
                 command = state.get("command") if state.get("jobId") == job["id"] else None
                 if command == "pause" or not state:
@@ -280,7 +290,7 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
                         raise
                     pause_file.touch()
                     print(f"进度或证据暂未上传，下次重试：{error}", flush=True)
-                client.wait_state(revision, max(0.0, last_progress + 2 - time.monotonic()))
+                wait_for_change(client, revision, max(0.0, last_progress + 2 - time.monotonic()))
         except BaseException:
             stopped_process(worker)
             cleanup_case_apps(folder)
@@ -384,18 +394,27 @@ def main() -> None:
     marker = work / "active.json"
     # Exclusive local process lock, automatically released on process exit.
     with closing(client), (work / "agent.lock").open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            message = "此工作目录已有现场 Agent 在运行。请先停止原 Agent，再启动。"
+            publish_status("error", message)
+            raise SystemExit(message) from None
+        publish_status("connecting", "正在检查 S50 并连接云端。")
         recover_remote = args.recover_interrupted and not marker.exists()
         next_heartbeat = 0.0
         ok, detail = False, "现场 S50 尚未检查"
         while True:
             try:
+                check_stop()
                 if recover_remote:
                     job = client.post("recover").get("job")
                     if job:
@@ -407,11 +426,13 @@ def main() -> None:
                     if not state or time.monotonic() >= next_heartbeat:
                         ok, detail = check_device(args.config)
                         client.post("heartbeat", deviceOk=ok, detail=detail)
+                        publish_status("running", "已连接云端，等待任务。" if ok else detail,
+                                       cloud_connected=True, device_ok=ok)
                         next_heartbeat = time.monotonic() + (20 if ok else 3)
                         revision, state = client.state()
                     job = client.post("claim", deviceOk=ok, detail=detail).get("job") if ok and state.get("ready") else None
                     if not job:
-                        client.wait_state(revision, max(0, next_heartbeat - time.monotonic()))
+                        wait_for_change(client, revision, max(0, next_heartbeat - time.monotonic()))
                         continue
                     assignment = {"job": job, "state": "claimed"}
                     write_json(marker, assignment)
@@ -421,11 +442,15 @@ def main() -> None:
                 return
             except (URLError, TimeoutError) as error:
                 if terminal_cloud_error(error):
-                    raise SystemExit(f"云端拒绝请求（{error.code}），请核对认证或任务领用状态") from error
+                    message = f"云端拒绝请求（{error.code}），请核对认证或任务领用状态"
+                    publish_status("error", message, device_ok=ok)
+                    raise SystemExit(message) from error
                 if isinstance(error, HTTPError) and error.code == 409:
                     print("同一 ID 的 Agent 已在线，等待原连接断开。", flush=True)
                 else:
                     print(f"云端暂不可用，保留现场进度并重试 ({type(error).__name__})", flush=True)
+                publish_status("connecting", "等待原连接断开。" if isinstance(error, HTTPError) and error.code == 409
+                               else "云端暂不可用，正在重试。", device_ok=ok)
                 time.sleep(3)
 
 

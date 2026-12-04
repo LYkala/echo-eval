@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$Configure,
-    [switch]$RecoverInterrupted
+    [switch]$RecoverInterrupted,
+    [switch]$Gui
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,10 +65,40 @@ function Test-TunnelPort([int]$Port) {
     }
 }
 
+function Initialize-AgentPython {
+    $python = Join-Path $root '.venv/Scripts/python.exe'
+    if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
+        $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+        if ($launcher) {
+            & $launcher.Source -3 -m venv .venv | Out-Host
+        } else {
+            & python.exe -m venv .venv | Out-Host
+        }
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the virtual environment. Install Python 3.9 or newer.' }
+    }
+    & $python -c "import importlib.util, importlib.metadata, sys; packages = ('echo_eval', 'edge_tts', 'yaml', 'openpyxl', 'websockets'); available = all(importlib.util.find_spec(name) for name in packages); version = importlib.metadata.version('websockets') if available else ''; sys.exit(not version.startswith('15.') or version in ('15.0', '15.0.0'))"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'Installing Agent dependencies...'
+        & $python -m pip install -e '.[yaml]' openpyxl | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Could not install the Agent dependencies.' }
+    }
+    return $python
+}
+
 $tunnel = $null
 $exitCode = 1
 Push-Location -LiteralPath $root
 try {
+    if ($Gui) {
+        $python = Initialize-AgentPython
+        $pythonw = Join-Path (Split-Path -Parent $python) 'pythonw.exe'
+        $entry = Join-Path $root 'scripts/agent_desktop_entry.py'
+        & $python -c "import tkinter"
+        if ($LASTEXITCODE -ne 0) { throw 'The installed Python must include Tcl/Tk to open the Agent window.' }
+        Start-Process -FilePath $pythonw -ArgumentList ('"' + $entry + '"') -WorkingDirectory $root -WindowStyle Normal
+        exit 0
+    }
+
     if (!(Test-Path -LiteralPath $deviceConfig -PathType Leaf)) {
         Copy-Item -LiteralPath "$deviceConfig.example" -Destination $deviceConfig
         throw "Created $deviceConfig. Set the S50 address and tool paths, then launch again."
@@ -84,22 +115,7 @@ try {
         throw 'Saved Agent credentials could not be read. Run start-agent.cmd -Configure.'
     }
 
-    $python = Join-Path $root '.venv/Scripts/python.exe'
-    if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
-        $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
-        if ($launcher) {
-            & $launcher.Source -3 -m venv .venv
-        } else {
-            & python.exe -m venv .venv
-        }
-        if ($LASTEXITCODE -ne 0) { throw 'Could not create the virtual environment. Install Python 3.9 or newer.' }
-    }
-    & $python -c "import importlib.util, importlib.metadata, sys; packages = ('echo_eval', 'edge_tts', 'yaml', 'openpyxl', 'websockets'); available = all(importlib.util.find_spec(name) for name in packages); version = importlib.metadata.version('websockets') if available else ''; sys.exit(not version.startswith('15.') or version in ('15.0', '15.0.0'))"
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host 'Installing Agent dependencies...'
-        & $python -m pip install -e '.[yaml]' openpyxl
-        if ($LASTEXITCODE -ne 0) { throw 'Could not install the Agent dependencies.' }
-    }
+    $python = Initialize-AgentPython
 
     if ($connection.SshTarget) {
         $ssh = Get-Command ssh.exe -CommandType Application -ErrorAction SilentlyContinue

@@ -6,12 +6,16 @@ is unavailable (common when pip/proxy is broken on Windows).
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from echo_eval.desktop_session import RUNTIME_ROOT_ENV
+
+_runtime_root = os.environ.get(RUNTIME_ROOT_ENV)
+REPO_ROOT = Path(_runtime_root).resolve() if _runtime_root else Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "configs" / "device.yaml"
 DEVICE_OVERRIDES_PATH = REPO_ROOT / "artifacts" / "web" / "device-config.json"
 

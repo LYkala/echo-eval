@@ -211,27 +211,31 @@ def wait_scrcpy_started(
         time.sleep(min(0.1, remaining))
 
 
+def signal_windows_capture(pid: int) -> None:
+    import ctypes
+
+    console = ctypes.WinDLL("kernel32", use_last_error=True)
+    console.FreeConsole()
+    if not console.AttachConsole(pid):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not console.SetConsoleCtrlHandler(None, True):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not console.GenerateConsoleCtrlEvent(0, 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def _interrupt_scrcpy(proc: subprocess.Popen[str]) -> None:
     if os.name != "nt":
         proc.send_signal(signal.SIGINT)
         return
-    # Attaching from a separate process leaves the worker's console and
-    # standard streams alone. Ctrl+C asks scrcpy to finalize the MP4.
-    send_ctrl_c = """
-import ctypes
-import sys
-
-console = ctypes.WinDLL('kernel32', use_last_error=True)
-console.FreeConsole()
-if not console.AttachConsole(int(sys.argv[1])):
-    raise ctypes.WinError(ctypes.get_last_error())
-if not console.SetConsoleCtrlHandler(None, True):
-    raise ctypes.WinError(ctypes.get_last_error())
-if not console.GenerateConsoleCtrlEvent(0, 0):
-    raise ctypes.WinError(ctypes.get_last_error())
-"""
+    # A separate helper leaves the worker's console alone when scrcpy finalizes its MP4.
+    if getattr(sys, "frozen", False):
+        args = [sys.executable, "--internal-scrcpy-stop", str(proc.pid)]
+    else:
+        code = "import sys; from echo_eval.capture.scrcpy_record import signal_windows_capture; signal_windows_capture(int(sys.argv[1]))"
+        args = [sys.executable, "-X", "utf8", "-c", code, str(proc.pid)]
     result = subprocess.run(
-        [sys.executable, "-X", "utf8", "-c", send_ctrl_c, str(proc.pid)],
+        args,
         creationflags=subprocess.CREATE_NO_WINDOW,
         capture_output=True,
         encoding="utf-8",

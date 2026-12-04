@@ -111,6 +111,22 @@ curl -fsS -u admin https://echo-eval.example.com/api/ping
 
 ## 4. 启动 Windows 现场 Agent
 
+### 图形界面
+
+在 Windows x64 上双击 `EchoEvalAgent.exe`。填写云端地址、设备 ID、令牌、S50 IP 和 ADB 端口，再点击「启动 Agent」。云端地址可以填写 IP 或完整 WebSocket 地址，裸 IP 默认使用 `8780`。界面显示云端、S50 的连接状态和运行日志。
+
+ADB、FFmpeg 和需要带声录屏时使用的 scrcpy 由笔记本提供。工具在系统 PATH 中时可直接使用，也可以在「显示工具路径」中选择对应的可执行文件。令牌按当前 Windows 账户加密保存。
+
+将 EXE 放在已有笔记本项目目录内时，它可以读取旧版 Agent 配置和 S50 地址，并使用同一工作目录。切换启动方式前，先在旧窗口按 `Ctrl+C` 停止。单独运行 EXE 的配置和工作目录位于 `%LOCALAPPDATA%\EchoEvalAgent`。
+
+如果使用仓库源码，可在项目目录双击 `start-agent-gui.cmd` 打开同一界面。Windows x64 打包需要带 Tcl/Tk 的 Python 3.13。在项目根目录运行以下命令，产物位于 `artifacts/windows-agent/EchoEvalAgent.exe`。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-agent-exe.ps1
+```
+
+### 命令行启动
+
 在 Windows 笔记本拉取 `feat/cloud-deployment` 分支，准备 Python 3.9+、ADB、FFmpeg，以及带声录屏需要的 scrcpy。在现场副本的 `configs/device.yaml` 填写 S50 IP 或序列号，并在需要时填写工具路径。若配置文件缺失，启动脚本会先从模板复制。用同一 Windows 登录会话运行语音测试，以便使用扬声器或麦克风。
 
 双击项目根目录的 `start-agent.cmd`，或在 PowerShell 中运行：
