@@ -21,8 +21,11 @@ function invalidId() {
   return json({ error: "Agent 标识应以字母或数字开头，最多 64 个字符，可包含点、下划线和连字符" }, 400);
 }
 
-function busy(agentId: string): boolean {
-  return listJobs().some((job) => job.status === "running" && job.remote?.agentId === agentId);
+function inUse(agentId: string, includeQueued: boolean): boolean {
+  return listJobs({ includeMetrics: false }).some(({ status, remote }) =>
+    (status === "running" && (remote?.agentId === agentId || remote?.targetAgentId === agentId)) ||
+    (includeQueued && status === "queued" && remote?.targetAgentId === agentId)
+  );
 }
 
 export async function GET(req: Request) {
@@ -60,8 +63,11 @@ export async function PATCH(req: Request) {
   if (name === undefined && enabled === undefined && rotateToken === undefined) {
     return json({ error: "请选择要修改的设备设置" }, 400);
   }
-  if ((enabled === false || rotateToken) && busy(agentId)) {
-    return json({ error: "现场 Agent 正在执行任务，请在任务结束后停用设备或更换令牌" }, 409);
+  if (enabled === false && inUse(agentId, true)) {
+    return json({ error: "现场 Agent 已绑定排队或运行中的任务，请先取消排队任务或等待运行结束" }, 409);
+  }
+  if (rotateToken && inUse(agentId, false)) {
+    return json({ error: "现场 Agent 正在执行任务，请在任务结束后更换令牌" }, 409);
   }
   const updated = updateCloudAgent(agentId, { name, enabled, rotateToken });
   if (!updated) return json({ error: "设备不存在" }, 404);
@@ -74,7 +80,9 @@ export async function DELETE(req: Request) {
   const body = await req.json().catch(() => null);
   const agentId = typeof body?.agentId === "string" ? body.agentId.trim() : undefined;
   if (!validAgentId(agentId)) return invalidId();
-  if (busy(agentId)) return json({ error: "现场 Agent 正在执行任务，请在任务结束后删除设备" }, 409);
+  if (inUse(agentId, true)) {
+    return json({ error: "现场 Agent 已绑定排队或运行中的任务，请先取消排队任务或等待运行结束" }, 409);
+  }
   if (!deleteCloudAgent(agentId)) return json({ error: "设备不存在" }, 404);
   return json({ ok: true });
 }

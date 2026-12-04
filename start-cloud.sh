@@ -72,7 +72,7 @@ if [ ! -f .env ]; then
             "ECHO_EVAL_PUBLIC_ORIGIN=$origin" > .env
     ); then
         printf '%s\n' 'Default administrator: admin / 123456'
-        printf '%s\n' 'After signing in, open Relay Device Management to register an Agent.'
+        printf '%s\n' 'After signing in, open Device Management to register an Agent.'
     elif [ ! -f .env ]; then
         exit 1
     fi

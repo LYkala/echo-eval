@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isIP } from "node:net";
 import path from "node:path";
 import { listCloudAgents, validAgentId, type CloudAgentDevice, type CloudAgentRegistration } from "./cloud-agent-config";
 import { webDataRoot } from "./paths";
@@ -7,19 +8,31 @@ export type AgentState = {
   agentId: string;
   onlineAt: string;
   deviceOk: boolean;
+  s50Ip?: string | null;
   detail: string;
   connectionId?: string;
 };
 
 type StoredAgentState = AgentState & { disconnected?: boolean };
+type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
+  Partial<Pick<AgentState, "deviceOk" | "s50Ip" | "detail">>;
 const statePath = () => path.join(webDataRoot(), "agent.json");
 const heartbeatTimeoutMs = 60_000;
+
+function validS50Ip(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 64 && isIP(value) !== 0;
+}
+
+export function reportedS50Ip(value: unknown): string | null | undefined {
+  return value === undefined || validS50Ip(value) ? value : null;
+}
 
 function isState(value: unknown): value is StoredAgentState {
   if (!value || typeof value !== "object") return false;
   const state = value as Partial<StoredAgentState>;
   return validAgentId(state.agentId) && typeof state.onlineAt === "string" && Number.isFinite(Date.parse(state.onlineAt)) &&
     typeof state.deviceOk === "boolean" && typeof state.detail === "string" &&
+    (state.s50Ip === undefined || state.s50Ip === null || validS50Ip(state.s50Ip)) &&
     (state.connectionId === undefined || typeof state.connectionId === "string") &&
     (state.disconnected === undefined || typeof state.disconnected === "boolean");
 }
@@ -47,7 +60,7 @@ export function connectAgentState(state: AgentState & { connectionId: string }) 
   writeStates(states);
 }
 
-export function updateAgentState(state: AgentState): boolean {
+export function updateAgentState(state: AgentStateUpdate): boolean {
   const states = readStates();
   const previous = states.get(state.agentId);
   if (state.connectionId) {
@@ -55,7 +68,12 @@ export function updateAgentState(state: AgentState): boolean {
   } else if (previous?.connectionId && !previous.disconnected) {
     return false;
   }
-  states.set(state.agentId, state);
+  const deviceOk = state.deviceOk ?? previous?.deviceOk ?? false;
+  const previousIp = previous && Date.parse(state.onlineAt) - Date.parse(previous.onlineAt) < heartbeatTimeoutMs
+    ? previous.s50Ip
+    : null;
+  const s50Ip = deviceOk ? (state.s50Ip === undefined ? previousIp ?? null : state.s50Ip) : null;
+  states.set(state.agentId, { ...state, deviceOk, s50Ip, detail: state.detail ?? previous?.detail ?? "" });
   writeStates(states);
   return true;
 }
@@ -64,7 +82,7 @@ export function disconnectAgentState(agentId: string, connectionId: string) {
   const states = readStates();
   const current = states.get(agentId);
   if (current?.connectionId !== connectionId || current.disconnected) return;
-  states.set(agentId, { ...current, disconnected: true });
+  states.set(agentId, { ...current, s50Ip: null, disconnected: true });
   writeStates(states);
 }
 
@@ -84,14 +102,16 @@ function isOnline(agent: CloudAgentRegistration, state?: StoredAgentState): bool
 
 function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): CloudAgentDevice {
   const state = registeredState(agent, previous);
+  const online = isOnline(agent, state);
   return {
     agentId: agent.agentId,
     name: agent.name,
     enabled: agent.enabled,
     createdAt: agent.createdAt,
     updatedAt: agent.updatedAt,
-    online: isOnline(agent, state),
+    online,
     deviceOk: state?.deviceOk ?? null,
+    s50Ip: online && state?.deviceOk ? state.s50Ip ?? null : null,
     lastSeenAt: state?.onlineAt ?? null,
     detail: state?.detail ?? "",
   };
@@ -104,6 +124,17 @@ export function cloudAgentDevice(agent: CloudAgentRegistration): CloudAgentDevic
 export function listCloudAgentDevices(): CloudAgentDevice[] {
   const states = readStates();
   return listCloudAgents().map((agent) => toDevice(agent, states.get(agent.agentId)));
+}
+
+export function selectReadyCloudAgent(agentId?: string): string {
+  const ready = listCloudAgentDevices().filter((agent) => agent.enabled && agent.online && agent.deviceOk);
+  if (agentId) {
+    if (ready.some((agent) => agent.agentId === agentId)) return agentId;
+    throw new Error("选定的现场 Agent 不在线或未连接 S50，请检查设备后重试");
+  }
+  if (ready.length === 1) return ready[0].agentId;
+  if (ready.length > 1) throw new Error("有多个可用的现场 Agent，请选择要执行任务的设备");
+  throw new Error("没有在线且已连接 S50 的现场 Agent");
 }
 
 export function getAgentState(agentId?: string): AgentState | null {

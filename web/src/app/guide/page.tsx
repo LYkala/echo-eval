@@ -76,9 +76,9 @@ export default function GuidePage() {
               {cloud ? (
                 <li className="space-y-1 pb-4 pl-1.5">
                   <h3 className="font-semibold">启动现场 Agent</h3>
-                  <p>在「<PageLink href="/agents">中转设备管理</PageLink>」为每台 Windows 笔记本添加设备，复制设备 ID 和令牌。</p>
+                  <p>在「<PageLink href="/agents">设备管理</PageLink>」为每台 Windows 笔记本添加设备，复制设备 ID 和令牌。</p>
                   <p>让笔记本和 S50 接入同一局域网，在 S50 开启无线 ADB 并授权。在笔记本双击 <code>EchoEvalAgent.exe</code>，也可以在源码目录运行 <code>start-agent-gui.cmd</code>。</p>
-                  <p>填写云端地址、设备 ID、令牌、S50 IP 和 ADB 端口后启动 Agent。公网 HTTPS 部署时将云端地址填为相应的 <code>wss://</code> 地址。在「中转设备管理」查看 Agent 在线与 S50 连接状态。</p>
+                  <p>填写云端地址、设备 ID、令牌、S50 IP 和 ADB 端口后启动 Agent。公网 HTTPS 部署时将云端地址填为相应的 <code>wss://</code> 地址。在「设备管理」查看 Agent 在线与 S50 连接状态。</p>
                 </li>
               ) : (<>
               <li className="space-y-1 pb-4 pl-1.5">
@@ -171,7 +171,7 @@ export default function GuidePage() {
             <div className="divide-y rounded-xl border bg-secondary/20 [&>details]:p-3 [&_summary]:text-foreground [&_summary]:marker:text-primary [&_summary]:hover:text-primary">
               <details>
                 <summary className="cursor-pointer font-semibold">环境检查中 S50 连接超时</summary>
-                <p className="mt-2 text-muted-foreground">{cloud ? "先在中转设备管理确认 Agent 在线，再从笔记本核对 S50 的无线 ADB 地址和授权状态。" : "核对两端网络、S50 的无线 ADB 地址和授权状态。若设置了设备序列号，先确认它指向当前设备，再重新运行环境检查。"}</p>
+                <p className="mt-2 text-muted-foreground">{cloud ? "先在设备管理确认 Agent 在线，再从笔记本核对 S50 的无线 ADB 地址和授权状态。" : "核对两端网络、S50 的无线 ADB 地址和授权状态。若设置了设备序列号，先确认它指向当前设备，再重新运行环境检查。"}</p>
               </details>
               <details>
                 <summary className="cursor-pointer font-semibold">「开始测试」按钮不可用</summary>

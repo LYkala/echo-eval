@@ -4,7 +4,7 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { NextResponse } from "next/server";
-import { connectAgentState, disconnectAgentState, getAgentState, updateAgentState } from "@/lib/agent-state";
+import { connectAgentState, disconnectAgentState, getAgentState, reportedS50Ip, updateAgentState } from "@/lib/agent-state";
 import { isAgentBridgeRequest } from "@/lib/agent-bridge";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
 import { jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
@@ -21,6 +21,11 @@ const evidenceNames = /^(?:(?:capture\.mp4|case\.json|precondition\.json|timelin
 function agentFor(req: Request): string | null {
   const agentId = authenticateAgentBearer(req);
   return agentId === req.headers.get("x-echo-agent") ? agentId : null;
+}
+
+function queuedForAgent({ status, remote }: JobMeta, agentId: string): boolean {
+  return status === "queued" && !!remote && !remote.command &&
+    (!remote.targetAgentId || remote.targetAgentId === agentId);
 }
 
 function getClaim(req: Request, id: string, claim: string): JobMeta | null {
@@ -89,18 +94,20 @@ export async function POST(req: Request) {
   }
   if (body.action === "signal") {
     const state = getAgentState(agentId);
-    if (state) updateAgentState({ ...state, connectionId, onlineAt });
+    if (state?.connectionId !== connectionId) return json({ ready: false, command: null });
+    updateAgentState({ agentId, connectionId, onlineAt });
     const jobs = listJobs({ includeMetrics: false }).filter((job) => job.remote);
     const active = jobs.find((job) => job.status === "running");
     const ownJob = active?.remote?.agentId === agentId ? active : undefined;
     return json({
-      ready: !active && jobs.some((job) => job.status === "queued" && !job.remote?.command),
+      ready: !active && state.deviceOk && jobs.some((job) => queuedForAgent(job, agentId)),
       jobId: ownJob?.id,
       command: ownJob?.remote?.command ?? null,
     });
   }
   if (body.action === "heartbeat" || body.action === "claim") {
     const updated = updateAgentState({ agentId, connectionId, onlineAt, deviceOk: body.deviceOk === true,
+      s50Ip: reportedS50Ip(body.s50Ip),
       detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });
     if (!updated) return json({ error: "连接已失效" }, 409);
     if (body.action === "heartbeat") return json({ ok: true });
@@ -108,11 +115,11 @@ export async function POST(req: Request) {
     const active = jobs.find((job) => job.status === "running");
     if (active) return json({ job: null, blocked: active.id });
     if (body.deviceOk !== true) return json({ job: null });
-    const job = jobs.filter((entry) => entry.status === "queued" && !entry.remote?.command)
+    const job = jobs.filter((entry) => queuedForAgent(entry, agentId))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
     if (!job?.remote) return json({ job: null });
     // Claim and write occur synchronously in the single control-plane process.
-    job.remote = { ...job.remote, agentId, claimId: randomUUID() };
+    job.remote = { ...job.remote, targetAgentId: job.remote.targetAgentId ?? agentId, agentId, claimId: randomUUID() };
     job.status = "running";
     job.startedAt = new Date().toISOString();
     job.note = undefined;
@@ -141,7 +148,7 @@ export async function POST(req: Request) {
     }
     return json({ error: "领用已失效" }, 409);
   }
-  if (!updateAgentState({ agentId, connectionId, onlineAt, deviceOk: true, detail: "执行任务中" })) {
+  if (!updateAgentState({ agentId, connectionId, onlineAt, detail: "执行任务中" })) {
     return json({ error: "连接已失效" }, 409);
   }
   if (body.action === "progress") {

@@ -33,16 +33,16 @@ export function CloudAgentDevices() {
       const version = mutationVersion.current;
       try {
         const response = await fetch("/api/config/agent", { cache: "no-store", signal: controller.signal });
-        if (!response.ok) throw new Error("读取中转设备失败");
+        if (!response.ok) throw new Error("读取设备失败");
         const data = await response.json() as { items: CloudAgentDevice[] };
-        if (!Array.isArray(data?.items)) throw new Error("中转设备列表格式不正确");
+        if (!Array.isArray(data?.items)) throw new Error("设备列表格式不正确");
         if (!controller.signal.aborted && version === mutationVersion.current) {
           setItems(data.items);
           setListError("");
         }
       } catch (err) {
         if (!controller.signal.aborted && version === mutationVersion.current) {
-          setListError(err instanceof Error ? err.message : "读取中转设备失败");
+          setListError(err instanceof Error ? err.message : "读取设备失败");
         }
       } finally {
         pending = false;
@@ -66,7 +66,7 @@ export function CloudAgentDevices() {
       });
       const data = await response.json().catch(() => null) as
         { item?: CloudAgentDevice; token?: string; error?: string } | null;
-      if (!response.ok) throw new Error(data?.error || "更新中转设备失败");
+      if (!response.ok) throw new Error(data?.error || "更新设备失败");
       if (method !== "DELETE" && !data?.item) throw new Error("服务器未返回更新后的设备信息");
       mutationVersion.current += 1;
       if (method === "DELETE") {
@@ -83,7 +83,7 @@ export function CloudAgentDevices() {
       }
       return true;
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "更新中转设备失败");
+      setActionError(err instanceof Error ? err.message : "更新设备失败");
       return false;
     } finally {
       setWorking(false);
@@ -131,12 +131,12 @@ export function CloudAgentDevices() {
 
   return (
     <div className="animate-rise max-w-5xl space-y-5">
-      <PageHeading icon={Network} title="中转设备管理" />
+      <PageHeading icon={Network} title="设备管理" />
       {listError && <p role="alert" className="text-sm text-destructive">{listError}</p>}
       {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
 
       <form onSubmit={addDevice} className="space-y-4 rounded-lg border bg-card p-5">
-        <h2 className="font-semibold">添加中转设备</h2>
+        <h2 className="font-semibold">添加设备</h2>
         <div className="grid gap-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
           <label className="block min-w-0 space-y-2 text-sm">
             <span>设备 ID</span>
@@ -168,8 +168,8 @@ export function CloudAgentDevices() {
 
       <section aria-labelledby="registered-agents" className="space-y-3">
         <h2 id="registered-agents" className="text-lg font-semibold">已注册设备</h2>
-        {!items && !listError && <p role="status" className="text-sm text-muted-foreground">正在读取中转设备…</p>}
-        {items?.length === 0 && <p className="rounded-lg border bg-card p-5 text-sm text-muted-foreground">暂无中转设备。</p>}
+        {!items && !listError && <p role="status" className="text-sm text-muted-foreground">正在读取设备…</p>}
+        {items?.length === 0 && <p className="rounded-lg border bg-card p-5 text-sm text-muted-foreground">暂无设备。</p>}
         {items?.map(device => (
           <article key={device.agentId} className="space-y-4 rounded-lg border bg-card p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -182,7 +182,7 @@ export function CloudAgentDevices() {
                 <Badge variant="outline">{device.enabled ? "已启用" : "已停用"}</Badge>
               </div>
             </div>
-            <dl className="grid gap-3 text-sm sm:grid-cols-2">
+            <dl className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3">
               <div>
                 <dt className="text-muted-foreground">{device.online ? "S50 连接" : "最近一次 S50 状态"}</dt>
                 <dd>
@@ -190,6 +190,14 @@ export function CloudAgentDevices() {
                   {device.detail && <p className="mt-1 break-words text-xs text-muted-foreground">{device.detail}</p>}
                 </dd>
               </div>
+              {device.online && (
+                <div>
+                  <dt className="text-muted-foreground">S50 IP</dt>
+                  <dd className="break-all">
+                    {device.s50Ip ? <span className="font-mono">{device.s50Ip}</span> : "未上报"}
+                  </dd>
+                </div>
+              )}
               <div>
                 <dt className="text-muted-foreground">上次心跳</dt>
                 <dd>{device.lastSeenAt ? (

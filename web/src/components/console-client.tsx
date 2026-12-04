@@ -13,6 +13,8 @@ import { MetricsChips } from "@/components/case-metrics";
 import { PageHeading } from "@/components/page-heading";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
+import type { CloudAgentDevice } from "@/lib/cloud-agent-config";
+import type { RemoteRun } from "@/lib/cloud-mode";
 import type { JobPauseState } from "@/lib/jobs";
 import { cn } from "@/lib/utils";
 
@@ -118,6 +120,7 @@ type Job = {
   progress?: JobProgress;
   pauseSupported?: boolean;
   pauseState?: JobPauseState;
+  remote?: RemoteRun;
 };
 
 type CoverageStep = {
@@ -328,6 +331,9 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const [msg, setMsg] = useState("");
   const [active, setActive] = useState<Job | null>(null);
   const activeJobId = active?.id;
+  const [agents, setAgents] = useState<CloudAgentDevice[] | null>(null);
+  const [agentLoadError, setAgentLoadError] = useState(false);
+  const [pickedAgentId, setPickedAgentId] = useState("");
   const [calJob, setCalJob] = useState<CalibrateJob | null>(null);
   const [coverage, setCoverage] = useState<CoverageReport | null>(null);
   const [coverageWarn, setCoverageWarn] = useState("");
@@ -949,6 +955,35 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   }, [mounted, section, refreshDatasets, refreshParamDefaults, loadTtsVoices, refreshTtsLibrary, pushLog]);
 
   useEffect(() => {
+    if (!cloud || section !== "run") return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+
+    async function refreshAgents() {
+      try {
+        const response = await fetch("/api/config/agent", { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error("读取设备失败");
+        const { items } = (await response.json()) as { items: CloudAgentDevice[] };
+        if (!Array.isArray(items)) throw new Error("设备列表格式不正确");
+        if (!controller.signal.aborted) {
+          setAgents(items);
+          setAgentLoadError(false);
+        }
+      } catch {
+        if (!controller.signal.aborted) setAgentLoadError(true);
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(refreshAgents, 5000);
+      }
+    }
+
+    void refreshAgents();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [cloud, section]);
+
+  useEffect(() => {
     if (section !== "run") return;
     const controller = new AbortController();
     const url = "/api/runs?view=active" + (activeJobId ? `&id=${encodeURIComponent(activeJobId)}` : "");
@@ -1051,6 +1086,21 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
 
   const calibrateRunning = !!(calJob && ["queued", "running"].includes(calJob.status));
   const runRunning = !!(active && ["queued", "running"].includes(active.status));
+  const readyAgents = !agentLoadError && agents
+    ? agents.filter(({ enabled, online, deviceOk }) => enabled && online && deviceOk === true)
+    : [];
+  const selectedAgent = pickedAgentId
+    ? readyAgents.find(({ agentId }) => agentId === pickedAgentId)
+    : readyAgents.length === 1 ? readyAgents[0] : undefined;
+  const selectedAgentId = selectedAgent?.agentId ?? "";
+  const activeAgentId = active?.remote?.targetAgentId ?? active?.remote?.agentId;
+  const activeAgentName = agents?.find(({ agentId }) => agentId === activeAgentId)?.name;
+  const needsTestDevice = cloud && !selectedAgentId;
+  const deviceHelp = agentLoadError ? "无法读取设备状态，正在重试。"
+    : !agents ? "正在读取设备…"
+      : !readyAgents.length ? "暂无在线且已连接 S50 的设备。"
+        : pickedAgentId && !selectedAgent ? "原来选择的设备已不可用，请重新选择。"
+          : !selectedAgent ? "请选择要执行本次测试的设备。" : "";
 
   const datasetPicker = (
     <div className="space-y-2">
@@ -1183,6 +1233,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   }
 
   async function startRun(demo = false) {
+    if (!demo && needsTestDevice) {
+      setMsg("请选择可用的测试设备");
+      return;
+    }
     if (!demo && calibrateRunning) {
       setMsg("有预置校准正在运行，请先停止后再开测");
       return;
@@ -1205,6 +1259,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 datasetId,
                 caseId: caseId || null,
                 backend: modelJudgeEnabled ? "vl" : "mock",
+                ...(cloud ? { agentId: selectedAgentId } : {}),
                 params: {
                   ...changedRunParams(),
                   mos_enabled: params.mos_enabled,
@@ -1268,8 +1323,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               </Button>
               <Button
                 type="button"
-                disabled={busy || runRunning || calibrateRunning || needsAudioLibrary}
-                title={needsAudioLibrary ? "请先预合成语音库音色" : calibrateRunning ? "请先停止预置校准" : undefined}
+                disabled={busy || runRunning || calibrateRunning || needsAudioLibrary || needsTestDevice}
+                title={needsTestDevice ? "请选择测试设备" : needsAudioLibrary ? "请先预合成语音库音色" : calibrateRunning ? "请先停止预置校准" : undefined}
                 onClick={() => void startRun(false)}
               >
                 <Play aria-hidden="true" className="size-4" />{busy ? "处理中…" : "开始测试"}
@@ -1318,7 +1373,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 <Button type="button" disabled={envChecking} onClick={() => void refreshEnv()}>
                   <RefreshCw className="size-4" aria-hidden="true" />{envChecking ? "检查中…" : env || envError ? "重新检查" : "开始检查"}
                 </Button>
-                {cloud ? <Button asChild variant="outline"><Link href="/agents">中转设备管理</Link></Button> : null}
+                {cloud ? <Button asChild variant="outline"><Link href="/agents">设备管理</Link></Button> : null}
               </div>
               {envError ? <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">{envError}</p> : null}
               <ul className="divide-y rounded-lg border">
@@ -1821,6 +1876,35 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
             </CardHeader>
             <CardContent className="space-y-4">
               {datasetPicker}
+              {cloud ? (
+                <div className="space-y-2">
+                  <Label htmlFor="run-agent">测试设备</Label>
+                  <select
+                    id="run-agent"
+                    className="flex h-11 w-full rounded-md border border-input bg-card px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-60"
+                    required
+                    disabled={busy || !readyAgents.length}
+                    value={selectedAgentId}
+                    aria-describedby={deviceHelp ? "run-agent-help" : undefined}
+                    onChange={(event) => setPickedAgentId(event.target.value)}
+                  >
+                    <option value="" disabled>选择测试设备</option>
+                    {readyAgents.map(({ agentId, name, s50Ip }) => (
+                      <option key={agentId} value={agentId}>
+                        {name}{name !== agentId ? " (" + agentId + ")" : ""} · {s50Ip ?? "S50 IP 未上报"}
+                      </option>
+                    ))}
+                  </select>
+                  {deviceHelp ? (
+                    <p id="run-agent-help" role="status" className="text-xs text-muted-foreground">
+                      {deviceHelp}
+                      {agents && !agentLoadError && !readyAgents.length ? (
+                        <> <Link href="/agents" className="font-semibold text-primary underline">设备管理</Link></>
+                      ) : null}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="case">用例编号（默认空=跑全部）</Label>
@@ -2171,6 +2255,11 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 ? `${active.datasetName} · ${active.backend}${active.demo ? " · 演示数据" : ""}`
                 : "启动后在此查看进度与用例入口"}
             </CardDescription>
+            {activeAgentId ? (
+              <p className="break-words text-xs text-muted-foreground">
+                测试设备 {activeAgentName && activeAgentName !== activeAgentId ? <>{activeAgentName} · </> : null}<span className="font-mono">{activeAgentId}</span>
+              </p>
+            ) : null}
           </CardHeader>
           <CardContent className="space-y-4">
             {!active ? (

@@ -9,6 +9,7 @@ import { caseListHref, caseListSearch, categoryLabels, pageSizes, parseCaseListQ
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { PageHeading } from "@/components/page-heading";
+import { getCloudAgent } from "@/lib/cloud-agent-config";
 import { RunCaseRow } from "@/components/run-case-row";
 import { RunExportButton } from "@/components/run-export-button";
 import { RunRerunControls } from "@/components/run-rerun-controls";
@@ -50,6 +51,8 @@ export default async function RunDetailPage({ params, searchParams }: {
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const job = readJob(id);
   if (!job) notFound();
+  const agentId = job.remote?.targetAgentId ?? job.remote?.agentId;
+  const agentName = agentId ? getCloudAgent(agentId)?.name : undefined;
 
   const { result: activeResult, category: activeCategory, pageSize, page: requestedPage } = parseCaseListQuery(query);
   const agg = aggregateJobMetrics(job.results || []);
@@ -161,6 +164,9 @@ export default async function RunDetailPage({ params, searchParams }: {
             {job.backend} 评判 · {job.caseId ? `用例 ${job.caseId}` : "全表"}
             {job.status === "cancelled" ? " · 保留已完成用例" : ""}
           </p>
+          {agentId ? (
+            <p className="text-xs text-muted-foreground">测试设备 {agentName && agentName !== agentId ? <>{agentName} · </> : null}<span className="font-mono">{agentId}</span></p>
+          ) : null}
         </div>
         {running && !job.demo ? (
           <RunTaskControls

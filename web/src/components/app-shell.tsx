@@ -26,7 +26,7 @@ const evaluation: NavLink[] = [
 const tools: NavLink[] = [
   { href: "/wake-audio", label: "唤醒语音管理", icon: Mic },
   { href: "/system-config", label: "系统配置", icon: Settings },
-  { href: "/agents", label: "中转设备管理", icon: Network, cloudOnly: true },
+  { href: "/agents", label: "设备管理", icon: Network, cloudOnly: true },
   { href: "/guide", label: "使用指南", icon: BookOpen },
 ];
 

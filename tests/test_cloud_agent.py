@@ -1,7 +1,11 @@
 import json
 import sys
+from types import SimpleNamespace
+
+import pytest
 
 from echo_eval import cloud_agent
+from echo_eval.device.adb import AdbError, DeviceState
 
 
 def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
@@ -21,13 +25,82 @@ def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["cloud_agent", "--cloud", origin, "--work", str(tmp_path)])
     monkeypatch.setenv("ECHO_EVAL_AGENT_ID", agent_id)
     monkeypatch.setenv("ECHO_EVAL_AGENT_TOKEN", token)
-    monkeypatch.setattr(cloud_agent, "check_device", lambda _: (True, "device ready"))
+    monkeypatch.setattr(cloud_agent, "check_device_status", lambda _: (True, "device ready", "192.0.2.42"))
     monkeypatch.setattr(cloud_agent.CloudClient, "post", claim)
     monkeypatch.setattr(cloud_agent.CloudClient, "state", lambda _: (1, {"ready": bool(claims)}))
 
     cloud_agent.main()
 
-    assert claims == [(action, {"deviceOk": True, "detail": "device ready"}) for action in ("heartbeat", "claim")]
+    assert claims == [(action, {"deviceOk": True, "detail": "device ready", "s50Ip": "192.0.2.42"})
+                      for action in ("heartbeat", "claim")]
+
+
+@pytest.mark.parametrize(("serial", "expected_ip"), [
+    ("192.0.2.42:5555", "192.0.2.42"),
+    ("[2001:0db8::2]:5555", "2001:db8::2"),
+    ("[fe80::21%en0]:5555", "fe80::21"),
+    ("127.0.0.1:5555", None),
+    ("s50.local:5555", None),
+    ("device-usb-id", None),
+])
+def test_agent_uses_only_confirmed_ip_literal_from_ready_adb_device(monkeypatch, serial, expected_ip):
+    adb = SimpleNamespace(device_state=lambda: DeviceState(serial=serial, state="device"))
+    monkeypatch.setattr(cloud_agent, "AdbClient", lambda *_args, **_options: adb)
+    config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
+
+    ok, detail, ip = cloud_agent.check_device_status(config)
+
+    assert ok is True
+    assert ip == expected_ip
+    assert cloud_agent.check_device(config) == (ok, detail)
+
+
+def test_agent_clears_address_when_adb_cannot_reconnect(monkeypatch):
+    def failed_connect(**_options):
+        raise AdbError("mock connection error")
+
+    adb = SimpleNamespace(device_state=lambda: DeviceState(serial="192.0.2.42:5555", state="offline"),
+                          connect=failed_connect)
+    monkeypatch.setattr(cloud_agent, "AdbClient", lambda *_args, **_options: adb)
+    config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
+
+    assert cloud_agent.check_device_status(config) == (False, "现场设备不可用 (AdbError)", None)
+
+
+def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkeypatch):
+    class Worker:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+    class Client:
+        def state(self):
+            return 1, {"jobId": "job_test", "command": None}
+
+        def post(self, action, **payload):
+            if action == "heartbeat":
+                messages.append(payload)
+                worker.returncode = 0
+            return {}
+
+    def get_state(args, *, check, timeout):
+        assert args == ["-s", "192.0.2.42:5555", "get-state"]
+        assert not check
+        assert timeout == 3
+        return SimpleNamespace(returncode=1, stdout="offline")
+
+    worker = Worker()
+    messages = []
+    (tmp_path / "device.json").write_text('{"adb":{"host":"192.0.2.42"}}', encoding="utf-8")
+    adb = SimpleNamespace(serial="192.0.2.42:5555", run=get_state)
+    monkeypatch.setattr(cloud_agent, "AdbClient", lambda *_args, **_options: adb)
+    monkeypatch.setattr(cloud_agent, "HEARTBEAT_INTERVAL", 0)
+    monkeypatch.setattr(cloud_agent, "wait_for_change", lambda *_args: None)
+    job = {"id": "job_test", "claimId": "test"}
+
+    assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is False
+    assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None}]
 
 
 def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { validAgentId } from "@/lib/cloud-agent-config";
 import { BUILTIN_DATASET_ID, BUILTIN_V012_ID, getDataset } from "@/lib/datasets";
 import { createAndStartJob, ensureDemoJob, listJobs, listJobSummaries, readActiveRunJob, readJob } from "@/lib/jobs";
 import { runEnvCheck } from "@/lib/env-check";
@@ -42,13 +43,17 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
-  const body = (await req.json()) as {
+  const body = (await req.json().catch(() => null)) as {
     datasetId?: string;
+    agentId?: unknown;
     caseId?: string | null;
     backend?: "auto" | "vl" | "mock";
     demo?: boolean;
     params?: RunParamOverrides;
-  };
+  } | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return NextResponse.json({ error: "无效的开测请求" }, { status: 400 });
+  }
 
   if (body.demo) {
     // Always re-copy fixtures so「打开演示任务」不会卡在旧的单用例缓存上。
@@ -57,8 +62,12 @@ export async function POST(req: Request) {
   }
 
   const datasetId = body.datasetId;
-  if (!datasetId) {
+  if (typeof datasetId !== "string" || !datasetId) {
     return NextResponse.json({ error: "缺少 datasetId" }, { status: 400 });
+  }
+  const { agentId } = body;
+  if (agentId !== undefined && !validAgentId(agentId)) {
+    return NextResponse.json({ error: "无效的现场 Agent 标识" }, { status: 400 });
   }
 
   if (
@@ -94,6 +103,7 @@ export async function POST(req: Request) {
   try {
     const job = createAndStartJob({
       datasetId,
+      agentId,
       caseId: body.caseId || null,
       backend,
       params,

@@ -113,13 +113,14 @@ function parseValue(input: string | boolean, previous: Value, field: string): Va
   return input;
 }
 
-export function DeviceSettingsForm() {
+export function DeviceSettingsForm({ cloud }: { cloud: boolean }) {
+  const visibleSections = cloud ? sections.filter(({ key }) => key !== "adb") : sections;
   const [data, setData] = useState<DeviceSettings | null>(null);
   const [draft, setDraft] = useState<Draft>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const [activeSection, setActiveSection] = useState("adb");
+  const [activeSection, setActiveSection] = useState(visibleSections[0].key);
 
   useEffect(() => {
     async function load() {
@@ -175,7 +176,7 @@ export function DeviceSettingsForm() {
     ? <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</p>
     : <Card><p role="status" className="p-5 text-sm text-muted-foreground">加载设备配置…</p></Card>;
 
-  const section = sections.find(({ key }) => key === activeSection) ?? sections[0];
+  const section = visibleSections.find(({ key }) => key === activeSection) ?? visibleSections[0];
   const SectionIcon = section.icon;
 
   return (
@@ -184,11 +185,11 @@ export function DeviceSettingsForm() {
         <Card>
           <div className="border-b px-4 py-3 text-sm font-semibold">配置分组</div>
           <div className="flex flex-wrap gap-1 p-2 xl:flex-col" role="group" aria-label="设备配置分组">
-            {sections.map(({ key, title, icon: Icon }) => (
+            {visibleSections.map(({ key, title, icon: Icon }) => (
               <button
                 key={key}
                 type="button"
-                aria-pressed={key === activeSection}
+                aria-pressed={key === section.key}
                 className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-primary/10 aria-pressed:font-semibold aria-pressed:text-primary xl:w-full"
                 onClick={() => setActiveSection(key)}
               >

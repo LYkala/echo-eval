@@ -177,15 +177,15 @@ export function SystemSettings({ cloud }: { cloud: boolean }) {
         icon={Settings2}
         title="系统配置"
         description={cloud ? "管理云端评测默认值与模型服务。现场 S50 的连接地址在笔记本 Agent 中设置。" : "管理 S50 设备连接、采集与评测默认值，以及模型服务。"}
-        actions={cloud ? <Button asChild variant="outline"><Link href="/agents">中转设备管理</Link></Button> : undefined}
+        actions={cloud ? <Button asChild variant="outline"><Link href="/agents">设备管理</Link></Button> : undefined}
       />
       <Tabs.Root defaultValue="device" className="space-y-5">
         <Tabs.List aria-label="系统配置分类" className="flex gap-1 rounded-xl border bg-secondary/70 p-1.5 sm:inline-flex">
-          <Tabs.Trigger value="device" className={tabClass}><TabletSmartphone aria-hidden="true" className="size-4" />设备与评测</Tabs.Trigger>
+          <Tabs.Trigger value="device" className={tabClass}><TabletSmartphone aria-hidden="true" className="size-4" />{cloud ? "评测配置" : "设备与评测"}</Tabs.Trigger>
           <Tabs.Trigger value="models" className={tabClass}><BrainCircuit aria-hidden="true" className="size-4" />模型配置</Tabs.Trigger>
         </Tabs.List>
         <Tabs.Content value="device" forceMount className="data-[state=inactive]:hidden">
-          <DeviceSettingsForm />
+          <DeviceSettingsForm cloud={cloud} />
         </Tabs.Content>
         <Tabs.Content value="models" forceMount className="data-[state=inactive]:hidden">
           <ModelSettingsForm />

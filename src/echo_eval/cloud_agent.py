@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import errno
 import hashlib
+import ipaddress
 import json
 import os
 import signal
@@ -14,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from echo_eval.cloud_model_proxy import local_model_proxy
 from echo_eval.cloud_transport import WebSocketRpc, agent_origin
@@ -25,6 +26,7 @@ from echo_eval.device.app_cleanup import cleanup_interrupted_job
 
 TERMINAL = {"passed", "failed", "error", "skipped"}
 MAX_EVIDENCE_BYTES = 256 * 1024 * 1024
+HEARTBEAT_INTERVAL = 20
 TOP_FILES = {"capture.mp4", "case.json", "precondition.json", "timeline.json", "run_meta.json",
              "evaluation.json", "report.md", "asr_summary.json", "latency_summary.json", "mos_summary.json"}
 MEDIA_DIRS = {"frames", "steps", "asr_frames", "latency_frames", "mos_audio", "wake_check", "post_speech_frames"}
@@ -248,6 +250,7 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
                    uploaded: set[str]) -> bool:
     pause_file = folder / "pause"
     last_progress = float("-inf")
+    next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
     pending_upload = None
     stopped = False
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-evidence") as uploads:
@@ -281,6 +284,12 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
                         cleanup_case_apps(folder)
                         stopped = True
                         break
+                    if time.monotonic() >= next_heartbeat:
+                        next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
+                        ok, detail, s50_ip = check_device_status(folder / "device.json", reconnect=False)
+                        report_device(client, "heartbeat", ok, detail, s50_ip)
+                        publish_status("running", "执行任务中。" if ok else detail,
+                                       cloud_connected=True, device_ok=ok)
                     if command != "pause" and state:
                         pause_file.unlink(missing_ok=True)
                     elif command == "pause":
@@ -360,17 +369,48 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
             raise KeyboardInterrupt
 
 
-def check_device(config: Path) -> tuple[bool, str]:
+def _adb_endpoint_ip(serial: str) -> str | None:
+    try:
+        endpoint = urlsplit(f"//{serial}")
+        if not endpoint.hostname or not endpoint.port or endpoint.username is not None or (
+            endpoint.path or endpoint.query or endpoint.fragment
+        ):
+            return None
+        ip = ipaddress.ip_address(endpoint.hostname)
+    except ValueError:
+        return None
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast:
+        return None
+    return str(ip).partition("%")[0]
+
+
+def check_device_status(config: Path, *, reconnect: bool = True) -> tuple[bool, str, str | None]:
     try:
         settings = load_config(config).adb
         adb = AdbClient(settings.resolved_serial, adb_path=settings.adb_path)
-        state = adb.device_state()
-        if not state or not state.ok:
-            adb.connect(timeout_sec=settings.connect_timeout_sec)
-        state = adb.device_state()
-        return bool(state and state.ok), "现场 S50 ADB 检查完成"
+        if reconnect:
+            state = adb.device_state()
+            if not state or not state.ok:
+                adb.connect(timeout_sec=settings.connect_timeout_sec)
+                state = adb.device_state()
+            serial = state.serial if state and state.ok else None
+        else:
+            result = adb.run(["-s", adb.serial, "get-state"], check=False, timeout=3)
+            serial = adb.serial if result.returncode == 0 and result.stdout.strip() == "device" else None
     except (AdbError, OSError, ValueError) as error:
-        return False, f"现场设备不可用 ({type(error).__name__})"
+        return False, f"现场设备不可用 ({type(error).__name__})", None
+    if not serial:
+        return False, "S50 ADB 未连接", None
+    return True, "现场 S50 ADB 检查完成", _adb_endpoint_ip(serial)
+
+
+def check_device(config: Path) -> tuple[bool, str]:
+    ok, detail, _ = check_device_status(config)
+    return ok, detail
+
+
+def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
+    return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None)
 
 
 def main() -> None:
@@ -411,7 +451,7 @@ def main() -> None:
         publish_status("connecting", "正在检查 S50 并连接云端。")
         recover_remote = args.recover_interrupted and not marker.exists()
         next_heartbeat = 0.0
-        ok, detail = False, "现场 S50 尚未检查"
+        ok = False
         while True:
             try:
                 check_stop()
@@ -423,14 +463,18 @@ def main() -> None:
                 assignment = read_json(marker)
                 if not assignment:
                     revision, state = client.state()
-                    if not state or time.monotonic() >= next_heartbeat:
-                        ok, detail = check_device(args.config)
-                        client.post("heartbeat", deviceOk=ok, detail=detail)
+                    heartbeat_due = not state or time.monotonic() >= next_heartbeat
+                    job = None
+                    if heartbeat_due or state.get("ready"):
+                        ok, detail, s50_ip = check_device_status(args.config)
+                        if heartbeat_due or not ok:
+                            report_device(client, "heartbeat", ok, detail, s50_ip)
+                            revision, state = client.state()
                         publish_status("running", "已连接云端，等待任务。" if ok else detail,
                                        cloud_connected=True, device_ok=ok)
-                        next_heartbeat = time.monotonic() + (20 if ok else 3)
-                        revision, state = client.state()
-                    job = client.post("claim", deviceOk=ok, detail=detail).get("job") if ok and state.get("ready") else None
+                        next_heartbeat = time.monotonic() + (HEARTBEAT_INTERVAL if ok else 3)
+                        if ok and state.get("ready"):
+                            job = report_device(client, "claim", ok, detail, s50_ip).get("job")
                     if not job:
                         wait_for_change(client, revision, max(0, next_heartbeat - time.monotonic()))
                         continue

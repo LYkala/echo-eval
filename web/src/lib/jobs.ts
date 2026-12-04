@@ -3,6 +3,8 @@ import fs from "fs";
 import path from "path";
 import { randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
+import { selectReadyCloudAgent } from "./agent-state";
+import { getCloudAgent } from "./cloud-agent-config";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
 import { resolveDownload } from "./datasets";
 import { getJobCaseStatus, getManualCaseVerdict, type ManualCaseVerdict } from "./job-case-status";
@@ -924,6 +926,7 @@ export function ensureDemoJob(opts?: { force?: boolean }): JobMeta {
 
 export function createAndStartJob(opts: {
   datasetId: string;
+  agentId?: string;
   caseId?: string | null;
   backend?: "auto" | "vl" | "mock";
   forceDemo?: boolean;
@@ -932,6 +935,7 @@ export function createAndStartJob(opts: {
   if (opts.forceDemo || process.env.ECHO_EVAL_DEMO === "1") {
     return ensureDemoJob();
   }
+  const targetAgentId = cloudMode() ? selectReadyCloudAgent(opts.agentId) : undefined;
 
   // Lazy import to avoid circular init with calibrate-jobs.
   // eslint-disable-next-line @typescript-eslint/no-require-imports -- break jobs↔calibrate-jobs cycle
@@ -966,7 +970,7 @@ export function createAndStartJob(opts: {
     results: [],
     params,
     pauseSupported: true,
-    ...(cloudMode() ? { remote: { attempt: 1 }, note: "已加入队列，等待现场执行端领取" } : {}),
+    ...(targetAgentId ? { remote: { attempt: 1, targetAgentId }, note: "已加入队列，等待指定现场 Agent 领取" } : {}),
   };
   writeJob(job);
   if (job.remote) return job;
@@ -1087,6 +1091,17 @@ export function createAndStartJob(opts: {
   return job;
 }
 
+function rerunTargetAgent(job: JobMeta): string {
+  const target = job.remote?.targetAgentId;
+  if (target) {
+    if (getCloudAgent(target)?.enabled) return target;
+    throw new Error(`原任务指定的现场 Agent（${target}）已停用或删除，请恢复该设备后再重跑`);
+  }
+  const previous = job.remote?.agentId;
+  if (previous && getCloudAgent(previous)?.enabled) return previous;
+  return selectReadyCloudAgent();
+}
+
 /**
  * Re-run selected cases inside an existing job and **overwrite** those rows
  * in job.results (no child job).
@@ -1111,6 +1126,7 @@ export function rerunJobOverwrite(
   if (["queued", "running"].includes(job.status)) {
     throw new Error("任务仍在运行");
   }
+  const targetAgentId = job.remote || cloudMode() ? rerunTargetAgent(job) : undefined;
 
   const results = [...(job.results || [])];
   const previousProgress = readProgress(job.id) || job.progress;
@@ -1162,9 +1178,9 @@ export function rerunJobOverwrite(
   if (job.manualVerdicts) {
     for (const id of rerunIds) delete job.manualVerdicts[id];
   }
-  if (job.remote || cloudMode()) {
+  if (targetAgentId) {
     if (previousProgress) {
-      job.progress = { ...previousProgress, phase: "queued", phase_label: "等待现场执行端领取",
+      job.progress = { ...previousProgress, phase: "queued", phase_label: "等待指定现场 Agent 领取",
         cases: previousProgress.cases.map((row) => rerunIds.has(row.case_id)
           ? { index: row.index, case_id: row.case_id, name: row.name, path_labels: row.path_labels,
               status: "pending", device_status: "pending", judge_status: "pending" }
@@ -1172,14 +1188,14 @@ export function rerunJobOverwrite(
       writeProgress(job.id, job.progress);
     }
     recountJob(job, results.filter((row) => !rerunIds.has(row.case_id)));
-    job.remote = { attempt: (job.remote?.attempt ?? 0) + 1, caseIds };
+    job.remote = { attempt: (job.remote?.attempt ?? 0) + 1, caseIds, targetAgentId };
     job.status = "queued";
     job.completed = false;
     job.startedAt = job.finishedAt = job.error = undefined;
     job.datasetSourcePath = datasetSourcePath;
     job.pauseState = undefined;
     job.mediaPurged = false;
-    job.note = "已加入队列，等待现场执行端领取";
+    job.note = "已加入队列，等待指定现场 Agent 领取";
     writeJob(job);
     return job;
   }
