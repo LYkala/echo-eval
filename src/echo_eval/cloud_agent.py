@@ -293,14 +293,15 @@ def check_device(config: Path) -> tuple[bool, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Echo Eval 现场执行 Agent")
-    parser.add_argument("--cloud", default=os.environ.get("ECHO_EVAL_CLOUD_URL", ""))
+    parser.add_argument("--cloud", default=os.environ.get("ECHO_EVAL_CLOUD_URL", ""),
+                        help="云端 HTTP 或 HTTPS 地址，例如 http://服务器IP:8780")
     parser.add_argument("--config", type=Path, default=REPO_ROOT / "configs" / "device.yaml")
     parser.add_argument("--work", type=Path, default=REPO_ROOT / "artifacts" / "agent")
     parser.add_argument("--recover-interrupted", action="store_true")
     args = parser.parse_args()
     url = urlsplit(args.cloud)
-    if not url.hostname or (url.scheme != "https" and not (url.scheme == "http" and url.hostname in {"127.0.0.1", "localhost"})):
-        parser.error("--cloud 需要 HTTPS，或者本机联调用 HTTP 回环地址")
+    if not url.hostname or url.scheme not in {"http", "https"}:
+        parser.error("--cloud 需要有效的 HTTP 或 HTTPS 地址")
     token = os.environ.get("ECHO_EVAL_AGENT_TOKEN", "")
     if len(token) < 32:
         parser.error("ECHO_EVAL_AGENT_TOKEN 至少 32 字符")

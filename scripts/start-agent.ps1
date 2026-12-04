@@ -13,18 +13,18 @@ $deviceConfig = Join-Path $root 'configs/device.yaml'
 function Get-CloudConnection([string]$Server) {
     $url = $null
     if ([uri]::TryCreate($Server, [UriKind]::Absolute, [ref]$url) -and
-        $url.Scheme -eq 'https' -and $url.Host -and !$url.UserInfo -and
+        $url.Scheme -in @('http', 'https') -and $url.Host -and !$url.UserInfo -and
         $url.AbsolutePath -eq '/' -and !$url.Query -and !$url.Fragment) {
         return @{ Url = $url.GetLeftPart([UriPartial]::Authority); SshTarget = $null }
     }
     if ($Server -match '^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$') {
         return @{ Url = 'http://127.0.0.1:18780'; SshTarget = $Server }
     }
-    throw 'Enter a cloud HTTPS origin (https://host) or an SSH target (user@host). For a cloud HTTP port, use the SSH target.'
+    throw 'Enter the full cloud address, for example http://server-ip:8780.'
 }
 
 function New-AgentSettings {
-    $server = (Read-Host 'Cloud HTTPS origin or SSH target (user@host)').Trim()
+    $server = (Read-Host 'Cloud address (for example http://server-ip:8780)').Trim()
     $connection = Get-CloudConnection $server
     $serverPort = 8780
     if ($connection.SshTarget) {

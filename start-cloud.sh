@@ -141,7 +141,7 @@ npm run build
 
 if [ "$public_mode" = http ]; then
     printf 'Public HTTP URL: %s\n' "$ECHO_EVAL_PUBLIC_ORIGIN"
-    printf '%s\n' 'HTTP does not encrypt browser credentials. Limit access to trusted source addresses.' >&2
+    printf '%s\n' 'Web and Agent use this URL. Limit access to trusted source addresses because HTTP is unencrypted.' >&2
 fi
 export ECHO_EVAL_MODE=cloud ECHO_EVAL_ROOT="$project_root" PORT="$port" PYTHONDONTWRITEBYTECODE=1
 if [ "$public_mode" != https ]; then

@@ -1,6 +1,30 @@
 import json
+import sys
 
 from echo_eval import cloud_agent
+
+
+def test_agent_claims_over_public_http(tmp_path, monkeypatch):
+    origin = "http://192.0.2.10:8780"
+    agent_id = "s50-site"
+    token = "test-token-" + "0" * 32
+    claims = []
+
+    def claim(client, action, **payload):
+        assert client.endpoint == origin + "/api/agent"
+        assert client.headers == {"Authorization": f"Bearer {token}", "X-Echo-Agent": agent_id}
+        claims.append((action, payload))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys, "argv", ["cloud_agent", "--cloud", origin, "--work", str(tmp_path)])
+    monkeypatch.setenv("ECHO_EVAL_AGENT_ID", agent_id)
+    monkeypatch.setenv("ECHO_EVAL_AGENT_TOKEN", token)
+    monkeypatch.setattr(cloud_agent, "check_device", lambda _: (True, "device ready"))
+    monkeypatch.setattr(cloud_agent.CloudClient, "post", claim)
+
+    cloud_agent.main()
+
+    assert claims == [("claim", {"deviceOk": True, "detail": "device ready"})]
 
 
 def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):

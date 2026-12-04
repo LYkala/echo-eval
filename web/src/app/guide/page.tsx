@@ -57,7 +57,7 @@ export default function GuidePage() {
               {cloud ? <li>
                 <h3 className="font-semibold">启动现场执行端</h3>
                 <p>进入「<PageLink href="/system-config">系统配置</PageLink> → 现场 Agent」生成令牌。在与 S50 同一局域网的 Windows 笔记本配置 <code>configs/device.yaml</code>，再双击项目根目录的 <code>start-agent.cmd</code>。</p>
-                <p>首次启动填写 HTTPS 地址或用于连接云端的 SSH 目标、Agent 标识和令牌。通过「环境检查」确认现场 Agent 已连接。</p>
+                <p>首次启动填写浏览器使用的云端地址（例如 <code>http://服务器IP:8780</code>）、Agent 标识和令牌。通过「环境检查」确认现场 Agent 已连接。</p>
               </li> : <><li>
                 <h3 className="font-semibold">启动 Windows 控制台</h3>
                 <p>在项目根目录双击 <code>start.cmd</code>，或在终端运行 <code>.\start.cmd</code>。启动后访问 <code>http://127.0.0.1:59372</code>。</p>

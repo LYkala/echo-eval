@@ -1,13 +1,13 @@
 # Echo Eval 上云部署指南
 
-当前代码支持单台 Linux 云主机、单个 Windows 现场 Agent 和一台 S50。公网部署使用 HTTPS，浏览器也可通过本指南的 HTTP 模式临时调试。Agent 主动领取任务，在现场通过局域网 ADB 控制 S50，负责语音外放、录屏、抽帧和读取 SecPerf。云端保存任务和证据，并代理视觉模型请求。
+当前代码支持单台 Linux 云主机、单个 Windows 现场 Agent 和一台 S50。联调时浏览器和 Agent 可以直连同一个 HTTP 地址。Agent 主动领取任务，在现场通过局域网 ADB 控制 S50，负责语音外放、录屏、抽帧和读取 SecPerf。云端保存任务和证据，并代理视觉模型请求。
 
 ## 1. 公网部署前检查
 
 | 优先级 | 检查结果 | 处理方式 |
 | --- | --- | --- |
 | 构建 | Next.js 已锁定到 `15.5.29`，涵盖 App Router 中间件鉴权修复。 | 启动日志确认版本已更新。门户访问可限制在团队公网地址范围内。 |
-| 上传 | Agent 路由在 Bearer 校验后直接读取请求流。控制台上传由中间件限制为 25 MiB。 | HTTPS 代理允许 256 MiB 证据上传，模型请求按应用端 24 MiB 上限处理。 |
+| 上传 | Agent 路由在 Bearer 校验后直接读取请求流。控制台上传由中间件限制为 25 MiB。 | 单个 Agent 证据文件上限为 256 MiB，模型请求上限为 24 MiB。 |
 | 首轮联调前 | 云端保存的部分运行默认值只更新网页。实测修改步骤等待和唤醒开关，两项都未进入未手动改过参数的任务。Agent 会使用现场 YAML 补齐缺项。 | 试运行以现场 YAML 为准，开测时显式调整本次参数。长期修复是在创建任务时把云端有效运行参数整体快照下发，ADB 地址、工具路径和音频设备继续由现场配置。 |
 | 运行限制 | Agent 在同一循环里上传证据和轮询任务。大录屏或慢链路会延迟暂停、停止回执，并可能暂时显示离线。当前只有一个活动任务，异常退出后它会占住队列。 | 试运行时先测有代表性的长视频，记录上传用时。异常退出按第 6 节恢复。正式长期运行宜把控制轮询与证据上传解耦。 |
 
@@ -16,22 +16,20 @@
 ## 2. 准备发布物与云主机
 
 - 云主机使用 Linux，准备 Python 3.9+ 和 pip。在 Huawei Cloud EulerOS 2.0 上运行 `dnf install -y python3-pip`。脚本优先使用系统的 Node.js 22+ 和 npm，否则在 x86_64 或 aarch64 上将校验过的 Node.js 官方发行包安装到项目的 `.runtime`。首次构建需要访问 Node.js 下载站、npm 和 PyPI。 [HCE 2.0 软件仓库](https://repo.huaweicloud.com/hce/2.0/os/x86_64/Packages/) · [Node.js v22.23.5 发行包](https://nodejs.org/download/release/v22.23.5/)
-- 调试可走 SSH 隧道，使用 HTTPS 域名时可安装 Caddy。服务器需能访问视觉模型网关。上传唤醒录音或在云端预合成语音时，服务器需安装 FFmpeg，预合成还需验证 Edge TTS 出网。 [Caddy 安装](https://caddyserver.com/docs/install)
-- 公网地址可使用固定公网 IPv4 或指向云主机的域名。应用端口默认监听本机回环，反向代理提供 HTTPS 入口。S50 的无线 ADB 端口留在现场局域网。 [Caddy 自动 HTTPS](https://caddyserver.com/docs/automatic-https)
+- 服务器需能访问视觉模型网关。上传唤醒录音或在云端预合成语音时，服务器需安装 FFmpeg，预合成还需验证 Edge TTS 出网。
+- HTTP 直连使用 ECS 公网 IPv4。ECS 安全组仅向访问电脑的公网出口 IP 放行应用端口，S50 的无线 ADB 端口留在现场局域网。 [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
 - 云主机与现场笔记本从 `feat/cloud-deployment` 分支取代码。将部署用的 `.env`、配置与评测产物保存在各自的机器。评测集和真实唤醒录音通过云端页面上传。
 - 云端只运行一个 Web 实例。云端磁盘与现场工作目录都需容纳录屏，按一次代表性批跑的实际产物大小估算容量及保留期。
 
 ## 3. 启动云端
 
-在云主机的项目根目录运行启动脚本。
+在 ECS 安全组入方向为访问电脑的公网出口 IP 放行 TCP `8780`。停止已有的 Echo Eval 云端进程，然后在云主机的项目根目录运行启动脚本，将 `ECS公网IP` 替换为服务器的公网 IPv4。
 
 ```bash
-sh ./start-cloud.sh
+./start-cloud.sh --public-http ECS公网IP
 ```
 
-首次运行会生成 `.env`、安装项目依赖并构建前端。默认地址为 `http://127.0.0.1:8780`，登录账号和密码为 `admin / 123456`。已有 `.env` 的部署使用文件里的账号。切换到默认值时，把 `ECHO_EVAL_WEB_USER` 和 `ECHO_EVAL_WEB_PASSWORD` 分别设为 `admin` 和 `123456`，再重启服务。自定义密码至少 16 个字符。
-
-调试时在笔记本运行 `ssh -N -L 8780:127.0.0.1:8780 用户名@云服务器IP`，再访问 `http://127.0.0.1:8780`。如需自定义端口或使用 HTTPS 域名，在首次启动时传入 `ECHO_EVAL_WEB_PORT` 或 `ECHO_EVAL_PUBLIC_ORIGIN`，已有部署可更新 `.env` 后重跑脚本。访问地址末尾省略 `/`。更改云主机端口时，同步更新反向代理目标或 SSH 隧道。
+浏览器和 Agent 都使用 `http://ECS公网IP:8780`。HTTP 会明文传输凭据和评测证据，安全组应限制访问来源。首次运行会生成 `.env`、安装项目依赖并构建前端。新部署默认使用 `admin / 123456` 登录。已有 `.env` 的部署使用文件里的账号。切换到默认值时，把 `ECHO_EVAL_WEB_USER` 和 `ECHO_EVAL_WEB_PASSWORD` 分别设为 `admin` 和 `123456`，再重启服务。自定义密码至少 16 个字符。
 
 登录后进入「系统配置 → 现场 Agent」，填写 Agent 标识（默认 `s50-site`），点击「生成令牌」。令牌只在生成时显示，复制给现场笔记本。任务空闲时可更换令牌，更新笔记本配置后重启 Agent。旧版 `.env` 中已配置的 Agent 令牌可继续使用，在网页生成新令牌后以网页配置为准。
 
@@ -42,21 +40,22 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8780/api/ping
 curl -fsS -u admin http://127.0.0.1:8780/api/ping
 ```
 
-第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。停止可用 `Ctrl+C`。若调试时需要关闭 SSH 会话，可先停掉前台实例，再用下面的命令启动。
+第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。停止可用 `Ctrl+C`。如果要在关闭终端后继续运行，可先停掉前台实例，再用下面的命令启动。
 
 ```bash
 umask 077
 mkdir -p artifacts
-nohup sh ./start-cloud.sh > artifacts/cloud-console.log 2>&1 </dev/null &
+nohup ./start-cloud.sh --public-http ECS公网IP > artifacts/cloud-console.log 2>&1 </dev/null &
 ```
 
-### 通过公网 IP 临时使用 HTTP
+### 保存 HTTP 启动配置
 
-先停止同端口的现有评测服务。在 ECS 安全组入方向为操作电脑的公网 IP 放行 TCP `8780`。在云服务器项目根目录的 `.env` 中设置以下两项，将 `ECS公网IP` 替换为云服务器的公网 IPv4。 [华为云安全组](https://support.huaweicloud.com/intl/zh-cn/urlredirects-ecs/ecs_mini_quick_guide_sec_group_link.html)
+在云服务器项目根目录的 `.env` 中设置以下选项，将 `ECS公网IP` 替换为云服务器的公网 IPv4。此前保存过 HTTPS 模式时，清空 `ECHO_EVAL_PUBLIC_HTTPS_IP`。
 
 ```dotenv
 ECHO_EVAL_WEB_PORT=8780
 ECHO_EVAL_PUBLIC_HTTP_IP=ECS公网IP
+ECHO_EVAL_PUBLIC_HTTPS_IP=
 ```
 
 之后在项目根目录运行启动脚本。
@@ -65,7 +64,7 @@ ECHO_EVAL_PUBLIC_HTTP_IP=ECS公网IP
 ./start-cloud.sh
 ```
 
-脚本读取 `.env`，监听 `0.0.0.0:8780` 并自动将浏览器来源设为 `http://ECS公网IP:8780`。直接用浏览器访问该地址。清空 `ECHO_EVAL_PUBLIC_HTTP_IP` 后重启，恢复本机监听。一次性调试仍可用 `./start-cloud.sh --public-http ECS公网IP`，它会优先使用命令提供的 IP。HTTP 登录凭据在传输中没有加密，适合限制来源的临时界面调试。现场 Agent 使用 HTTPS 或第 4 节的 SSH 隧道。
+脚本读取 `.env`，监听 `0.0.0.0:8780` 并自动将浏览器来源设为 `http://ECS公网IP:8780`。命令行模式优先于保存的配置。清空公网 HTTP 和 HTTPS 地址后重启，恢复本机监听。
 
 ### 通过公网 IP 使用 HTTPS
 
@@ -120,7 +119,7 @@ curl -fsS -u admin https://echo-eval.example.com/api/ping
 .\start-agent.cmd
 ```
 
-1. 第一次选择连接地址。云端有 HTTPS 时输入 HTTPS 入口，例如 `https://echo-eval.example.com`。云端使用 HTTP 时输入可从笔记本登录的 SSH 目标，例如 `root@ECS公网IP`，再输入云端 Web 端口，按回车使用默认的 `8780`。脚本使用 Windows OpenSSH 建立隧道。首次连接时核对服务器指纹，SSH 可能提示输入服务器密码或密钥口令。
+1. 连接地址填写和浏览器相同的完整地址，例如 `http://ECS公网IP:8780`。此前配置过 SSH 或 HTTPS 时，先运行 `.\start-agent.cmd -Configure` 切换到 HTTP 地址。
 2. 输入「系统配置 → 现场 Agent」中的 Agent 标识和令牌。标识默认 `s50-site`。令牌加密保存在当前 Windows 账户下，脚本自动创建 Python 虚拟环境并安装缺失依赖。
 3. 保留脚本窗口，在云端「环境检查」确认 Agent 和 S50 在线。按 `Ctrl+C` 停止。以后双击即可沿用配置。更换云端地址、端口或令牌时运行 `.\start-agent.cmd -Configure`。
 
@@ -139,7 +138,7 @@ curl -fsS -u admin https://echo-eval.example.com/api/ping
 
 | 现象 | 检查 |
 | --- | --- |
-| 云端有任务，一直显示排队 | 检查现场 Agent 和 S50 连接、443、证书、Agent ID 与令牌。另一个活动任务也会让新任务继续排队。 |
+| 云端有任务，一直显示排队 | 检查 Agent 配置的云端地址、ECS 入方向规则、Agent ID 与令牌，以及 S50 的 ADB 连接。另一个活动任务也会让新任务继续排队。 |
 | `401` 或浏览器提交返回 `403` | Agent 的 Bearer 和网页 Basic 凭据是两套。确认代理保留认证头，`ECHO_EVAL_PUBLIC_ORIGIN` 与浏览器地址一致。 |
 | 大录屏上传 `409` 或 `413` | 对照 Next 日志是否有 `Request body exceeded`，确认实际运行版本、代理请求体限制和应用文件上限。大于 256 MiB 的单件证据保留在现场，详情会标记。 |
 | 模型 `400`、`413`、`502` 或 `504` | 查请求体限制、Base URL、模型是否支持图片、密钥、云主机出网和代理超时。模型代理应用侧约 125 秒截止，并限制单次请求为 24 MiB。 |
@@ -163,4 +162,4 @@ tar -tzf "$backup" >/dev/null
 
 在 Windows 隔离环境用升级后的生产构建验证了 Basic 登录、任务领取和 Agent Bearer 鉴权。12 MiB 模拟模型请求、64 MiB 证据上传以及约 12.1 MiB 唤醒录音上传均成功，匿名控制台和 Agent API 返回 `401`。Agent、SecPerf、导出和应用清理相关的 15 个测试通过。
 
-实际服务器上的 HTTPS 入站、真实模型网关和现场 S50 需按第 5 节验收。
+实际服务器上的公网入站、真实模型网关和现场 S50 需按第 5 节验收。

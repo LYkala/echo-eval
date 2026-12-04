@@ -1,6 +1,6 @@
 # Echo Eval · S50 秒控测试平台
 
-在 Linux 云主机运行 `sh ./start-cloud.sh` 启动上云版。新部署默认使用 `admin / 123456` 登录，然后在「系统配置 → 现场 Agent」生成笔记本使用的令牌。Windows 笔记本双击 `start-agent.cmd` 启动现场 Agent。 [云端部署说明](docs/CLOUD_DEPLOYMENT.md)
+在 Linux 云主机运行 `./start-cloud.sh --public-http ECS公网IP` 启动上云版。浏览器和 Windows 现场 Agent 使用同一个地址 `http://ECS公网IP:8780`。新部署默认使用 `admin / 123456` 登录，然后在「系统配置 → 现场 Agent」生成令牌，在笔记本双击 `start-agent.cmd` 完成配置。 [云端部署说明](docs/CLOUD_DEPLOYMENT.md)
 
 Echo Eval 在 Windows 笔记本上运行，通过无线 ADB 连接 S50，批量评测语音助手的「可见即可说」功能。平台从 Excel 或 CSV 读取用例，执行预置条件，通过语音外放或 ADB 文字接口下发指令，再对录屏抽帧、评判执行结果并保留证据。
 
