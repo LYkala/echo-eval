@@ -7,18 +7,29 @@ umask 077
 
 public_mode=
 public_ip=
-if [ "$#" -gt 0 ]; then
-    if [ "$#" -ne 2 ] || [ -z "$2" ]; then
-        printf '%s\n' 'Usage: ./start-cloud.sh [--public-https PUBLIC_IPV4 | --public-http PUBLIC_IPV4]' >&2
-        exit 2
-    fi
-    case "$1" in
-        --public-https) public_mode=https ;;
-        --public-http) public_mode=http ;;
-        *) printf '%s\n' 'Unknown option. Use --public-https or --public-http.' >&2; exit 2 ;;
-    esac
-    public_ip=$2
-fi
+usage() {
+    printf '%s\n' 'Usage: ./start-cloud.sh [--local | --public-http PUBLIC_IPV4 | --public-https PUBLIC_IPV4]'
+}
+case "$#" in
+    0) ;;
+    1)
+        case "$1" in
+            --help|-h) usage; exit 0 ;;
+            --local) public_mode=local ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        ;;
+    2)
+        [ -n "$2" ] || { usage >&2; exit 2; }
+        case "$1" in
+            --public-http) public_mode=http ;;
+            --public-https) public_mode=https ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        public_ip=$2
+        ;;
+    *) usage >&2; exit 2 ;;
+esac
 
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
     printf '%s\n' 'Python 3.9 or newer is required. On Huawei Cloud EulerOS 2.0, install python3-pip.' >&2
@@ -62,7 +73,7 @@ fi
 
 if [ ! -f .env ]; then
     web_port=${ECHO_EVAL_WEB_PORT:-8780}
-    origin=${ECHO_EVAL_PUBLIC_ORIGIN:-http://127.0.0.1:$web_port}
+    origin=${ECHO_EVAL_PUBLIC_ORIGIN:-}
     if (
         set -C
         printf '%s\n' \
@@ -79,18 +90,13 @@ if [ ! -f .env ]; then
 fi
 
 launch_config=$(node --env-file=.env -e '
+    const { isIPv4 } = require("node:net");
     const port = process.env.ECHO_EVAL_WEB_PORT || "8780";
     const httpsIp = process.env.ECHO_EVAL_PUBLIC_HTTPS_IP || "";
     const httpIp = process.env.ECHO_EVAL_PUBLIC_HTTP_IP || "";
-    const mode = process.argv[1] || (httpsIp ? "https" : httpIp ? "http" : "");
-    const publicIp = process.argv[2] || (mode === "https" ? httpsIp : httpIp);
     if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
         console.error("ECHO_EVAL_WEB_PORT must be between 1 and 65535.");
         process.exit(1);
-    }
-    if (publicIp && !require("node:net").isIPv4(publicIp)) {
-        console.error("Use an IPv4 address for public HTTP or HTTPS.");
-        process.exit(2);
     }
     const user = process.env.ECHO_EVAL_WEB_USER || "";
     const password = process.env.ECHO_EVAL_WEB_PASSWORD || "";
@@ -99,6 +105,40 @@ launch_config=$(node --env-file=.env -e '
         console.error("Set admin / 123456 or a custom account with a password of at least 16 characters in .env.");
         process.exit(1);
     }
+    const localOnly = process.env.ECHO_EVAL_CLOUD_LOCAL === "1";
+    let mode = process.argv[1] || (localOnly ? "local" : httpsIp ? "https" : httpIp ? "http" : "");
+    let publicIp = process.argv[2] || (mode === "https" ? httpsIp : mode === "http" ? httpIp : "");
+    if (mode && mode !== "local" && !isIPv4(publicIp)) {
+        console.error("Use an IPv4 address for public HTTP or HTTPS.");
+        process.exit(2);
+    }
+    const origin = process.env.ECHO_EVAL_PUBLIC_ORIGIN || "";
+    const defaultOrigin = !origin || /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/i.test(origin);
+    let directOriginIp = "";
+    if (!mode && !defaultOrigin) {
+        try {
+            const saved = new URL(origin);
+            if (saved.protocol === "http:" && isIPv4(saved.hostname) && Number(saved.port || 80) === Number(port)) {
+                directOriginIp = saved.hostname;
+            }
+        } catch { /* Leave an explicitly configured origin for the local listener. */ }
+    }
+    if (!mode && (defaultOrigin || directOriginIp)) {
+        try {
+            const metadataIp = require("node:child_process").execFileSync("curl", [
+                "-q", "--noproxy", "*", "--fail", "--silent", "--max-time", "2", "--max-filesize", "64",
+                "http://169.254.169.254/latest/meta-data/public-ipv4"
+            ], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+            if (isIPv4(metadataIp) && (!directOriginIp || directOriginIp === metadataIp)) {
+                mode = "http";
+                publicIp = metadataIp;
+            }
+        } catch { /* Explicit configuration can be used when metadata is disabled. */ }
+        if (!mode) {
+            console.error("Public IPv4 not detected for direct access. Listening locally. To enable direct public HTTP, set ECHO_EVAL_PUBLIC_HTTP_IP in .env.");
+        }
+    }
+    if (!mode) mode = "local";
     process.stdout.write(`${mode}:${Number(port)}:${publicIp}`);
 ' -- "$public_mode" "$public_ip")
 public_mode=${launch_config%%:*}

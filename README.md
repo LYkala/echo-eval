@@ -1,6 +1,6 @@
 # Echo Eval · S50 秒控测试平台
 
-在 Linux 云主机运行 `./start-cloud.sh --public-http ECS公网IP` 启动上云版。浏览器访问 `http://ECS公网IP:8780`，Windows 现场 Agent 使用 `ws://ECS公网IP:8780`。在云端「设备管理」登记笔记本并生成令牌，再在笔记本双击 `EchoEvalAgent.exe` 打开图形界面。Agent 上线后可在云端查看它上报的 S50 IP，并在「开始测试」选择执行设备。 [云端部署说明](docs/CLOUD_DEPLOYMENT.md)
+在 Linux 云主机的项目目录运行 `./start-cloud.sh` 启动上云版。脚本优先读取已有配置，未配置公网地址时会尝试读取 ECS 的弹性公网 IP。公网 HTTP 默认使用 `8780`，脚本会打印浏览器和 Windows 现场 Agent 的连接地址。在云端「设备管理」登记笔记本并生成令牌，再在笔记本双击 `EchoEvalAgent.exe` 打开图形界面。Agent 上线后可在云端查看它上报的 S50 IP，并在「开始测试」选择执行设备。 [云端部署说明](docs/CLOUD_DEPLOYMENT.md)
 
 Echo Eval 在 Windows 笔记本上运行，通过无线 ADB 连接 S50，批量评测语音助手的「可见即可说」功能。平台从 Excel 或 CSV 读取用例，执行预置条件，通过语音外放或 ADB 文字接口下发指令，再对录屏抽帧、评判执行结果并保留证据。
 

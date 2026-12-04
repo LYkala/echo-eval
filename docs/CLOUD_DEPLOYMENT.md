@@ -23,13 +23,13 @@
 
 ## 3. 启动云端
 
-在 ECS 安全组入方向为访问电脑的公网出口 IP 放行 TCP `8780`。停止已有的 Echo Eval 云端进程，然后在云主机的项目根目录运行启动脚本，将 `ECS公网IP` 替换为服务器的公网 IPv4。
+在 ECS 安全组入方向为访问电脑的公网出口 IP 放行 TCP `8780`。停止已有的 Echo Eval 云端进程，然后在云主机的项目根目录运行启动脚本。
 
 ```bash
-./start-cloud.sh --public-http ECS公网IP
+./start-cloud.sh
 ```
 
-浏览器使用 `http://ECS公网IP:8780`，Agent 使用 `ws://ECS公网IP:8780`。该方式会明文传输凭据和评测证据，安全组应限制访问来源。首次运行会生成 `.env`、安装项目依赖并构建前端。新部署默认使用 `admin / 123456` 登录。已有 `.env` 的部署使用文件里的账号。
+未保存公网模式时，脚本可读取华为云 ECS 的弹性公网 IP，启动公网 HTTP，并打印浏览器地址 `http://ECS公网IP:8780` 和 Agent 地址 `ws://ECS公网IP:8780`。首次运行会生成 `.env`、安装项目依赖并构建前端。新部署默认使用 `admin / 123456` 登录。已有 `.env` 的部署沿用其中的账号和端口。公网 HTTP 会明文传输凭据和评测证据，安全组应限制访问来源。 [华为云 ECS 元数据](https://support.huaweicloud.com/intl/en-us/usermanual-ecs/ecs_03_0166.html)
 
 登录后进入「设备管理」，给每台笔记本登记独立的设备标识和名称。将生成的令牌复制到对应笔记本。Agent 在线并确认 S50 的 ADB 连接后会上报 S50 IP。已保存的旧版 Agent 标识和令牌会作为现有设备迁入。更换令牌后，在对应笔记本重新配置并启动 Agent。
 
@@ -47,12 +47,12 @@ curl -fsS -u admin http://127.0.0.1:8780/api/ping
 ```bash
 umask 077
 mkdir -p artifacts
-nohup ./start-cloud.sh --public-http ECS公网IP > artifacts/cloud-console.log 2>&1 </dev/null &
+nohup ./start-cloud.sh > artifacts/cloud-console.log 2>&1 </dev/null &
 ```
 
 ### 保存 HTTP 启动配置
 
-在云服务器项目根目录的 `.env` 中设置以下选项，将 `ECS公网IP` 替换为云服务器的公网 IPv4。此前保存过 HTTPS 模式时，清空 `ECHO_EVAL_PUBLIC_HTTPS_IP`。
+如果脚本无法获取公网地址，可在云服务器项目根目录的 `.env` 中保存以下选项。将 `ECS公网IP` 替换为实际地址。此前保存过 HTTPS 模式时，清空 `ECHO_EVAL_PUBLIC_HTTPS_IP`。
 
 ```dotenv
 ECHO_EVAL_WEB_PORT=8780
@@ -66,7 +66,7 @@ ECHO_EVAL_PUBLIC_HTTPS_IP=
 ./start-cloud.sh
 ```
 
-脚本读取 `.env`，监听 `0.0.0.0:8780` 并自动将浏览器来源设为 `http://ECS公网IP:8780`。命令行模式优先于保存的配置。清空公网 HTTP 和 HTTPS 地址后重启，恢复本机监听。
+脚本读取 `.env`，监听 `0.0.0.0:8780` 并自动将浏览器来源设为 `http://ECS公网IP:8780`。也可用 `./start-cloud.sh --public-http ECS公网IP` 指定本次的地址。只需本机监听时，运行 `./start-cloud.sh --local`，或把 `ECHO_EVAL_CLOUD_LOCAL=1` 保存到 `.env`。
 
 ### 通过公网 IP 使用 HTTPS
 
@@ -78,7 +78,7 @@ ECHO_EVAL_PUBLIC_HTTPS_IP=
 
 脚本会同时启动 Echo Eval 和 Caddy。Web 服务监听 `127.0.0.1:8780`（可由 `ECHO_EVAL_WEB_PORT` 修改），Caddy 签发并自动续期证书。脚本优先使用兼容的系统 Caddy，或在 Linux x86_64、aarch64 上下载并校验官方版本。证书状态保存在项目的 `.runtime/caddy-data` 下。启用该模式需要能够监听 `80` 和 `443`。如果已有反向代理占用端口，可在现有代理中添加站点。 [Caddy 官方下载及校验值](https://github.com/caddyserver/caddy/releases/expanded_assets/v2.11.9) · [Caddy ACME 配置](https://caddyserver.com/docs/caddyfile/directives/tls)
 
-长期使用时，在 `.env` 加入下面一行，以后只运行 `./start-cloud.sh`。同时配置了公网 HTTP 和 HTTPS 地址时，无参数启动优先使用 HTTPS。命令行参数可覆盖本次启动模式和地址。
+长期使用时，在 `.env` 加入下面一行，以后只运行 `./start-cloud.sh`。无参数时，先使用保存的本机模式，再检查 HTTPS 和 HTTP 公网地址，最后尝试自动获取公网 IP。命令行参数可覆盖本次启动模式和地址。
 
 ```dotenv
 ECHO_EVAL_PUBLIC_HTTPS_IP=ECS公网IP
