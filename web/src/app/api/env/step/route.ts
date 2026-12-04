@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { ENV_STEP_ORDER, type EnvStepId } from "@/lib/env-check";
-import { spawnSync } from "child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import fs from "fs";
 import path from "path";
 import { repoRoot } from "@/lib/paths";
@@ -53,24 +53,29 @@ export async function GET(req: Request) {
   const args = [script, "--quick", "--step", step];
   console.log(`[echo-eval][env/step] spawn: ${pythonBin()} ${args.join(" ")} timeout=${timeoutMs}ms`);
 
-  const proc = spawnSync(pythonBin(), args, {
-    encoding: "utf-8",
-    cwd: root,
-    env: pythonChildEnv(),
-    timeout: timeoutMs,
-    windowsHide: true,
+  const proc = await new Promise<{ error: ExecFileException | null; stdout: string; stderr: string }>((resolve) => {
+    execFile(pythonBin(), args, {
+      encoding: "utf-8",
+      cwd: root,
+      env: pythonChildEnv(),
+      timeout: timeoutMs,
+      signal: req.signal,
+      windowsHide: true,
+    }, (error, stdout, stderr) => resolve({ error, stdout, stderr }));
   });
+  if (req.signal.aborted) return new Response(null, { status: 499 });
 
   console.log(
-    `[echo-eval][env/step] spawn done status=${proc.status} signal=${proc.signal} error=${proc.error || ""} elapsed=${Date.now() - t0}ms`
+    `[echo-eval][env/step] spawn done status=${proc.error?.code ?? 0} signal=${proc.error?.signal || ""} error=${proc.error?.message || ""} elapsed=${Date.now() - t0}ms`
   );
   if (proc.stdout) console.log(`[echo-eval][env/step] stdout: ${proc.stdout.trim().slice(0, 500)}`);
   if (proc.stderr) console.log(`[echo-eval][env/step] stderr: ${proc.stderr.trim().slice(0, 500)}`);
 
-  if (proc.error) {
-    const err = proc.error as NodeJS.ErrnoException;
+  // A failed check can exit nonzero after emitting a valid result.
+  if (proc.error && typeof proc.error.code !== "number") {
+    const err = proc.error;
     const detail =
-      err.code === "ETIMEDOUT"
+      err.killed && err.signal === "SIGTERM"
         ? `检查超时（>${timeoutMs / 1000}s）`
         : `${err.message}. 请确认已安装 Python，且可执行: ${pythonBin()} ${script}`;
     console.log(`[echo-eval][env/step] <<< spawn error: ${detail}`);
@@ -92,7 +97,7 @@ export async function GET(req: Request) {
   if (!stdout) {
     const detail =
       stderr ||
-      `python 无输出 (exit=${proc.status}). 命令: ${pythonBin()} ${script} --quick --step ${step}`;
+      `python 无输出 (exit=${proc.error?.code ?? 0}). 命令: ${pythonBin()} ${script} --quick --step ${step}`;
     console.log(`[echo-eval][env/step] <<< empty stdout: ${detail}`);
     return NextResponse.json({
       step,

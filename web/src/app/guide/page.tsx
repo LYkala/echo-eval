@@ -80,7 +80,7 @@ export default function GuidePage() {
               <li className="space-y-1 py-4 pl-1.5">
                 <h3 className="font-semibold">连接 S50</h3>
                 <p>让电脑和 S50 接入同一局域网，在 S50 开启无线 ADB，并在弹出授权提示时允许调试。</p>
-                <p>在「系统配置 → 设备与评测 → S50 设备连接」填写设备 IP 和 ADB 端口。填写设备序列号时会优先使用它。保存后运行「环境检查」，确认设备可连接，FFmpeg 和所选录屏工具可用。</p>
+                <p>在「系统配置 → 设备与评测 → S50 设备连接」填写设备 IP 和 ADB 端口。填写设备序列号时会优先使用它。保存后到「环境检查」点击「开始检查」，确认设备连接、FFmpeg 和所选录屏工具可用。</p>
                 <p><PageLink href="/system-config">打开系统配置</PageLink></p>
               </li>
               <li className="space-y-1 pt-4 pl-1.5">

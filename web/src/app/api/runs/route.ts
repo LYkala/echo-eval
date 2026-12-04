@@ -1,17 +1,31 @@
 import { NextResponse } from "next/server";
 import { BUILTIN_DATASET_ID, BUILTIN_V012_ID, getDataset } from "@/lib/datasets";
-import { createAndStartJob, ensureDemoJob, listJobs, listJobSummaries, readJob } from "@/lib/jobs";
+import { createAndStartJob, ensureDemoJob, listJobs, listJobSummaries, readActiveRunJob, readJob } from "@/lib/jobs";
 import { runEnvCheck } from "@/lib/env-check";
+import { readJobsMediaBytes } from "@/lib/job-media";
 import { readJobPathLatency, type JobPathLatency } from "@/lib/job-path-latency";
+import { readJobsPathSuccess } from "@/lib/job-path-success";
 import { readRunParamDefaults, sanitizeOverrides, type RunParamOverrides } from "@/lib/run-params";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
+  const params = new URL(req.url).searchParams;
+  const view = params.get("view");
+  if (view === "active") {
+    return NextResponse.json({ job: readActiveRunJob(params.get("id") || undefined) });
+  }
   ensureDemoJob();
-  const view = new URL(req.url).searchParams.get("view");
   if (view === "summary") return NextResponse.json({ items: listJobSummaries() });
+  if (view === "media-bytes") {
+    const { data, status } = await readJobsMediaBytes(listJobs({ includeMetrics: false }));
+    return NextResponse.json(data, { status });
+  }
+  if (view === "utterance-success" || view === "path-success") {
+    const { data, status } = await readJobsPathSuccess(listJobs({ includeMetrics: false }));
+    return NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
+  }
   if (view === "path-latency") {
     const jobs = listJobs({ includeMetrics: false });
     const entries: Array<[string, JobPathLatency]> = [];

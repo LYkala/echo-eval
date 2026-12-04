@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Activity, AudioLines, CircleCheck, Database, Download, FileSpreadsheet, ListChecks, Play, RefreshCw, SlidersHorizontal, Terminal, Trash2, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -254,7 +255,6 @@ const TTS_VOICE_FALLBACK: TtsVoiceOption[] = [
   { id: "zh-CN-YunxiaNeural", label: "云夏（男·可爱）", gender: "Male" },
 ];
 
-const ACTIVE_JOB_KEY = "echo_eval_active_job";
 const ACTIVE_CAL_KEY = "echo_eval_active_calibrate";
 
 type StepRow = {
@@ -286,6 +286,7 @@ export type ConsoleSection = "env" | "datasets" | "tts" | "calibrate" | "run";
 const DATASET_ID_KEY = "echo_eval_dataset_id";
 
 export function ConsoleClient({ section }: { section: ConsoleSection }) {
+  const router = useRouter();
   const [mounted, setMounted] = useState(false);
   // Seed a line so SSR/HTML is not stuck on “（暂无日志）”; effects append more.
   const [logs, setLogs] = useState<string[]>([
@@ -294,7 +295,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   const [env, setEnv] = useState<EnvResult | null>(null);
   const [steps, setSteps] = useState<StepRow[]>(blankSteps);
   const [envChecking, setEnvChecking] = useState(false);
-  const [envProgress, setEnvProgress] = useState("脚本加载后将自动检查");
+  const [envProgress, setEnvProgress] = useState("点击开始检查，逐项确认运行环境");
   const [envError, setEnvError] = useState("");
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [datasetId, setDatasetId] = useState(() => {
@@ -326,6 +327,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [active, setActive] = useState<Job | null>(null);
+  const activeJobId = active?.id;
   const [calJob, setCalJob] = useState<CalibrateJob | null>(null);
   const [coverage, setCoverage] = useState<CoverageReport | null>(null);
   const [coverageWarn, setCoverageWarn] = useState("");
@@ -338,6 +340,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     portHint?: number;
   } | null>(null);
   const runIdRef = useRef(0);
+  const envCheckRef = useRef<AbortController | null>(null);
   const autoStarted = useRef(false);
   const datasetFileInput = useRef<HTMLInputElement>(null);
 
@@ -748,6 +751,10 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   }
 
   const refreshEnv = useCallback(async () => {
+    envCheckRef.current?.abort();
+    const check = new AbortController();
+    envCheckRef.current = check;
+    const { signal } = check;
     const runId = ++runIdRef.current;
     pushLog(`环境检查开始 runId=${runId}`);
     setEnvChecking(true);
@@ -762,8 +769,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     try {
       try {
         pushLog("GET /api/ping …");
-        const pingRes = await fetch("/api/ping", { cache: "no-store" });
+        const pingRes = await fetch("/api/ping", { cache: "no-store", signal });
         const pingText = await pingRes.text();
+        if (signal.aborted) return;
         pushLog(`ping HTTP ${pingRes.status}: ${pingText.slice(0, 220)}`);
         if (!pingRes.ok) throw new Error(`ping 失败 HTTP ${pingRes.status}`);
         try {
@@ -785,7 +793,8 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           /* ignore parse */
         }
       } catch (e) {
-        const message = `无法连接本机 API: ${String(e)}。请确认 Git Bash 里 npm run dev 仍在运行，并用 http://127.0.0.1:59371 打开（不要用 file://）。`;
+        if (signal.aborted) return;
+        const message = `无法连接本机 API: ${String(e)}。请检查 start.cmd 的启动终端，并打开 http://127.0.0.1:59371。`;
         pushLog(message);
         setEnvError(message);
         setEnvProgress("API 不通，已停止");
@@ -793,13 +802,8 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         return;
       }
 
-      if (runId !== runIdRef.current) return;
-
       for (let i = 0; i < STEP_DEFS.length; i++) {
-        if (runId !== runIdRef.current) {
-          pushLog(`runId=${runId} 被更新的检查取代，退出`);
-          return;
-        }
+        if (signal.aborted) return;
         const def = STEP_DEFS[i];
         setEnvProgress(`(${i + 1}/${STEP_DEFS.length}) 正在检查：${def.label}`);
         setSteps((prev) =>
@@ -808,7 +812,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         pushLog(`GET /api/env/step?step=${def.id} …`);
 
         const ac = new AbortController();
-        const timer = window.setTimeout(() => ac.abort(), 20000);
+        const abortStep = () => ac.abort();
+        signal.addEventListener("abort", abortStep, { once: true });
+        const timer = window.setTimeout(abortStep, 20000);
         let item: EnvItem;
         try {
           const res = await fetch(`/api/env/step?step=${encodeURIComponent(def.id)}`, {
@@ -816,6 +822,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
             signal: ac.signal,
           });
           const text = await res.text();
+          if (signal.aborted) return;
           pushLog(`step=${def.id} HTTP ${res.status}: ${text.slice(0, 220)}`);
           let data: { item?: EnvItem; serial?: string; error?: string } = {};
           try {
@@ -842,22 +849,23 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
             if (data.serial) serial = data.serial;
           }
         } catch (e) {
+          if (signal.aborted) return;
           const aborted = (e as { name?: string }).name === "AbortError";
           item = {
             key: def.id,
             label: def.label,
             ok: false,
             detail: aborted
-              ? "本步超时（20s）。请看 Git Bash 里 npm run dev 日志是否卡在 python/adb。"
+              ? "本步超时（20s）。请查看当前服务终端的 Python 或 ADB 日志。"
               : `请求失败: ${String(e)}`,
             required: !["audio", "tts", "vl", "mos"].includes(def.id),
           };
           pushLog(`step=${def.id} EXCEPTION ${item.detail}`);
         } finally {
           window.clearTimeout(timer);
+          signal.removeEventListener("abort", abortStep);
         }
 
-        if (runId !== runIdRef.current) return;
         items.push(item);
         setSteps((prev) =>
           prev.map((s) =>
@@ -871,7 +879,6 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         );
       }
 
-      if (runId !== runIdRef.current) return;
       const requiredFail = items.filter((it) => it.required && !it.ok);
       const result: EnvResult = {
         ok: requiredFail.length === 0,
@@ -884,7 +891,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       setEnvProgress(result.ok ? "全部完成：环境就绪" : "全部完成：环境未就绪（可用演示任务）");
       pushLog(`环境检查结束 ok=${result.ok}`);
     } catch (e) {
-      if (runId !== runIdRef.current) return;
+      if (signal.aborted) return;
       const message = String(e);
       pushLog(`环境检查中断 ${message}`);
       setEnvError(message);
@@ -898,50 +905,30 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         error: message,
       });
     } finally {
-      if (runId === runIdRef.current) setEnvChecking(false);
+      if (envCheckRef.current === check) {
+        envCheckRef.current = null;
+        setEnvChecking(false);
+      }
     }
   }, [pushLog]);
 
   useEffect(() => {
     setMounted(true);
     pushLog("浏览器脚本已加载（hydration OK）");
-    // Expose a manual hook for F12 debugging when clicks seem dead.
-    try {
-      (window as unknown as { __echoEvalRefreshEnv?: () => void }).__echoEvalRefreshEnv = () => {
-        pushLog("F12 手动触发 refreshEnv");
-        void refreshEnv();
-      };
-    } catch {
-      /* ignore */
-    }
-  }, [pushLog, refreshEnv]);
+  }, [pushLog]);
+
+  useEffect(() => {
+    if (section !== "env") return;
+    return () => envCheckRef.current?.abort();
+  }, [section]);
 
   useEffect(() => {
     if (!mounted || autoStarted.current) return;
     autoStarted.current = true;
-    if (section === "env") void refreshEnv();
-    void refreshDatasets();
+    if (section !== "env") void refreshDatasets();
     if (section === "run" || section === "tts" || section === "calibrate") void refreshParamDefaults();
     if (section === "tts") void loadTtsVoices();
     if (section === "tts" || section === "run") void refreshTtsLibrary();
-    // Restore jobs on the pages that show their progress.
-    const saved = section === "run" ? sessionStorage.getItem(ACTIVE_JOB_KEY) : null;
-    if (saved) {
-      void (async () => {
-        try {
-          const res = await fetch(`/api/runs/${saved}`, { cache: "no-store" });
-          if (!res.ok) {
-            sessionStorage.removeItem(ACTIVE_JOB_KEY);
-            return;
-          }
-          const job = (await res.json()) as Job;
-          setActive(job);
-          pushLog(`恢复任务视图 ${job.id} ${job.completed ? "已完成" : `status=${job.status}`}`);
-        } catch (e) {
-          pushLog(`恢复任务失败 ${String(e)}`);
-        }
-      })();
-    }
     const savedCal = section === "calibrate" ? sessionStorage.getItem(ACTIVE_CAL_KEY) : null;
     if (savedCal) {
       void (async () => {
@@ -959,21 +946,38 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         }
       })();
     }
-  }, [mounted, section, refreshEnv, refreshDatasets, refreshParamDefaults, loadTtsVoices, refreshTtsLibrary, pushLog]);
+  }, [mounted, section, refreshDatasets, refreshParamDefaults, loadTtsVoices, refreshTtsLibrary, pushLog]);
 
   useEffect(() => {
-    if (section !== "run" || !active || !["queued", "running"].includes(active.status)) return;
-    const t = setInterval(async () => {
-      const res = await fetch(`/api/runs/${active.id}`, { cache: "no-store" });
-      if (!res.ok) return;
-      const job = (await res.json()) as Job;
-      setActive(job);
-      if (!["queued", "running"].includes(job.status)) {
-        sessionStorage.setItem(ACTIVE_JOB_KEY, job.id);
+    if (section !== "run") return;
+    const controller = new AbortController();
+    const url = "/api/runs?view=active" + (activeJobId ? `&id=${encodeURIComponent(activeJobId)}` : "");
+    let timer: number | undefined;
+
+    async function refreshActiveJob() {
+      try {
+        const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const { job } = (await response.json()) as { job: Job | null };
+        if (!controller.signal.aborted) {
+          setActive((current) => activeJobId === current?.id ? job : current);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) pushLog(`读取进行中的任务失败 ${String(error)}`);
+      } finally {
+        if (activeJobId && !controller.signal.aborted) {
+          timer = window.setTimeout(refreshActiveJob, 1000);
+        }
       }
-    }, 1000);
-    return () => clearInterval(t);
-  }, [active, section]);
+    }
+
+    if (activeJobId) timer = window.setTimeout(refreshActiveJob, 1000);
+    else void refreshActiveJob();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [activeJobId, pushLog, section]);
 
   useEffect(() => {
     if (section !== "calibrate" || !calJob || !["queued", "running"].includes(calJob.status)) return;
@@ -1211,8 +1215,11 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       });
       const data = (await res.json()) as Job;
       if (!res.ok) throw new Error((data as { error?: string }).error || "启动失败");
+      if (data.demo) {
+        router.push(`/runs/${encodeURIComponent(data.id)}`);
+        return;
+      }
       setActive(data);
-      sessionStorage.setItem(ACTIVE_JOB_KEY, data.id);
       setMsg(
         data.note ||
           `任务已启动：${data.id}。语音由本机进程播放，切换页面不会中断；请留在本页或「任务」页查看进度。`
@@ -1286,8 +1293,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           </span>
           {hostPing.hostRole === "cloud_agent" ? (
             <p className="mt-1 text-xs">
-              你打开的不是 Windows 本机控制台。请在本机 Git Bash 执行{" "}
-              <code>cd web &amp;&amp; npm run dev</code>，浏览器只用{" "}
+              请在 Windows 本机运行 <code>start.cmd</code>，然后打开{" "}
               <code>http://127.0.0.1:59371</code>（不要点 Cursor 云端端口预览）。
             </p>
           ) : null}
@@ -1308,10 +1314,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="flex flex-wrap items-center gap-2">
-                <Button type="button" disabled={envChecking} onClick={() => { pushLog("用户点击「重新检查」"); void refreshEnv(); }}>
-                  <RefreshCw className="size-4" aria-hidden="true" />{envChecking ? "检查中…" : "重新检查"}
+                <Button type="button" disabled={envChecking} onClick={() => void refreshEnv()}>
+                  <RefreshCw className="size-4" aria-hidden="true" />{envChecking ? "检查中…" : env || envError ? "重新检查" : "开始检查"}
                 </Button>
-                <Button type="button" variant="outline" onClick={() => { pushLog("用户点击「强制检查」"); void refreshEnv(); }}>强制检查</Button>
               </div>
               {envError ? <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">{envError}</p> : null}
               <ul className="divide-y rounded-lg border">
@@ -2169,13 +2174,15 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
             {!active ? (
               <div className="space-y-3 rounded-lg border border-dashed bg-muted/30 px-5 py-10 text-center">
                 <span className="mx-auto grid size-11 place-items-center rounded-xl bg-card text-primary shadow-sm" aria-hidden="true"><ListChecks className="size-5" /></span>
-                <p className="text-sm font-semibold">尚无任务</p>
-                <p className="text-sm text-muted-foreground">启动测试后可在这里查看设备进度和判分结果。</p>
+                <p className="text-sm font-semibold">暂无进行中的任务</p>
+                <p className="text-sm text-muted-foreground">历史结果可在任务管理中查看。</p>
               </div>
             ) : (
               <>
                 {runRunning && !active.demo ? (
-                  <RunTaskControls job={active} phase={active.progress?.phase} disabled={busy} onUpdate={setActive} />
+                  <RunTaskControls job={active} phase={active.progress?.phase} disabled={busy} onUpdate={(job) => {
+                    setActive(job.status === "queued" || job.status === "running" ? job : null);
+                  }} />
                 ) : null}
                 {active.progress ? (
                   <div className="space-y-4 rounded-lg border bg-accent/40 px-4 py-4">

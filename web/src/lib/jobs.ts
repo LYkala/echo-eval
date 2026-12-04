@@ -743,12 +743,23 @@ export function listJobSummaries() {
 
 export type JobSummary = ReturnType<typeof listJobSummaries>[number];
 
-export function hasActiveRunJob(): boolean {
+function findActiveRunJob(): JobMeta | null {
   for (const job of storedRunJobs()) {
     reconcileStaleRunningJob(job);
-    if (job.status === "queued" || job.status === "running") return true;
+    if (job.status === "queued" || job.status === "running") return job;
   }
-  return false;
+  return null;
+}
+
+export function hasActiveRunJob(): boolean {
+  return findActiveRunJob() !== null;
+}
+
+export function readActiveRunJob(id?: string): JobMeta | null {
+  const job = id ? readStoredRunJob(id) : findActiveRunJob();
+  if (!job || (job.status !== "queued" && job.status !== "running")) return null;
+  const current = hydrateJob(job, true);
+  return current.status === "queued" || current.status === "running" ? current : null;
 }
 
 function newJobId(): string {

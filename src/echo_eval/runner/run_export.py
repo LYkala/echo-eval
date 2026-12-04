@@ -46,9 +46,12 @@ def _case_evidence(run_dir: str, artifacts_root: Path) -> dict[str, dict]:
     }
 
 
-def _step_judgments(case: EvalCase, evaluation: dict) -> tuple[dict[int, list[dict]], dict]:
+def step_judgments(
+    case: EvalCase, evaluation: dict, *, keep_partial_rows: set[int] | None = None,
+) -> tuple[dict[int, list[dict]], dict]:
     """Use explicit round IDs when unambiguous, then the judged expectation text."""
-    records = [entry for entry in evaluation.get("result_parsed") or [] if isinstance(entry, dict)]
+    parsed = evaluation.get("result_parsed")
+    records = [entry for entry in parsed if isinstance(entry, dict)] if isinstance(parsed, list) else []
     overall = next((item for item in records if item.get("final_result") is not None), {})
     items = [item for item in records if item.get("final_result") is None and item.get("result")]
     round_counts = Counter(round_.round_index for round_ in case.rounds)
@@ -94,7 +97,8 @@ def _step_judgments(case: EvalCase, evaluation: dict) -> tuple[dict[int, list[di
         unmatched.clear()
     for source_row in unmatched:
         # Avoid marking a row passed based on only part of its expectations.
-        by_row.pop(source_row, None)
+        if keep_partial_rows is None or source_row not in keep_partial_rows:
+            by_row.pop(source_row, None)
     return by_row, overall
 
 
@@ -205,7 +209,7 @@ def _result_rows(source: Path, cases: list[dict], artifacts_root: Path) -> dict[
         evidence = _case_evidence(result.get("run_dir") or "", artifacts_root)
         meta = evidence.get("run_meta") or {}
         evaluation = evidence.get("evaluation") or meta.get("evaluation") or {}
-        judgments, overall = _step_judgments(case, evaluation)
+        judgments, overall = step_judgments(case, evaluation)
         measures = _round_latencies(
             case, evidence.get("timeline") or {}, evidence.get("latency_summary") or meta.get("latency") or {},
         )

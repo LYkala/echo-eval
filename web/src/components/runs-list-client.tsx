@@ -8,19 +8,29 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { RunStatusBadge } from "@/components/run-task-controls";
 import type { JobPathLatency } from "@/lib/job-path-latency";
+import type { JobPathSuccess } from "@/lib/job-path-success";
 import type { JobSummary } from "@/lib/jobs";
 
 const pathMetrics = [
-  { key: "fast", label: "快路径平均时延", dot: "bg-emerald-500" },
-  { key: "medium", label: "中路径平均时延", dot: "bg-yellow-500" },
-  { key: "slow", label: "慢路径平均时延", dot: "bg-orange-500" },
+  { key: "fast", label: "快路径", dot: "bg-emerald-500" },
+  { key: "medium", label: "中路径", dot: "bg-yellow-500" },
+  { key: "slow", label: "慢路径", dot: "bg-orange-500" },
 ] as const;
 
 const successRateFormat = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
 const successRateMethod = "通过用例数 ÷（通过 + 失败 + 错误用例数）";
+const utteranceSuccessMethod = "已获得逐句评判或已记录执行错误的语料中，通过语料的比例。人工标注优先。";
+const pathSuccessMethod = `按语料分类统计。${utteranceSuccessMethod}`;
 const pathLatencyMethod = "按数据集中的语料分类汇总。每句时延为终点减起点，仅统计有有效时延的语料。";
 
 type PathLatencyState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathLatency> };
+type PathSuccessState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathSuccess> };
+type MediaBytesState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, number | null> };
+
+function formatMediaGb(bytes: number) {
+  if (bytes > 0 && bytes < 1_000_000) return "<0.001 GB";
+  return `${(bytes / 1_000_000_000).toFixed(3)} GB`;
+}
 
 function formatElapsedTime(startedAt?: string, finishedAt?: string) {
   if (!startedAt || !finishedAt) return null;
@@ -40,14 +50,21 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
   const [msg, setMsg] = useState("");
   const [pathLatency, setPathLatency] = useState<PathLatencyState>({ status: "loading" });
   const [latencyRefresh, setLatencyRefresh] = useState(0);
+  const [pathSuccess, setPathSuccess] = useState<PathSuccessState>({ status: "loading" });
+  const [successRefresh, setSuccessRefresh] = useState(0);
+  const [mediaBytes, setMediaBytes] = useState<MediaBytesState>({ status: "loading" });
+  const [mediaRefresh, setMediaRefresh] = useState(0);
   const operationsBusy = batchBusy || busyJob !== null;
   const hasJobs = jobs.length > 0;
+  const emptySuccess = pathSuccess.status === "loading" ? "…" : pathSuccess.status === "error" ? "待重试" : "—";
 
   const refresh = useCallback(async () => {
     const res = await fetch("/api/runs?view=summary", { cache: "no-store" });
     const data = (await res.json()) as { items?: JobSummary[] };
     setJobs(data.items || []);
     setLatencyRefresh((revision) => revision + 1);
+    setSuccessRefresh((revision) => revision + 1);
+    setMediaRefresh((revision) => revision + 1);
   }, []);
 
   useEffect(() => {
@@ -67,6 +84,45 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
     void load();
     return () => controller.abort();
   }, [hasJobs, latencyRefresh]);
+
+  useEffect(() => {
+    if (!hasJobs) return;
+    const controller = new AbortController();
+    setPathSuccess({ status: "loading" });
+    async function load() {
+      try {
+        const response = await fetch("/api/runs?view=utterance-success", { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = (await response.json()) as { items?: Record<string, JobPathSuccess> } | null;
+        if (!data?.items || Array.isArray(data.items) || Object.values(data.items).some((item) => !item?.overall)) {
+          throw new Error("语料成功率接口缺少整体统计");
+        }
+        if (!controller.signal.aborted) setPathSuccess({ status: "ready", items: data.items });
+      } catch {
+        if (!controller.signal.aborted) setPathSuccess({ status: "error" });
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [hasJobs, successRefresh]);
+
+  useEffect(() => {
+    if (!hasJobs) return;
+    const controller = new AbortController();
+    setMediaBytes({ status: "loading" });
+    async function load() {
+      try {
+        const response = await fetch("/api/runs?view=media-bytes", { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = (await response.json()) as { items: Record<string, number | null> };
+        if (!controller.signal.aborted) setMediaBytes({ status: "ready", items: data.items });
+      } catch {
+        if (!controller.signal.aborted) setMediaBytes({ status: "error" });
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [hasJobs, mediaRefresh]);
 
   async function purgeOne(jobId: string) {
     if (operationsBusy) return;
@@ -186,6 +242,18 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
           <Button type="button" size="sm" variant="outline" onClick={() => setLatencyRefresh((revision) => revision + 1)}>重试</Button>
         </div>
       ) : null}
+      {hasJobs && pathSuccess.status === "error" ? (
+        <div role="status" className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-4 py-2.5 text-sm text-muted-foreground sm:px-6">
+          语料成功率加载失败。
+          <Button type="button" size="sm" variant="outline" onClick={() => setSuccessRefresh((revision) => revision + 1)}>重试</Button>
+        </div>
+      ) : null}
+      {hasJobs && mediaBytes.status === "error" ? (
+        <div role="status" className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-4 py-2.5 text-sm text-muted-foreground sm:px-6">
+          媒体占用加载失败。
+          <Button type="button" size="sm" variant="outline" onClick={() => setMediaRefresh((revision) => revision + 1)}>重试</Button>
+        </div>
+      ) : null}
       {jobs.length === 0 ? <p className="px-6 py-10 text-center text-sm text-muted-foreground">暂无任务记录</p> : null}
       <ul className="divide-y">
         {jobs.map((j) => {
@@ -193,6 +261,9 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
           const deletable = !j.demo && ["passed", "failed", "error", "cancelled"].includes(j.status);
           const elapsedTime = formatElapsedTime(j.startedAt, j.finishedAt);
           const jobLatency = pathLatency.status === "ready" ? pathLatency.items[j.id] : undefined;
+          const jobSuccess = pathSuccess.status === "ready" ? pathSuccess.items[j.id] : undefined;
+          const overallSuccess = jobSuccess?.overall;
+          const jobMediaBytes = mediaBytes.status === "ready" ? mediaBytes.items[j.id] : undefined;
           return (
             <li
               key={j.id}
@@ -209,7 +280,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
                 <p className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   <span className="font-mono">{j.id}</span> · {j.backend}{j.demo ? " · 演示" : ""}{j.mediaPurged ? " · 媒体已清理" : ""}
                 </p>
-                <dl className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums" aria-label="任务执行时间（北京时间）">
+                <dl className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums" aria-label="任务执行时间（北京时间）和媒体占用">
                   <div className="flex items-baseline gap-1">
                     <dt className="text-muted-foreground">开始</dt>
                     <dd>{formatExecutionTime(j.startedAt)}</dd>
@@ -224,6 +295,12 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
                       <dd>{elapsedTime}</dd>
                     </div>
                   ) : null}
+                  <div className="flex items-baseline gap-1" title="当前留存的媒体大小，1 GB = 1,000,000,000 字节">
+                    <dt className="text-muted-foreground">媒体占用</dt>
+                    <dd className="font-semibold">
+                      {jobMediaBytes != null ? formatMediaGb(jobMediaBytes) : mediaBytes.status === "loading" ? "…" : "—"}
+                    </dd>
+                  </div>
                 </dl>
               </div>
               <div className="flex min-w-0 flex-wrap items-center gap-3 xl:justify-end">
@@ -263,30 +340,53 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
                 ) : null}
                 </div>
               </div>
-              <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border/70 text-sm tabular-nums sm:grid-cols-4 xl:col-span-2" aria-label="任务成功率与各路径平均时延">
-                <div className="min-w-0 bg-accent/60 px-3 py-2.5" title={successRateMethod}>
-                  <dt className="text-xs font-medium text-muted-foreground">GUI 成功率 <span className="sr-only">{successRateMethod}</span></dt>
-                  <dd className="mt-1 font-semibold text-primary">
+              <div
+                role="group"
+                aria-label="整体用例成功率、整体语料成功率、路径成功率和平均时延"
+                className="grid grid-cols-6 gap-px overflow-hidden rounded-lg border bg-border/70 text-sm tabular-nums xl:col-span-2 xl:grid-cols-5"
+              >
+                <dl className="col-span-3 min-w-0 bg-accent/60 px-3 py-2.5 xl:col-span-1" title={successRateMethod}>
+                  <dt className="text-xs font-medium text-muted-foreground">整体用例成功率 <span className="sr-only">{successRateMethod}</span></dt>
+                  <dd className="mt-1 flex flex-wrap items-baseline gap-x-2 font-semibold text-primary">
                     {j.successRate === null ? "—" : successRateFormat.format(j.successRate)}
-                    {j.scoredCount > 0 ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">{j.passed ?? 0}/{j.scoredCount} 条</span> : null}
+                    {j.scoredCount > 0 ? <span className="text-[11px] font-normal text-muted-foreground">{j.passed ?? 0}/{j.scoredCount} 条</span> : null}
                   </dd>
-                </div>
+                </dl>
+                <dl className="col-span-3 min-w-0 bg-accent/60 px-3 py-2.5 xl:col-span-1" title={utteranceSuccessMethod}>
+                  <dt className="text-xs font-medium text-muted-foreground">整体语料成功率 <span className="sr-only">{utteranceSuccessMethod}</span></dt>
+                  <dd className="mt-1 flex flex-wrap items-baseline gap-x-2 font-semibold text-primary">
+                    {overallSuccess?.count ? successRateFormat.format(overallSuccess.passed / overallSuccess.count) : emptySuccess}
+                    {overallSuccess?.count ? <span className="text-[11px] font-normal text-muted-foreground">{overallSuccess.passed}/{overallSuccess.count} 句</span> : null}
+                  </dd>
+                </dl>
                 {pathMetrics.map(({ key, label, dot }) => {
-                  const metric = jobLatency?.[key];
+                  const latency = jobLatency?.[key];
+                  const success = jobSuccess?.[key];
                   return (
-                    <div key={key} className="min-w-0 bg-card px-3 py-2.5" title={pathLatencyMethod}>
-                      <dt className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    <div key={key} className="col-span-2 min-w-0 bg-card px-3 py-2.5 xl:col-span-1">
+                      <h3 className="flex items-center gap-1.5 text-xs font-medium">
                         <span className={`size-1.5 shrink-0 rounded-full ${dot}`} aria-hidden="true" />{label}
-                        <span className="sr-only">{pathLatencyMethod}</span>
-                      </dt>
-                      <dd className="mt-1 font-semibold">
-                        {metric?.meanMs != null ? `${(metric.meanMs / 1000).toFixed(3)} 秒` : pathLatency.status === "loading" ? "…" : "—"}
-                        {metric?.count ? <span className="ml-2 text-[11px] font-normal text-muted-foreground">{metric.count} 句</span> : null}
-                      </dd>
+                      </h3>
+                      <dl className="mt-1 space-y-0.5">
+                        <div className="flex flex-wrap items-baseline justify-between gap-x-2" title={pathSuccessMethod}>
+                          <dt className="text-xs text-muted-foreground">成功率 <span className="sr-only">{pathSuccessMethod}</span></dt>
+                          <dd className="flex flex-wrap items-baseline gap-x-1.5 font-semibold">
+                            {success?.count ? successRateFormat.format(success.passed / success.count) : emptySuccess}
+                            {success?.count ? <span className="text-[11px] font-normal text-muted-foreground">{success.passed}/{success.count} 句</span> : null}
+                          </dd>
+                        </div>
+                        <div className="flex flex-wrap items-baseline justify-between gap-x-2" title={pathLatencyMethod}>
+                          <dt className="text-xs text-muted-foreground">平均时延 <span className="sr-only">{pathLatencyMethod}</span></dt>
+                          <dd className="flex flex-wrap items-baseline gap-x-1.5 font-semibold">
+                            {latency?.meanMs != null ? `${(latency.meanMs / 1000).toFixed(3)} 秒` : pathLatency.status === "loading" ? "…" : "—"}
+                            {latency?.count ? <span className="text-[11px] font-normal text-muted-foreground">{latency.count} 句</span> : null}
+                          </dd>
+                        </div>
+                      </dl>
                     </div>
                   );
                 })}
-              </dl>
+              </div>
             </li>
           );
         })}

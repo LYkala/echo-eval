@@ -10,6 +10,17 @@ const finished = new Set(["passed", "failed", "error", "cancelled"]);
 const captureName = /^\d{8}_\d{6}_[\p{L}\p{N}_.-]+$/u;
 const batchName = /^batch_\d{8}_\d{6}$/;
 
+export function recordedSummaryPaths(current: string | undefined, log: string): string[] {
+  const paths = new Set(current ? [current] : []);
+  for (const match of log.matchAll(/^summary_path:[ \t]+(.+)$/gm)) paths.add(match[1].trim());
+  return [...paths].filter((filename) => path.basename(filename) === "summary.json" && batchName.test(path.basename(path.dirname(filename))));
+}
+
+export function batchBelongsToJob(filename: string, current: string | undefined, dataset: string | undefined, jobDir: string): boolean {
+  return filename === current || (typeof dataset === "string" && dataset.length > 0 &&
+    path.relative(jobDir, path.dirname(path.resolve(dataset))) === "");
+}
+
 export class JobHistoryError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -40,24 +51,17 @@ function collectOutputs(root: string, directory: string, job: StoredJob): Set<st
   const outputs = new Set<string>();
   const progress = readJson<JobProgress>(path.join(directory, "progress.json")) ?? job.progress;
   const captures = [...(job.results ?? []), ...(progress?.cases ?? [])];
-  const summaries = new Set([job.summaryPath]);
   const log = path.join(directory, "run.log");
-  if (fs.lstatSync(log, { throwIfNoEntry: false })?.isFile()) {
-    for (const match of fs.readFileSync(log, "utf8").matchAll(/^summary_path:[ \t]+(.+)$/gm)) {
-      summaries.add(match[1].trim());
-    }
-  }
+  const logText = fs.lstatSync(log, { throwIfNoEntry: false })?.isFile() ? fs.readFileSync(log, "utf8") : "";
 
-  for (const filename of summaries) {
-    if (!filename || path.basename(filename) !== "summary.json") continue;
+  for (const filename of recordedSummaryPaths(job.summaryPath, logText)) {
     const batchDir = verifiedOutputDir(root, path.dirname(filename), batchName);
     if (!batchDir) continue;
     const summary = readJson<BatchSummary>(path.join(batchDir, "summary.json"));
     if (!summary) continue;
     // Old reruns are discoverable in run.log. Verify their dataset snapshot
     // belongs to this job before treating them as owned outputs.
-    const datasetDir = summary.excel ? path.dirname(path.resolve(summary.excel)) : "";
-    if (filename !== job.summaryPath && (!datasetDir || path.relative(directory, datasetDir) !== "")) continue;
+    if (!batchBelongsToJob(filename, job.summaryPath, summary.excel, directory)) continue;
     outputs.add(batchDir);
     captures.push(...(summary.results ?? []));
   }
