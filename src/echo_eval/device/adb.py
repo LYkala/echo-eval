@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Sequence
 
 SEC_CONTROL_TEST_RECEIVER = "com.huawei.aisf.voiceassistant/.runtime.SecControlTestReceiver"
+ADB_DEVICE_LIST_TIMEOUT = 3.0
+ADB_CONNECT_ATTEMPT_TIMEOUT = 5.0
+ADB_CONNECT_RETRY_INTERVAL = 0.4
 
 
 class AdbError(RuntimeError):
@@ -88,23 +91,42 @@ class AdbClient:
 
     def connect(self, timeout_sec: float = 15) -> DeviceState:
         hostport = self.serial
-        self.run(["connect", hostport], check=False, timeout=timeout_sec)
-        deadline = time.time() + timeout_sec
-        last = self.device_state()
-        while time.time() < deadline:
-            last = self.device_state()
-            if last and last.ok:
-                return last
-            time.sleep(0.4)
-            self.run(["connect", hostport], check=False, timeout=5)
+        deadline = time.monotonic() + timeout_sec
+        last = None
+        connect_detail = ""
+        probe_error = ""
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                result = self.run(["connect", hostport], check=False,
+                                  timeout=min(remaining, ADB_CONNECT_ATTEMPT_TIMEOUT))
+                connect_detail = (result.stderr or result.stdout or "").strip()
+            except AdbError as error:
+                connect_detail = str(error)
+
+            # Always check the result of the final attempt, even at the deadline.
+            try:
+                last = self.device_state()
+            except AdbError as error:
+                probe_error = str(error)
+            else:
+                probe_error = ""
+                if last and last.ok:
+                    return last
+
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(remaining, ADB_CONNECT_RETRY_INTERVAL))
         detail = last.state if last else "missing"
-        raise AdbError(
-            f"无线连接未就绪: {hostport} 当前状态={detail}。"
-            "请确认设备与电脑同网、已开启无线调试，并在设备上允许调试。"
-        )
+        diagnostics = [f"无线连接未就绪: {hostport} 当前状态={detail}。"]
+        if connect_detail:
+            diagnostics.append(f"adb connect: {connect_detail}")
+        if probe_error:
+            diagnostics.append(f"adb devices: {probe_error}")
+        diagnostics.append("请确认设备与电脑同网、已开启无线调试，并在设备上允许调试。")
+        raise AdbError("\n".join(diagnostics))
 
     def devices(self) -> list[DeviceState]:
-        proc = self.run(["devices"], check=True)
+        proc = self.run(["devices"], check=True, timeout=ADB_DEVICE_LIST_TIMEOUT)
         out: list[DeviceState] = []
         for line in (proc.stdout or "").splitlines()[1:]:
             line = line.strip()

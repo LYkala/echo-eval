@@ -391,13 +391,13 @@ def check_device_status(config: Path, *, reconnect: bool = True) -> tuple[bool, 
         if reconnect:
             state = adb.device_state()
             if not state or not state.ok:
-                adb.connect(timeout_sec=settings.connect_timeout_sec)
-                state = adb.device_state()
+                state = adb.connect(timeout_sec=settings.connect_timeout_sec)
             serial = state.serial if state and state.ok else None
         else:
             result = adb.run(["-s", adb.serial, "get-state"], check=False, timeout=3)
             serial = adb.serial if result.returncode == 0 and result.stdout.strip() == "device" else None
     except (AdbError, OSError, ValueError) as error:
+        print(f"[echo-eval][adb] 检查失败：{error}", flush=True)
         return False, f"现场设备不可用 ({type(error).__name__})", None
     if not serial:
         return False, "S50 ADB 未连接", None

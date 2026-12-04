@@ -55,7 +55,18 @@ def test_agent_uses_only_confirmed_ip_literal_from_ready_adb_device(monkeypatch,
     assert cloud_agent.check_device(config) == (ok, detail)
 
 
-def test_agent_clears_address_when_adb_cannot_reconnect(monkeypatch):
+def test_agent_reports_the_ready_state_returned_by_adb_reconnect(monkeypatch):
+    probes = iter([None])
+    device_ip = "192.0.2.42"
+    adb = SimpleNamespace(device_state=lambda: next(probes),
+                          connect=lambda **_options: DeviceState(serial=f"{device_ip}:5555", state="device"))
+    monkeypatch.setattr(cloud_agent, "AdbClient", lambda *_args, **_options: adb)
+    config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
+
+    assert cloud_agent.check_device_status(config) == (True, "现场 S50 ADB 检查完成", device_ip)
+
+
+def test_agent_clears_address_and_logs_detail_when_adb_cannot_reconnect(monkeypatch, capsys):
     def failed_connect(**_options):
         raise AdbError("mock connection error")
 
@@ -65,6 +76,42 @@ def test_agent_clears_address_when_adb_cannot_reconnect(monkeypatch):
     config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
 
     assert cloud_agent.check_device_status(config) == (False, "现场设备不可用 (AdbError)", None)
+    assert "mock connection error" in capsys.readouterr().out
+
+
+def test_startup_adb_failure_recovers_in_same_session(tmp_path, monkeypatch):
+    origin = "ws://192.0.2.10:8780"
+    device_ip = "192.0.2.42"
+    statuses = iter([(False, "ADB 正在启动", None), (True, "已连接", device_ip)])
+    reports = []
+    now = 0.0
+
+    def post(_client, action, **payload):
+        assert action == "heartbeat"
+        reports.append(payload)
+        return {"ok": True}
+
+    def wait(_client, _revision, timeout):
+        nonlocal now
+        if len(reports) == 2:
+            raise KeyboardInterrupt
+        assert timeout == 3
+        now += timeout
+
+    monkeypatch.setattr(sys, "argv", ["cloud_agent", "--cloud", origin, "--work", str(tmp_path)])
+    monkeypatch.setenv("ECHO_EVAL_AGENT_TOKEN", "test-token-" + "0" * 32)
+    monkeypatch.setattr(cloud_agent, "check_device_status", lambda _path: next(statuses))
+    monkeypatch.setattr(cloud_agent.CloudClient, "state", lambda _client: (1, {"ready": False}))
+    monkeypatch.setattr(cloud_agent.CloudClient, "post", post)
+    monkeypatch.setattr(cloud_agent, "wait_for_change", wait)
+    monkeypatch.setattr(cloud_agent.time, "monotonic", lambda: now)
+
+    cloud_agent.main()
+
+    assert reports == [
+        {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None},
+        {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip},
+    ]
 
 
 def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkeypatch):

@@ -1,11 +1,13 @@
 from datetime import datetime, timezone
 from shlex import split
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from echo_eval.capture.screenrecord import _device_posix
+from echo_eval.device import adb as adb_module
 from echo_eval.device.adb import AdbClient, AdbError, _remote_arg
 
 
@@ -55,3 +57,69 @@ def test_send_text_reports_service_error_even_with_zero_exit_code(monkeypatch):
 
     with pytest.raises(AdbError, match="S50 文字接口调用失败"):
         adb.send_sec_control_text("滑动到播客")
+
+
+@pytest.fixture
+def adb_clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(adb_module.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(adb_module.time, "sleep", sleep)
+    return clock
+
+
+def test_connect_checks_ready_state_after_final_attempt(monkeypatch, adb_clock):
+    adb = AdbClient("192.0.2.42:5555", adb_path="adb")
+    calls = []
+    attempts = 0
+
+    def run(args, *, check, timeout):
+        nonlocal attempts
+        calls.append((args[0], check, timeout))
+        if args[0] == "connect":
+            assert args[1] == adb.serial
+            attempts += 1
+            if attempts == 2:
+                adb_clock.now += 0.7
+            return CompletedProcess(args, 0, "", "")
+        row = f"{adb.serial}\tdevice\n" if attempts == 2 else ""
+        return CompletedProcess(args, 0, "List of devices attached\n" + row, "")
+
+    monkeypatch.setattr(adb, "run", run)
+
+    assert adb.connect(timeout_sec=1).ok
+    assert adb_clock.now > 1
+    assert calls == [
+        ("connect", False, 1.0), ("devices", True, 3.0),
+        ("connect", False, pytest.approx(0.6)), ("devices", True, 3.0),
+    ]
+
+
+def test_connect_retries_transient_adb_failures(monkeypatch, adb_clock):
+    adb = AdbClient("192.0.2.42:5555", adb_path="adb")
+    run = Mock(side_effect=[
+        AdbError("ADB connect timed out"),
+        AdbError("ADB device list timed out"),
+        CompletedProcess([], 0, "connected", ""),
+        CompletedProcess([], 0, f"List of devices attached\n{adb.serial}\tdevice\n", ""),
+    ])
+    monkeypatch.setattr(adb, "run", run)
+
+    assert adb.connect(timeout_sec=15).serial == adb.serial
+    assert [call.kwargs["timeout"] for call in run.call_args_list] == [5.0, 3.0, 5.0, 3.0]
+
+
+def test_connect_preserves_last_connect_and_probe_errors(monkeypatch, adb_clock):
+    adb = AdbClient("192.0.2.42:5555", adb_path="adb")
+    run = Mock(side_effect=[CompletedProcess([], 1, "", "Connection refused"), AdbError("ADB daemon timed out")])
+    monkeypatch.setattr(adb, "run", run)
+
+    with pytest.raises(AdbError) as failure:
+        adb.connect(timeout_sec=0.1)
+
+    assert "当前状态=missing" in str(failure.value)
+    assert "adb connect: Connection refused" in str(failure.value)
+    assert "adb devices: ADB daemon timed out" in str(failure.value)
