@@ -2,12 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { Activity, AudioLines, CircleCheck, Database, Download, FileSpreadsheet, ListChecks, Play, RefreshCw, SlidersHorizontal, Terminal, Trash2, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { MetricsChips } from "@/components/case-metrics";
+import { PageHeading } from "@/components/page-heading";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import type { JobPauseState } from "@/lib/jobs";
@@ -176,6 +179,7 @@ type RunParams = {
   mos_input_device: string;
   wake_enabled: boolean;
   skip_launch_ads: boolean;
+  mute_after_case: boolean;
   use_text_interface: boolean;
   wake_text: string;
   wake_wait_sec: number;
@@ -232,6 +236,7 @@ const PARAM_FALLBACK: RunParams = {
   mos_input_device: "",
   wake_enabled: true,
   skip_launch_ads: false,
+  mute_after_case: false,
   use_text_interface: false,
   wake_text: "小翼管家",
   wake_wait_sec: 3,
@@ -250,7 +255,6 @@ const TTS_VOICE_FALLBACK: TtsVoiceOption[] = [
   { id: "zh-CN-YunxiaNeural", label: "云夏（男·可爱）", gender: "Male" },
 ];
 
-const ACTIVE_JOB_KEY = "echo_eval_active_job";
 const ACTIVE_CAL_KEY = "echo_eval_active_calibrate";
 
 type StepRow = {
@@ -281,7 +285,8 @@ export type ConsoleSection = "env" | "datasets" | "tts" | "calibrate" | "run";
 
 const DATASET_ID_KEY = "echo_eval_dataset_id";
 
-export function ConsoleClient({ section }: { section: ConsoleSection }) {
+export function ConsoleClient({ section, cloud = false }: { section: ConsoleSection; cloud?: boolean }) {
+  const router = useRouter();
   const [mounted, setMounted] = useState(false);
   // Seed a line so SSR/HTML is not stuck on “（暂无日志）”; effects append more.
   const [logs, setLogs] = useState<string[]>([
@@ -290,7 +295,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   const [env, setEnv] = useState<EnvResult | null>(null);
   const [steps, setSteps] = useState<StepRow[]>(blankSteps);
   const [envChecking, setEnvChecking] = useState(false);
-  const [envProgress, setEnvProgress] = useState("脚本加载后将自动检查");
+  const [envProgress, setEnvProgress] = useState("点击开始检查，逐项确认运行环境");
   const [envError, setEnvError] = useState("");
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [datasetId, setDatasetId] = useState(() => {
@@ -322,6 +327,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [active, setActive] = useState<Job | null>(null);
+  const activeJobId = active?.id;
   const [calJob, setCalJob] = useState<CalibrateJob | null>(null);
   const [coverage, setCoverage] = useState<CoverageReport | null>(null);
   const [coverageWarn, setCoverageWarn] = useState("");
@@ -334,7 +340,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     portHint?: number;
   } | null>(null);
   const runIdRef = useRef(0);
+  const envCheckRef = useRef<AbortController | null>(null);
   const autoStarted = useRef(false);
+  const datasetFileInput = useRef<HTMLInputElement>(null);
 
   const pushLog = useCallback((line: string) => {
     const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -397,6 +405,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       key === "mos_enabled" ||
       key === "asr_early_stop" ||
       key === "wake_enabled" ||
+      key === "mute_after_case" ||
       key === "use_text_interface" ||
       key === "tts_prefer_library"
     ) {
@@ -733,6 +742,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       | "asr_early_stop"
       | "wake_enabled"
       | "skip_launch_ads"
+      | "mute_after_case"
       | "use_text_interface"
       | "tts_prefer_library",
     value: boolean
@@ -741,6 +751,10 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   }
 
   const refreshEnv = useCallback(async () => {
+    envCheckRef.current?.abort();
+    const check = new AbortController();
+    envCheckRef.current = check;
+    const { signal } = check;
     const runId = ++runIdRef.current;
     pushLog(`环境检查开始 runId=${runId}`);
     setEnvChecking(true);
@@ -755,8 +769,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     try {
       try {
         pushLog("GET /api/ping …");
-        const pingRes = await fetch("/api/ping", { cache: "no-store" });
+        const pingRes = await fetch("/api/ping", { cache: "no-store", signal });
         const pingText = await pingRes.text();
+        if (signal.aborted) return;
         pushLog(`ping HTTP ${pingRes.status}: ${pingText.slice(0, 220)}`);
         if (!pingRes.ok) throw new Error(`ping 失败 HTTP ${pingRes.status}`);
         try {
@@ -778,7 +793,8 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           /* ignore parse */
         }
       } catch (e) {
-        const message = `无法连接控制台 API（${String(e)}），请确认服务已启动，并刷新当前页面。`;
+        if (signal.aborted) return;
+        const message = cloud ? `无法连接云端控制台 API：${String(e)}` : `无法连接本机 API: ${String(e)}。请检查 start.cmd 的启动终端，并打开 http://127.0.0.1:59372。`;
         pushLog(message);
         setEnvError(message);
         setEnvProgress("API 不通，已停止");
@@ -786,13 +802,8 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         return;
       }
 
-      if (runId !== runIdRef.current) return;
-
       for (let i = 0; i < STEP_DEFS.length; i++) {
-        if (runId !== runIdRef.current) {
-          pushLog(`runId=${runId} 被更新的检查取代，退出`);
-          return;
-        }
+        if (signal.aborted) return;
         const def = STEP_DEFS[i];
         setEnvProgress(`(${i + 1}/${STEP_DEFS.length}) 正在检查：${def.label}`);
         setSteps((prev) =>
@@ -801,7 +812,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         pushLog(`GET /api/env/step?step=${def.id} …`);
 
         const ac = new AbortController();
-        const timer = window.setTimeout(() => ac.abort(), 20000);
+        const abortStep = () => ac.abort();
+        signal.addEventListener("abort", abortStep, { once: true });
+        const timer = window.setTimeout(abortStep, 20000);
         let item: EnvItem;
         try {
           const res = await fetch(`/api/env/step?step=${encodeURIComponent(def.id)}`, {
@@ -809,6 +822,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
             signal: ac.signal,
           });
           const text = await res.text();
+          if (signal.aborted) return;
           pushLog(`step=${def.id} HTTP ${res.status}: ${text.slice(0, 220)}`);
           let data: { item?: EnvItem; serial?: string; error?: string } = {};
           try {
@@ -835,22 +849,23 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
             if (data.serial) serial = data.serial;
           }
         } catch (e) {
+          if (signal.aborted) return;
           const aborted = (e as { name?: string }).name === "AbortError";
           item = {
             key: def.id,
             label: def.label,
             ok: false,
             detail: aborted
-              ? "本步超时（20s）。请看 Git Bash 里 npm run dev 日志是否卡在 python/adb。"
+              ? "本步超时（20s）。请查看当前服务终端的 Python 或 ADB 日志。"
               : `请求失败: ${String(e)}`,
             required: !["audio", "tts", "vl", "mos"].includes(def.id),
           };
           pushLog(`step=${def.id} EXCEPTION ${item.detail}`);
         } finally {
           window.clearTimeout(timer);
+          signal.removeEventListener("abort", abortStep);
         }
 
-        if (runId !== runIdRef.current) return;
         items.push(item);
         setSteps((prev) =>
           prev.map((s) =>
@@ -864,7 +879,6 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         );
       }
 
-      if (runId !== runIdRef.current) return;
       const requiredFail = items.filter((it) => it.required && !it.ok);
       const result: EnvResult = {
         ok: requiredFail.length === 0,
@@ -877,7 +891,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       setEnvProgress(result.ok ? "全部完成：环境就绪" : "全部完成：环境未就绪（可用演示任务）");
       pushLog(`环境检查结束 ok=${result.ok}`);
     } catch (e) {
-      if (runId !== runIdRef.current) return;
+      if (signal.aborted) return;
       const message = String(e);
       pushLog(`环境检查中断 ${message}`);
       setEnvError(message);
@@ -891,51 +905,31 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         error: message,
       });
     } finally {
-      if (runId === runIdRef.current) setEnvChecking(false);
+      if (envCheckRef.current === check) {
+        envCheckRef.current = null;
+        setEnvChecking(false);
+      }
     }
-  }, [pushLog]);
+  }, [cloud, pushLog]);
 
   useEffect(() => {
     setMounted(true);
     pushLog("浏览器脚本已加载（hydration OK）");
-    // Expose a manual hook for F12 debugging when clicks seem dead.
-    try {
-      (window as unknown as { __echoEvalRefreshEnv?: () => void }).__echoEvalRefreshEnv = () => {
-        pushLog("F12 手动触发 refreshEnv");
-        void refreshEnv();
-      };
-    } catch {
-      /* ignore */
-    }
-  }, [pushLog, refreshEnv]);
+  }, [pushLog]);
+
+  useEffect(() => {
+    if (section !== "env") return;
+    return () => envCheckRef.current?.abort();
+  }, [section]);
 
   useEffect(() => {
     if (!mounted || autoStarted.current) return;
     autoStarted.current = true;
-    if (section === "env") void refreshEnv();
-    void refreshDatasets();
+    if (section !== "env") void refreshDatasets();
     if (section === "run" || section === "tts" || section === "calibrate") void refreshParamDefaults();
     if (section === "tts") void loadTtsVoices();
     if (section === "tts" || section === "run") void refreshTtsLibrary();
-    // Restore in-flight job after leaving/returning to this page.
-    const saved = sessionStorage.getItem(ACTIVE_JOB_KEY);
-    if (saved) {
-      void (async () => {
-        try {
-          const res = await fetch(`/api/runs/${saved}`, { cache: "no-store" });
-          if (!res.ok) {
-            sessionStorage.removeItem(ACTIVE_JOB_KEY);
-            return;
-          }
-          const job = (await res.json()) as Job;
-          setActive(job);
-          pushLog(`恢复任务视图 ${job.id} ${job.completed ? "已完成" : `status=${job.status}`}`);
-        } catch (e) {
-          pushLog(`恢复任务失败 ${String(e)}`);
-        }
-      })();
-    }
-    const savedCal = sessionStorage.getItem(ACTIVE_CAL_KEY);
+    const savedCal = section === "calibrate" ? sessionStorage.getItem(ACTIVE_CAL_KEY) : null;
     if (savedCal) {
       void (async () => {
         try {
@@ -952,24 +946,41 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         }
       })();
     }
-  }, [mounted, section, refreshEnv, refreshDatasets, refreshParamDefaults, loadTtsVoices, refreshTtsLibrary, pushLog]);
+  }, [mounted, section, refreshDatasets, refreshParamDefaults, loadTtsVoices, refreshTtsLibrary, pushLog]);
 
   useEffect(() => {
-    if (!active || !["queued", "running"].includes(active.status)) return;
-    const t = setInterval(async () => {
-      const res = await fetch(`/api/runs/${active.id}`, { cache: "no-store" });
-      if (!res.ok) return;
-      const job = (await res.json()) as Job;
-      setActive(job);
-      if (!["queued", "running"].includes(job.status)) {
-        sessionStorage.setItem(ACTIVE_JOB_KEY, job.id);
+    if (section !== "run") return;
+    const controller = new AbortController();
+    const url = "/api/runs?view=active" + (activeJobId ? `&id=${encodeURIComponent(activeJobId)}` : "");
+    let timer: number | undefined;
+
+    async function refreshActiveJob() {
+      try {
+        const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const { job } = (await response.json()) as { job: Job | null };
+        if (!controller.signal.aborted) {
+          setActive((current) => activeJobId === current?.id ? job : current);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) pushLog(`读取进行中的任务失败 ${String(error)}`);
+      } finally {
+        if (activeJobId && !controller.signal.aborted) {
+          timer = window.setTimeout(refreshActiveJob, 1000);
+        }
       }
-    }, 1000);
-    return () => clearInterval(t);
-  }, [active]);
+    }
+
+    if (activeJobId) timer = window.setTimeout(refreshActiveJob, 1000);
+    else void refreshActiveJob();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [activeJobId, pushLog, section]);
 
   useEffect(() => {
-    if (!calJob || !["queued", "running"].includes(calJob.status)) return;
+    if (section !== "calibrate" || !calJob || !["queued", "running"].includes(calJob.status)) return;
     const t = setInterval(async () => {
       const res = await fetch(`/api/precondition/calibrate/${calJob.id}`, { cache: "no-store" });
       if (!res.ok) return;
@@ -978,7 +989,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       sessionStorage.setItem(ACTIVE_CAL_KEY, job.id);
     }, 1000);
     return () => clearInterval(t);
-  }, [calJob]);
+  }, [calJob, section]);
 
   async function onUpload(file: File | null) {
     if (!file) return;
@@ -1043,9 +1054,10 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
 
   const datasetPicker = (
     <div className="space-y-2">
-      <Label>当前数据集</Label>
+      <Label htmlFor="console-dataset">当前数据集</Label>
       <select
-        className="flex h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+        id="console-dataset"
+        className="flex h-11 w-full rounded-md border border-input bg-card px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
         value={datasetId}
         disabled={busy}
         onChange={(e) => setDatasetId(e.target.value)}
@@ -1073,7 +1085,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
 
   const pageDesc =
     section === "env"
-      ? "检查当前控制台和 S50 的连接状态。"
+      ? cloud ? "检查现场 Agent 与 S50 的连接状态，以及云端评判服务。" : "检查本机 ADB / 设备 / FFmpeg / TTS / VL 等依赖。"
       : section === "datasets"
         ? "上传、选用、下载或删除 Excel/CSV 用例集。"
         : section === "tts"
@@ -1193,17 +1205,25 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 datasetId,
                 caseId: caseId || null,
                 backend: modelJudgeEnabled ? "vl" : "mock",
-                params: { ...changedRunParams(), mos_enabled: params.mos_enabled },
+                params: {
+                  ...changedRunParams(),
+                  mos_enabled: params.mos_enabled,
+                  mute_after_case: params.mute_after_case,
+                },
               }
         ),
       });
       const data = (await res.json()) as Job;
       if (!res.ok) throw new Error((data as { error?: string }).error || "启动失败");
+      if (data.demo) {
+        router.push(`/runs/${encodeURIComponent(data.id)}`);
+        return;
+      }
       setActive(data);
-      sessionStorage.setItem(ACTIVE_JOB_KEY, data.id);
       setMsg(
-        data.note ||
-          `任务已启动：${data.id}。语音由本机进程播放，切换页面不会中断；请留在本页或「任务」页查看进度。`
+        data.note || (cloud
+          ? `任务已启动：${data.id}。请在本页或「任务管理」查看进度。`
+          : `任务已启动：${data.id}。语音由本机进程播放，切换页面不会中断。`)
       );
     } catch (e) {
       setMsg(String(e));
@@ -1228,20 +1248,41 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
     return <Badge variant="secondary">{s}</Badge>;
   };
 
+  const pageIcon = { env: Activity, datasets: Database, tts: AudioLines, calibrate: SlidersHorizontal, run: Play }[section];
+
   return (
     <div className={cn({
-      "grid gap-6 lg:grid-cols-[1.1fr_0.9fr]": section === "run",
+      "grid items-start gap-6 xl:grid-cols-[minmax(0,1.32fr)_minmax(0,1fr)]": section === "run",
       "flex flex-1 flex-col gap-6": section === "datasets",
-      "mx-auto max-w-4xl space-y-6": section !== "run" && section !== "datasets",
+      "space-y-6": section !== "run" && section !== "datasets",
     })}>
-      <div className={section === "run" ? "lg:col-span-2 space-y-1" : "space-y-1"}>
-        <h1 className="text-xl font-semibold tracking-tight">{pageTitle}</h1>
-        <p className="text-sm text-muted-foreground">{pageDesc}</p>
+      <div className={section === "run" ? "space-y-3 xl:col-span-2" : undefined}>
+        <PageHeading
+          title={pageTitle}
+          description={pageDesc}
+          icon={pageIcon}
+          actions={section === "run" ? (
+            <>
+              <Button type="button" variant="outline" disabled={busy || runRunning} onClick={() => void startRun(true)}>
+                打开演示任务
+              </Button>
+              <Button
+                type="button"
+                disabled={busy || runRunning || calibrateRunning || needsAudioLibrary}
+                title={needsAudioLibrary ? "请先预合成语音库音色" : calibrateRunning ? "请先停止预置校准" : undefined}
+                onClick={() => void startRun(false)}
+              >
+                <Play aria-hidden="true" className="size-4" />{busy ? "处理中…" : "开始测试"}
+              </Button>
+            </>
+          ) : undefined}
+        />
+        {section === "run" && msg ? <p role="status" className="rounded-lg border bg-card px-3 py-2 text-sm text-muted-foreground">{msg}</p> : null}
       </div>
 
       {hostPing && (section === "env" || hostPing.hostRole === "cloud_agent") ? (
         <div
-          className={`lg:col-span-2 rounded-md border px-3 py-2 text-sm ${
+          className={`rounded-lg border px-4 py-3 text-sm [overflow-wrap:anywhere] xl:col-span-2 ${
             hostPing.hostRole === "cloud_agent"
               ? "border-rose-300 bg-rose-50 text-rose-950"
               : "border-emerald-300 bg-emerald-50 text-emerald-950"
@@ -1253,8 +1294,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           </span>
           {hostPing.hostRole === "cloud_agent" ? (
             <p className="mt-1 text-xs">
-              你打开的不是 Windows 本机控制台。请在本机 Git Bash 执行{" "}
-              <code>cd web &amp;&amp; npm run dev</code>，浏览器只用{" "}
+              请在 Windows 本机运行 <code>start.cmd</code>，然后打开{" "}
               <code>http://127.0.0.1:59372</code>（不要点 Cursor 云端端口预览）。
             </p>
           ) : null}
@@ -1262,210 +1302,156 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
       ) : null}
 
       {section === "env" ? (
-        <section className="animate-rise space-y-6">
-<Card>
-          <CardHeader>
-            <CardTitle className="text-xl font-semibold">环境检查</CardTitle>
-            <CardDescription>
-              点击后下方「调试日志」和 Git Bash 的 npm 窗口都会打印进度。请盯着 Bash 里以
-              <code className="mx-1">[echo-eval]</code>
-              开头的行。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  pushLog("用户点击「重新检查」");
-                  void refreshEnv();
-                }}
-                disabled={envChecking}
-              >
-                {envChecking ? "检查中…" : "重新检查"}
-              </Button>
-              <button
-                type="button"
-                className="h-10 rounded-md border px-3 text-sm"
-                onClick={() => {
-                  pushLog("用户点击「强制检查」(原生按钮)");
-                  void refreshEnv();
-                }}
-              >
-                强制检查
-              </button>
-              {envChecking ? (
-                <Badge variant="running">进行中</Badge>
-              ) : env ? (
-                env.ok ? (
-                  <Badge variant="pass">环境就绪</Badge>
-                ) : (
-                  <Badge variant="fail">未就绪</Badge>
-                )
-              ) : (
-                <Badge variant="secondary">等待开始</Badge>
-              )}
-            </div>
-
-            <div
-              className="rounded-md border px-3 py-2 text-sm"
-              style={{ background: "hsl(40 18% 94%)", borderColor: "hsl(40 14% 80%)" }}
-            >
-              <div className="font-medium">当前进度</div>
-              <div className={envChecking ? "animate-pulse-dot mt-1" : "mt-1"}>{envProgress}</div>
-              {envError ? <div className="mt-1 text-rose-700">{envError}</div> : null}
-            </div>
-
-            <div>
-              <div className="mb-1 text-sm font-medium">调试日志（页面 + Bash 同步）</div>
-              <pre
-                className="max-h-48 overflow-auto rounded-md border p-2 text-xs leading-5"
-                style={{ background: "#1e1e1e", color: "#d4d4d4" }}
-              >
-                {logs.length ? logs.join("\n") : "（暂无日志）"}
+        <section className="animate-rise grid items-start gap-6 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]" aria-label="环境检查结果">
+          <Card>
+            <CardHeader>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-2"><ListChecks aria-hidden="true" className="size-4 text-primary" />检查结果</CardTitle>
+                {envChecking ? <Badge variant="running">检查中</Badge>
+                  : env ? <Badge variant={env.ok ? "pass" : "fail"}>{env.ok ? "环境就绪" : "未就绪"}</Badge>
+                    : <Badge variant="secondary">等待开始</Badge>}
+              </div>
+              <CardDescription aria-live="polite">{envProgress}</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button type="button" disabled={envChecking} onClick={() => void refreshEnv()}>
+                  <RefreshCw className="size-4" aria-hidden="true" />{envChecking ? "检查中…" : env || envError ? "重新检查" : "开始检查"}
+                </Button>
+                {cloud ? <Button asChild variant="outline"><Link href="/agents">中转设备管理</Link></Button> : null}
+              </div>
+              {envError ? <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">{envError}</p> : null}
+              <ul className="divide-y rounded-lg border">
+                {steps.map((s) => (
+                  <li key={s.id} className="flex items-start justify-between gap-3 px-3.5 py-3 text-sm sm:px-4">
+                    <div className="min-w-0">
+                      <div className="font-semibold">{s.label}</div>
+                      {s.detail ? <p className="mt-1 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{s.detail}</p> : null}
+                    </div>
+                    <Badge variant={s.state === "ok" ? "pass" : s.state === "fail" ? "fail" : s.state === "running" ? "running" : "secondary"}>
+                      {s.state === "ok" ? "通过" : s.state === "fail" ? "失败" : s.state === "running" ? "检查中" : "等待"}
+                    </Badge>
+                  </li>
+                ))}
+              </ul>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2"><Terminal aria-hidden="true" className="size-4 text-primary" />调试日志</CardTitle>
+              <CardDescription>{cloud ? "显示控制台的环境检查请求与返回。" : <>与启动终端的 <code>[echo-eval]</code> 日志同步。</>}</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <pre className="max-h-96 min-h-44 overflow-auto whitespace-pre-wrap rounded-lg bg-sidebar p-4 text-xs leading-6 text-sidebar-foreground [overflow-wrap:anywhere]">
+                {logs.length ? logs.join("\n") : "暂无日志"}
               </pre>
-            </div>
-
-            <ul className="space-y-2">
-              {steps.map((s) => (
-                <li
-                  key={s.id}
-                  className="flex items-start justify-between gap-3 border-b border-border/60 py-2 text-sm last:border-0"
-                >
-                  <div className="min-w-0">
-                    <div className="font-medium">{s.label}</div>
-                    {s.detail ? (
-                      <div className="break-all text-xs text-muted-foreground">{s.detail}</div>
-                    ) : null}
-                  </div>
-                  <span
-                    className="shrink-0 font-medium"
-                    style={{
-                      color:
-                        s.state === "ok"
-                          ? "#047857"
-                          : s.state === "fail"
-                            ? "#be123c"
-                            : s.state === "running"
-                              ? "#92400e"
-                              : "#6b7280",
-                    }}
-                  >
-                    {s.state === "ok"
-                      ? "OK"
-                      : s.state === "fail"
-                        ? "失败"
-                        : s.state === "running"
-                          ? "检查中"
-                          : "等待"}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
+            </CardContent>
+          </Card>
         </section>
       ) : null}
 
       {section === "datasets" ? (
-        <section className="animate-rise flex flex-1 flex-col">
-        <Card className="flex flex-1 flex-col">
-          <CardHeader>
-            <CardTitle className="text-xl font-semibold">数据集</CardTitle>
-            <CardDescription>上传 TestApp 风格 Excel/CSV，选用后供预合成、校准与开测共用。</CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-1 flex-col gap-4">
-
-            <div className="space-y-2">
-              <Label htmlFor="file">上传数据集</Label>
-              <Input
-                id="file"
+        <section className="animate-rise flex flex-1 flex-col gap-5">
+          <Card className="border-primary/15 bg-gradient-to-br from-card to-accent/55">
+            <div className="flex flex-wrap items-center justify-between gap-4 p-5 sm:p-6">
+              <div className="flex min-w-0 items-start gap-3 sm:items-center">
+                <span className="grid size-11 shrink-0 place-items-center rounded-xl border border-primary/15 bg-primary/10 text-primary" aria-hidden="true">
+                  <Upload className="size-5" />
+                </span>
+                <div className="min-w-0">
+                  <CardTitle>上传数据集</CardTitle>
+                  <CardDescription id="dataset-file-formats" className="mt-1">支持 XLSX、XLSM、CSV，选中文件后自动上传。</CardDescription>
+                </div>
+              </div>
+              <input
+                ref={datasetFileInput}
                 type="file"
                 accept=".csv,.xlsx,.xlsm"
+                hidden
                 disabled={busy}
-                onChange={(e) => void onUpload(e.target.files?.[0] || null)}
+                onChange={({ currentTarget }) => {
+                  const file = currentTarget.files?.[0] ?? null;
+                  currentTarget.value = "";
+                  void onUpload(file);
+                }}
               />
+              <Button type="button" aria-describedby="dataset-file-formats" disabled={busy} onClick={() => datasetFileInput.current?.click()}>
+                <Upload className="size-4" aria-hidden="true" />选择文件
+              </Button>
             </div>
-            <div className="flex flex-1 flex-col gap-2">
-              <Label>选用数据集</Label>
-              <ul className="flex-1 divide-y rounded-md border border-input bg-background">
-                {datasets.length === 0 ? (
-                  <li className="px-3 py-4 text-sm text-muted-foreground">暂无数据集，请先上传</li>
-                ) : (
-                  datasets.map((d) => {
-                    const selected = datasetId === d.id;
-                    return (
-                      <li
-                        key={d.id}
-                        className={`flex flex-wrap items-center gap-2 px-3 py-2.5 sm:flex-nowrap ${
-                          selected ? "bg-secondary/80" : "hover:bg-secondary/40"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          className="min-w-0 flex-1 text-left"
-                          disabled={busy}
-                          onClick={() => setDatasetId(d.id)}
-                        >
-                          <div className="truncate text-sm font-medium">
-                            {selected ? "● " : "○ "}
-                            {d.name}
-                            {d.builtin ? (
-                              <span className="ml-1 text-xs font-normal text-muted-foreground">内置</span>
-                            ) : null}
-                          </div>
-                          <div className="mt-0.5 text-xs text-muted-foreground">
-                            上传 {formatUploadAt(d.uploadedAt)}
-                            {d.size ? ` · ${formatSize(d.size)}` : ""}
-                          </div>
-                        </button>
-                        <div className="flex shrink-0 gap-1.5">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => downloadDataset(d)}
-                          >
-                            下载
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="destructive"
-                            size="sm"
-                            disabled={busy || !!d.builtin}
-                            title={d.builtin ? "内置样例不可删除" : "删除"}
-                            onClick={() => void deleteDataset(d)}
-                          >
-                            删除
-                          </Button>
-                        </div>
-                      </li>
-                    );
-                  })
-                )}
-              </ul>
-            </div>
-            {msg && section === "datasets" ? <p className="text-sm text-muted-foreground">{msg}</p> : null}
-          </CardContent>
-        </Card>
+            {msg ? <p role="status" className="border-t border-primary/15 px-5 py-3 text-sm text-muted-foreground [overflow-wrap:anywhere]">{msg}</p> : null}
+          </Card>
+          <Card className="flex flex-1 flex-col overflow-hidden">
+            <CardHeader className="flex-row flex-wrap items-start justify-between gap-2">
+              <div>
+                <CardTitle>数据集列表</CardTitle>
+                <CardDescription className="mt-1">选中的数据集供预合成、校准和开测使用。</CardDescription>
+              </div>
+              <Badge variant="secondary">{datasets.length} 个数据集</Badge>
+            </CardHeader>
+            {datasets.length ? (
+              <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1fr)_9.5rem_5rem_9rem] gap-4 border-y bg-muted/55 px-5 py-2.5 text-xs font-semibold text-muted-foreground lg:grid">
+                <span>名称</span><span>上传时间</span><span>大小</span><span className="text-right">操作</span>
+              </div>
+            ) : null}
+            <ul className="flex-1 divide-y divide-border/75" aria-label="数据集列表">
+              {datasets.length ? datasets.map((d) => {
+                const selected = datasetId === d.id;
+                return (
+                  <li key={d.id} className={cn(
+                    "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 px-4 py-3 sm:px-5 lg:grid-cols-[minmax(0,1fr)_9.5rem_5rem_9rem] lg:gap-x-4",
+                    selected ? "bg-accent/65" : "hover:bg-muted/35"
+                  )}>
+                    <button type="button" aria-pressed={selected} disabled={busy} onClick={() => setDatasetId(d.id)}
+                      className="flex min-w-0 items-center gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                      <span className={cn("hidden size-9 shrink-0 place-items-center rounded-lg sm:grid", selected ? "bg-primary/15 text-primary" : "bg-secondary text-muted-foreground")}>
+                        <FileSpreadsheet aria-hidden="true" className="size-4" />
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-semibold" title={d.name}>{d.name}</span>
+                        <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                          {selected ? <span className="inline-flex items-center gap-1 font-medium text-primary"><CircleCheck className="size-3.5" aria-hidden="true" />已选用</span> : null}
+                          {d.builtin ? <span>内置</span> : null}
+                          <span className="tabular-nums lg:hidden">{formatUploadAt(d.uploadedAt)}{d.size ? ` · ${formatSize(d.size)}` : ""}</span>
+                        </span>
+                      </span>
+                    </button>
+                    <span className="hidden text-xs tabular-nums text-muted-foreground lg:block">{formatUploadAt(d.uploadedAt)}</span>
+                    <span className="hidden text-xs tabular-nums text-muted-foreground lg:block">{d.size ? formatSize(d.size) : "—"}</span>
+                    <div className="flex justify-end gap-1">
+                      <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => downloadDataset(d)}
+                        aria-label={`下载 ${d.name}`} className="h-8 px-2 sm:px-2.5">
+                        <Download className="size-3.5" aria-hidden="true" /><span className="hidden sm:inline">下载</span>
+                      </Button>
+                      <Button type="button" variant="ghost" size="sm" disabled={busy || !!d.builtin} onClick={() => void deleteDataset(d)}
+                        aria-label={`删除 ${d.name}`} title={d.builtin ? "内置样例不可删除" : "删除"}
+                        className="h-8 px-2 text-destructive hover:bg-rose-50 hover:text-destructive sm:px-2.5">
+                        <Trash2 className="size-3.5" aria-hidden="true" /><span className="hidden sm:inline">删除</span>
+                      </Button>
+                    </div>
+                  </li>
+                );
+              }) : (
+                <li className="grid min-h-40 place-items-center border-t px-5 py-6 text-sm text-muted-foreground">暂无数据集，请先上传。</li>
+              )}
+            </ul>
+          </Card>
         </section>
       ) : null}
 
       {section === "tts" ? (
-        <section className="animate-rise space-y-6">
+        <section className="animate-rise grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
           <Card>
             <CardHeader>
-              <CardTitle className="text-xl font-semibold">预合成语音</CardTitle>
-              <CardDescription>与开测音色独立；写入 assets/tts_library，开测时可优先读库。</CardDescription>
+              <CardTitle>合成设置</CardTitle>
+              <CardDescription>为当前数据集生成语音，开测时可直接读取语音库。</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               {datasetPicker}
               <div className="space-y-2 border-t border-border/60 pt-3">
-                <p className="text-sm font-medium">预合成音色（语音库）</p>
+                <p className="text-sm font-semibold">预合成音色</p>
                 <p className="text-xs text-muted-foreground">
-                  与开测音色独立。预合成 / 自定义写入只看这里的后端与音色，不会改开测参数。
+                  数据集语料和自定义文本都按这里选择的后端与音色合成。
                 </p>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
@@ -1528,8 +1514,30 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                     ? `（缺文件 ${ttsLibrary.missing_files}）`
                     : ""}
                 </p>
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <Button type="button" disabled={ttsLibraryBusy || !datasetId} onClick={() => void prebuildTtsLibrary(false)}>
+                    <AudioLines className="size-4" aria-hidden="true" />{ttsLibraryBusy ? "处理中…" : "补充缺失"}
+                  </Button>
+                  <Button type="button" variant="outline" disabled={ttsLibraryBusy || !datasetId} onClick={() => void prebuildTtsLibrary(true)}>
+                    强制全部重合成
+                  </Button>
+                </div>
+                <p className="text-xs leading-relaxed text-muted-foreground">「补充缺失」会重建缺失或失败的音频。唤醒录音在「唤醒语音管理」维护。</p>
+              </div>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-2"><Database className="size-4 text-primary" aria-hidden="true" />语音库</CardTitle>
+                <Button type="button" size="sm" variant="outline" disabled={ttsLibraryBusy} onClick={() => void refreshTtsLibrary()}>
+                  <RefreshCw className="size-3.5" aria-hidden="true" />刷新状态
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4">
                 {libraryVoices.length ? (
-                  <div className="overflow-hidden rounded-md border border-border">
+                  <div className="overflow-x-auto rounded-lg border">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-secondary/50 text-muted-foreground">
                         <tr>
@@ -1543,7 +1551,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                         {libraryVoices.map((v) => (
                           <tr key={v.profile} className="border-t border-border/70">
                             <td className="px-3 py-2 font-medium">{v.label}</td>
-                            <td className="px-3 py-2 text-muted-foreground">{v.profile}</td>
+                            <td className="px-3 py-2 text-muted-foreground [overflow-wrap:anywhere]">{v.profile}</td>
                             <td className="px-3 py-2">{v.count}</td>
                             <td className="px-3 py-2">
                               <button
@@ -1568,42 +1576,11 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                     </table>
                   </div>
                 ) : (
-                  <p className="rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-                    库中尚无音色。选择上方后端/音色后点「预合成当前数据集」。
+                  <p className="rounded-lg border border-dashed bg-muted/30 px-4 py-7 text-center text-sm text-muted-foreground">
+                    库中尚无音色。选择数据集和音色后，点击「补充缺失」开始生成。
                   </p>
                 )}
-                <p className="text-xs text-muted-foreground">
-                  预合成覆盖正式语料。唤醒录音在「唤醒语音管理」维护。「补充缺失」会重建失败或缺失的音频。
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    disabled={ttsLibraryBusy || !datasetId}
-                    onClick={() => void prebuildTtsLibrary(false)}
-                  >
-                    {ttsLibraryBusy
-                      ? "处理中…"
-                      : `补充缺失（${libBackend === "edge" ? libVoice : "SAPI"}）`}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={ttsLibraryBusy || !datasetId}
-                    onClick={() => void prebuildTtsLibrary(true)}
-                  >
-                    强制全部重合成
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    disabled={ttsLibraryBusy}
-                    onClick={() => void refreshTtsLibrary()}
-                  >
-                    刷新状态
-                  </Button>
-                </div>
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                <div className="flex flex-col gap-2 border-t pt-4 sm:flex-row sm:items-end">
                   <div className="min-w-0 flex-1 space-y-1">
                     <Label className="text-xs text-muted-foreground">自定义文本（数据集外）</Label>
                     <Input
@@ -1628,17 +1605,16 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 {ttsLibrary?.error ? (
                   <p className="text-xs text-rose-700">{ttsLibrary.error}</p>
                 ) : null}
-              </div>
             </CardContent>
           </Card>
         </section>
       ) : null}
 
       {section === "calibrate" ? (
-        <section className="animate-rise space-y-6">
+        <section className="animate-rise grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
           <Card>
             <CardHeader>
-              <CardTitle className="text-xl font-semibold">预置校准</CardTitle>
+              <CardTitle>校准设置</CardTitle>
               <CardDescription>
                 正式开测前独立校准预置条件（截屏+VL→ADB）。与「开始测试」互斥占用设备。
               </CardDescription>
@@ -1748,9 +1724,24 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                   停止校准
                 </Button>
               ) : null}
-              {calJob ? statusBadge(calJob.status) : null}
             </div>
-
+            {msg ? <p role="status" className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{msg}</p> : null}
+            {coverageWarn ? <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">{coverageWarn}</p> : null}
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-2"><ListChecks className="size-4 text-primary" aria-hidden="true" />校准结果</CardTitle>
+                {calJob ? statusBadge(calJob.status) : null}
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4">
+            {!calJob && !coverage?.cases?.length ? (
+              <div className="rounded-lg border border-dashed bg-muted/30 px-4 py-9 text-center text-sm leading-relaxed text-muted-foreground">
+                查看覆盖情况或开始校准，结果会显示在这里。
+              </div>
+            ) : null}
             {calJob ? (
               <div className="space-y-3 rounded-md border border-border/80 bg-secondary/40 px-3 py-3">
                 <div className="text-sm font-medium">
@@ -1785,8 +1776,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 <div>
                   <div className="mb-1 text-xs font-medium text-muted-foreground">校准日志（尾部）</div>
                   <pre
-                    className="max-h-48 overflow-auto rounded-md border p-2 text-xs leading-5"
-                    style={{ background: "#1e1e1e", color: "#d4d4d4" }}
+                    className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-sidebar p-3 text-xs leading-5 text-sidebar-foreground [overflow-wrap:anywhere]"
                   >
                     {calJob.logTail || "（等待日志…）"}
                   </pre>
@@ -1826,7 +1816,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         <section className="animate-rise space-y-6" style={{ animationDelay: "60ms" }}>
           <Card>
             <CardHeader>
-              <CardTitle className="text-xl font-semibold">测试参数</CardTitle>
+              <CardTitle className="flex items-center gap-2"><SlidersHorizontal className="size-4 text-primary" aria-hidden="true" />测试参数</CardTitle>
               <CardDescription>扬声器请朝向设备麦克风。参数只影响本次任务。</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -1841,7 +1831,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                   placeholder="留空跑全部；也可填单个编号"
                 />
               </div>
-              <div className="space-y-1.5 self-end rounded-md border border-border px-3 py-2">
+              <div className="space-y-1.5 self-end rounded-lg border border-primary/15 bg-accent/40 px-3 py-2.5">
                 <label className="flex items-center gap-2 text-sm font-medium">
                   <input
                     type="checkbox"
@@ -1859,7 +1849,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
               </div>
             </div>
 
-            <div className="space-y-1 rounded-lg border border-border/70 bg-secondary/30 px-3 py-3">
+            <div className="space-y-1 rounded-lg border bg-muted/40 px-4 py-3">
               <label className="flex items-center gap-2 text-sm font-medium">
                 <input
                   type="checkbox"
@@ -1875,9 +1865,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
               )}
             </div>
 
-            <div className="space-y-3 rounded-lg border border-border/70 bg-secondary/30 px-3 py-3">
+            <div className="space-y-4 rounded-lg border bg-muted/40 px-4 py-4">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <p className="text-sm font-medium">本次节奏</p>
+                <p className="text-sm font-semibold">本次节奏</p>
                 <button
                   type="button"
                   className="text-xs text-muted-foreground underline-offset-2 hover:underline"
@@ -1886,10 +1876,10 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                   恢复配置默认
                 </button>
               </div>
-              <p className="text-xs text-muted-foreground">
-                默认来自 {paramSource}，只影响本次任务，不会改写配置文件。
+              <p className="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                默认来自 {paramSource}，调整仅用于本次任务。
               </p>
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid gap-3 sm:grid-cols-2 2xl:grid-cols-4">
                 <div className="space-y-1.5">
                   <Label htmlFor="p-wait" className="text-xs text-muted-foreground">
                     句间等待默认（秒）
@@ -1946,10 +1936,18 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                   />
                 </div>
               </div>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={params.mute_after_case}
+                  onChange={(e) => setBoolParam("mute_after_case", e.target.checked)}
+                />
+                每条用例结束后将音量设为 0
+              </label>
             </div>
 
-            <div className="space-y-3 rounded-lg border border-border/70 bg-secondary/30 px-3 py-3">
-              <p className="text-sm font-medium">评判项（本次任务）</p>
+            <div className="space-y-4 rounded-lg border bg-muted/40 px-4 py-4">
+              <p className="text-sm font-semibold">评判项（本次任务）</p>
               {!params.use_text_interface && (
                 <p className="text-xs text-muted-foreground">
                   现场播放真实录音唤醒，再播报正式语料。ASR 默认离线抽帧，MOS 默认从录屏取音频。
@@ -2157,35 +2155,15 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                 {coverageWarn}
               </p>
             ) : null}
-            <div className="flex flex-wrap gap-3">
-              <Button
-                type="button"
-                disabled={busy || runRunning || calibrateRunning || needsAudioLibrary}
-                title={
-                  needsAudioLibrary
-                    ? "请先预合成语音库音色"
-                    : calibrateRunning
-                      ? "请先停止预置校准"
-                      : undefined
-                }
-                onClick={() => void startRun(false)}
-              >
-                {busy ? "处理中…" : "开始测试"}
-              </Button>
-              <Button type="button" variant="secondary" disabled={busy || runRunning} onClick={() => void startRun(true)}>
-                打开演示任务
-              </Button>
-            </div>
-            {msg ? <p className="text-sm text-muted-foreground">{msg}</p> : null}
             </CardContent>
           </Card>
         </section>
 
-        <section className="animate-rise space-y-6" style={{ animationDelay: "140ms" }}>
+        <section className="animate-rise space-y-6 xl:sticky xl:top-24" style={{ animationDelay: "100ms" }}>
         <Card className="overflow-hidden">
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
-              <CardTitle className="text-xl font-semibold">当前任务</CardTitle>
+              <CardTitle className="flex items-center gap-2"><Activity className="size-4 text-primary" aria-hidden="true" />当前任务</CardTitle>
               {active ? <RunStatusBadge status={active.status} completed={active.completed} pauseState={active.pauseState} /> : <Badge variant="outline">空闲</Badge>}
             </div>
             <CardDescription>
@@ -2196,14 +2174,20 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
           </CardHeader>
           <CardContent className="space-y-4">
             {!active ? (
-              <p className="text-sm text-muted-foreground">尚无任务。环境未就绪时可先打开演示任务浏览界面。</p>
+              <div className="space-y-3 rounded-lg border border-dashed bg-muted/30 px-5 py-10 text-center">
+                <span className="mx-auto grid size-11 place-items-center rounded-xl bg-card text-primary shadow-sm" aria-hidden="true"><ListChecks className="size-5" /></span>
+                <p className="text-sm font-semibold">暂无进行中的任务</p>
+                <p className="text-sm text-muted-foreground">历史结果可在任务管理中查看。</p>
+              </div>
             ) : (
               <>
                 {runRunning && !active.demo ? (
-                  <RunTaskControls job={active} phase={active.progress?.phase} disabled={busy} onUpdate={setActive} />
+                  <RunTaskControls job={active} phase={active.progress?.phase} disabled={busy} onUpdate={(job) => {
+                    setActive(job.status === "queued" || job.status === "running" ? job : null);
+                  }} />
                 ) : null}
                 {active.progress ? (
-                  <div className="space-y-3 rounded-md border border-border/80 bg-secondary/40 px-3 py-3">
+                  <div className="space-y-4 rounded-lg border bg-accent/40 px-4 py-4">
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
                         <span className="font-medium">
@@ -2218,7 +2202,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                       </div>
                       <div className="h-2 overflow-hidden rounded-full bg-background">
                         <div
-                          className="h-full bg-emerald-700/80 transition-all duration-500"
+                          className="h-full rounded-full bg-primary transition-all duration-500"
                           style={{
                             width: `${
                               active.progress.total > 0
@@ -2247,7 +2231,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                       </div>
                       <div className="h-2 overflow-hidden rounded-full bg-background">
                         <div
-                          className="h-full bg-amber-700/70 transition-all duration-500"
+                          className="h-full rounded-full bg-emerald-600 transition-all duration-500"
                           style={{
                             width: `${
                               active.progress.total > 0
@@ -2268,15 +2252,15 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                   <p className="text-sm text-muted-foreground">正在启动用例，稍后显示进度…</p>
                 ) : null}
                 <div className="grid grid-cols-3 gap-2 text-center text-sm">
-                  <div className="rounded-md bg-secondary/70 px-2 py-3">
+                  <div className="rounded-lg border border-emerald-100 bg-emerald-50/70 px-2 py-3 text-emerald-900">
                     <div className="text-xs text-muted-foreground">GUI 通过</div>
                     <div className="text-lg font-semibold">{active.passed ?? "—"}</div>
                   </div>
-                  <div className="rounded-md bg-secondary/70 px-2 py-3">
+                  <div className="rounded-lg border border-rose-100 bg-rose-50/70 px-2 py-3 text-rose-900">
                     <div className="text-xs text-muted-foreground">GUI 失败</div>
                     <div className="text-lg font-semibold">{active.failed ?? "—"}</div>
                   </div>
-                  <div className="rounded-md bg-secondary/70 px-2 py-3">
+                  <div className="rounded-lg border border-amber-100 bg-amber-50/70 px-2 py-3 text-amber-900">
                     <div className="text-xs text-muted-foreground">错误</div>
                     <div className="text-lg font-semibold">{active.errors ?? "—"}</div>
                   </div>
@@ -2315,6 +2299,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                     </div>
                   );
                 })()}
+                {cloud && !active.demo && active.note ? <p role="status" className="text-sm text-muted-foreground">{active.note}</p> : null}
                 {!active.completed && active.error ? <p className="text-sm text-rose-700">{active.error}</p> : null}
                 <ul className="max-h-72 space-y-2 overflow-y-auto">
                   {(active.progress?.cases?.length

@@ -1,15 +1,43 @@
 import { NextResponse } from "next/server";
 import { BUILTIN_DATASET_ID, BUILTIN_V012_ID, getDataset } from "@/lib/datasets";
-import { createAndStartJob, ensureDemoJob, listJobs, readJob } from "@/lib/jobs";
+import { createAndStartJob, ensureDemoJob, listJobs, listJobSummaries, readActiveRunJob, readJob } from "@/lib/jobs";
 import { runEnvCheck } from "@/lib/env-check";
+import { readJobsMediaBytes } from "@/lib/job-media";
+import { readJobPathLatency, type JobPathLatency } from "@/lib/job-path-latency";
+import { readJobsPathSuccess } from "@/lib/job-path-success";
 import { readRunParamDefaults, sanitizeOverrides, type RunParamOverrides } from "@/lib/run-params";
 import { cloudMode } from "@/lib/cloud-mode";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: Request) {
+  const params = new URL(req.url).searchParams;
+  const view = params.get("view");
+  if (view === "active") {
+    return NextResponse.json({ job: readActiveRunJob(params.get("id") || undefined) });
+  }
   ensureDemoJob();
+  if (view === "summary") return NextResponse.json({ items: listJobSummaries() });
+  if (view === "media-bytes") {
+    const { data, status } = await readJobsMediaBytes(listJobs({ includeMetrics: false }));
+    return NextResponse.json(data, { status });
+  }
+  if (view === "utterance-success" || view === "path-success") {
+    const { data, status } = await readJobsPathSuccess(listJobs({ includeMetrics: false }));
+    return NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
+  }
+  if (view === "path-latency") {
+    const jobs = listJobs({ includeMetrics: false });
+    const entries: Array<[string, JobPathLatency]> = [];
+    for (let offset = 0; offset < jobs.length; offset += 3) {
+      const batch = await Promise.all(jobs.slice(offset, offset + 3).map(async (job): Promise<[string, JobPathLatency]> =>
+        [job.id, await readJobPathLatency(job)]
+      ));
+      entries.push(...batch);
+    }
+    return NextResponse.json({ items: Object.fromEntries(entries) });
+  }
   return NextResponse.json({ items: listJobs() });
 }
 

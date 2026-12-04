@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
 import { resolveDownload } from "./datasets";
-import { getJobCaseStatus } from "./job-case-status";
+import { getJobCaseStatus, getManualCaseVerdict, type ManualCaseVerdict } from "./job-case-status";
 import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
 import { pythonChildEnv } from "./python-env";
 import {
@@ -18,6 +18,7 @@ export { aggregateJobMetrics } from "./metrics-aggregate";
 
 export type JobStatus = "queued" | "running" | "passed" | "failed" | "error" | "cancelled";
 export type JobPauseState = "pausing" | "paused" | "resuming";
+export type JobRerunMode = "case" | "non_success" | "failed" | "error";
 
 /** Parallel metrics (ASR / latency / MOS) brief for list views. */
 export type CaseMetricsBrief = {
@@ -104,6 +105,7 @@ export type JobMeta = {
   logPath?: string;
   error?: string;
   results: JobCaseResult[];
+  manualVerdicts?: Record<string, ManualCaseVerdict>;
   passed?: number;
   failed?: number;
   errors?: number;
@@ -190,41 +192,22 @@ export function markProgressInterrupted(
  * If job.json says running/queued but the process is gone (server restart,
  * failed kill, lost live handle), reclaim it so rerun is not blocked forever.
  */
-export function reconcileStaleRunningJobs(): void {
-  const root = jobsRoot();
-  if (!fs.existsSync(root)) return;
-  for (const id of fs.readdirSync(root)) {
-    const p = path.join(jobDir(id), "job.json");
-    if (!fs.existsSync(p)) continue;
-    let job: JobMeta;
-    try {
-      job = JSON.parse(fs.readFileSync(p, "utf-8")) as JobMeta;
-    } catch {
-      continue;
-    }
-    if ((job as { kind?: string }).kind === "precondition_calibrate" || job.remote) continue;
-    if (job.status !== "running" && job.status !== "queued") continue;
+function reconcileStaleRunningJob(job: JobMeta): void {
+  if (job.remote || (job.status !== "running" && job.status !== "queued")) return;
+  const child = live.get(job.id);
+  if (child && child.exitCode === null && !child.killed && isPidAlive(child.pid)) return;
+  if (!child && isPidAlive(job.pid)) return;
 
-    const child = live.get(job.id);
-    const childAlive =
-      Boolean(child) && child!.exitCode === null && !child!.killed && isPidAlive(child!.pid);
-    if (childAlive) continue;
-    if (!child && isPidAlive(job.pid)) continue;
-
-    live.delete(job.id);
-    fs.rmSync(pausePath(job.id), { force: true });
-    job.status = "cancelled";
-    job.finishedAt = job.finishedAt || new Date().toISOString();
-    job.error = job.error || "进程已退出，任务状态已自动回收（可重新重跑）";
-    job.progress = markProgressInterrupted(
-      readProgress(job.id) || job.progress,
-      "已停止（进程退出）"
-    );
-    if (job.progress) writeProgress(job.id, job.progress);
-    const harvested = harvestJobResults(job);
-    if (harvested.length) recountJob(job, harvested);
-    writeJob(job);
-  }
+  live.delete(job.id);
+  fs.rmSync(pausePath(job.id), { force: true });
+  job.status = "cancelled";
+  job.finishedAt = job.finishedAt || new Date().toISOString();
+  job.error = job.error || "进程已退出，任务状态已自动回收（可重新重跑）";
+  job.progress = markProgressInterrupted(readProgress(job.id) || job.progress, "已停止（进程退出）");
+  if (job.progress) writeProgress(job.id, job.progress);
+  const harvested = harvestJobResults(job, false);
+  if (harvested.length) recountJob(job, harvested);
+  writeJob(job);
 }
 
 export function jobDir(id: string): string {
@@ -426,7 +409,7 @@ function recountJob(job: JobMeta, results: JobCaseResult[]): void {
  * Build/merge case results from progress.json + artifacts so running/cancelled
  * jobs still show finished cases in history.
  */
-export function harvestJobResults(job: JobMeta): JobCaseResult[] {
+export function harvestJobResults(job: JobMeta, includeMetrics = true): JobCaseResult[] {
   const byId = new Map<string, JobCaseResult>();
   for (const r of job.results || []) {
     if (r?.case_id) byId.set(r.case_id, { ...r });
@@ -474,6 +457,9 @@ export function harvestJobResults(job: JobMeta): JobCaseResult[] {
       path_labels: c.path_labels ?? previousAttempt?.path_labels,
       started_at: c.started_at || previousAttempt?.started_at,
       finished_at: c.finished_at || previousAttempt?.finished_at,
+      metrics: runDir && runDir === existing?.run_dir && ["passed", "failed", "error", "skipped", "cancelled"].includes(c.status)
+        ? existing.metrics
+        : undefined,
       report_path:
         previousAttempt?.report_path ||
         (runDir && fs.existsSync(path.join(runDir, "report.md"))
@@ -511,10 +497,14 @@ export function harvestJobResults(job: JobMeta): JobCaseResult[] {
     .map((id) => byId.get(id))
     .filter((r): r is JobCaseResult => Boolean(r));
 
-  return out.map((r) => {
-    if (!r.run_dir) return r;
-    const metrics = loadCaseMetricsBrief(r.run_dir);
-    return metrics ? { ...r, metrics } : r;
+  return includeMetrics ? withCaseMetrics(out) : out;
+}
+
+function withCaseMetrics(results: JobCaseResult[]): JobCaseResult[] {
+  return results.map((row) => {
+    if (!row.run_dir || row.metrics) return row;
+    const metrics = loadCaseMetricsBrief(row.run_dir);
+    return metrics ? { ...row, metrics } : row;
   });
 }
 
@@ -620,17 +610,19 @@ function listMediaUrls(
     }));
 }
 
-export function readJob(id: string): JobMeta | null {
-  reconcileStaleRunningJobs();
+function readStoredRunJob(id: string): JobMeta | null {
   const p = path.join(jobDir(id), "job.json");
   if (!fs.existsSync(p)) return null;
-  const raw = JSON.parse(fs.readFileSync(p, "utf-8")) as JobMeta & { kind?: string };
-  if (raw.kind === "precondition_calibrate") return null;
-  const job = raw as JobMeta;
-  const progress = readProgress(id);
+  const job = JSON.parse(fs.readFileSync(p, "utf-8")) as JobMeta & { kind?: string };
+  return job.kind === "precondition_calibrate" ? null : job;
+}
+
+function hydrateJob(job: JobMeta, includeMetrics: boolean): JobMeta {
+  reconcileStaleRunningJob(job);
+  const progress = readProgress(job.id);
   if (progress) job.progress = progress;
   if (!job.remote && job.pauseSupported && ["queued", "running"].includes(job.status)) {
-    const requested = fs.existsSync(pausePath(id));
+    const requested = fs.existsSync(pausePath(job.id));
     const paused = job.progress?.phase === "paused";
     job.pauseState = requested ? (paused ? "paused" : "pausing") : (paused ? "resuming" : undefined);
   }
@@ -644,23 +636,43 @@ export function readJob(id: string): JobMeta | null {
     !job.results?.length ||
     job.results.some((r) => !r.run_dir);
   if (needsHarvest && !job.remote) {
-    const harvested = harvestJobResults(job);
+    const harvested = harvestJobResults(job, false);
     if (harvested.length) {
       recountJob(job, harvested);
     }
   }
 
-  // Attach parallel metrics from each case run_dir when available.
-  if (Array.isArray(job.results)) {
-    job.results = job.results.map((r) => {
-      if (!r.run_dir) return r;
-      if (r.metrics) return r;
-      const metrics = loadCaseMetricsBrief(r.run_dir);
-      return metrics ? { ...r, metrics } : r;
-    });
+  if (includeMetrics && Array.isArray(job.results)) {
+    job.results = withCaseMetrics(job.results);
   }
   job.completed = hasCompletedRun(job);
   return job;
+}
+
+export function readJob(id: string): JobMeta | null {
+  const job = readStoredRunJob(id);
+  return job ? hydrateJob(job, true) : null;
+}
+
+export function setJobCaseVerdict(id: string, caseId: string, verdict: ManualCaseVerdict | null): boolean {
+  const job = readStoredRunJob(id);
+  if (!job) return false;
+  if (job.demo || job.status === "queued" || job.status === "running") {
+    throw new Error("请在实际评测任务结束后标记结果");
+  }
+  const progress = readProgress(job.id) || job.progress;
+  if (!job.results?.some((row) => row.case_id === caseId) &&
+      !progress?.cases?.some((row) => row.case_id === caseId)) return false;
+
+  if (verdict === null) {
+    const manualVerdicts = { ...job.manualVerdicts };
+    delete manualVerdicts[caseId];
+    job.manualVerdicts = Object.keys(manualVerdicts).length ? manualVerdicts : undefined;
+  } else {
+    job.manualVerdicts = { ...job.manualVerdicts, [caseId]: verdict };
+  }
+  writeJob(job);
+  return true;
 }
 
 function hasCompletedRun(job: JobMeta): boolean {
@@ -688,22 +700,77 @@ function hasCompletedRun(job: JobMeta): boolean {
   return Date.parse(String(summary.finished_at ?? "")) >= startedAt;
 }
 
-export function listJobs(): JobMeta[] {
-  reconcileStaleRunningJobs();
+function* storedRunJobs(): Generator<JobMeta> {
   const root = jobsRoot();
-  if (!fs.existsSync(root)) return [];
-  const out: JobMeta[] = [];
+  if (!fs.existsSync(root)) return;
   for (const id of fs.readdirSync(root)) {
-    const j = readJob(id);
-    // Skip calibrate jobs stored alongside run jobs.
-    if (j && (j as { kind?: string }).kind === "precondition_calibrate") continue;
-    if (j) out.push(j);
+    const job = readStoredRunJob(id);
+    if (job) yield job;
   }
+}
+
+export function listJobs({ includeMetrics = true }: { includeMetrics?: boolean } = {}): JobMeta[] {
+  const out = Array.from(storedRunJobs(), (job) => hydrateJob(job, includeMetrics));
   return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+function summarizeJobVerdicts(job: JobMeta) {
+  const results = new Map((job.results ?? []).map((row) => [row.case_id, row]));
+  const progress = new Map((job.progress?.cases ?? []).map((row) => [row.case_id, row]));
+  const caseIds = new Set([...results.keys(), ...progress.keys()]);
+  const counts = caseIds.size
+    ? { passed: 0, failed: 0, error: 0 }
+    : { passed: job.passed ?? 0, failed: job.failed ?? 0, error: job.errors ?? 0 };
+  for (const caseId of caseIds) {
+    const status = getJobCaseStatus(results.get(caseId), progress.get(caseId), job.status, getManualCaseVerdict(job, caseId));
+    if (status === "passed" || status === "failed" || status === "error") counts[status]++;
+  }
+  const scoredCount = counts.passed + counts.failed + counts.error;
+  return {
+    passed: counts.passed,
+    failed: counts.failed,
+    errors: counts.error,
+    scoredCount,
+    successRate: scoredCount > 0 ? counts.passed / scoredCount : null,
+  };
+}
+
+export function listJobSummaries() {
+  return listJobs({ includeMetrics: false }).map((job) => ({
+    id: job.id,
+    datasetName: job.datasetName,
+    backend: job.backend,
+    status: job.status,
+    completed: job.completed,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    pauseState: job.pauseState,
+    demo: job.demo,
+    ...summarizeJobVerdicts(job),
+    mediaPurged: job.mediaPurged,
+    mediaBytesFreed: job.mediaBytesFreed,
+  }));
+}
+
+export type JobSummary = ReturnType<typeof listJobSummaries>[number];
+
+function findActiveRunJob(): JobMeta | null {
+  for (const job of storedRunJobs()) {
+    reconcileStaleRunningJob(job);
+    if (job.status === "queued" || job.status === "running") return job;
+  }
+  return null;
+}
+
 export function hasActiveRunJob(): boolean {
-  return listJobs().some((j) => j.status === "queued" || j.status === "running");
+  return findActiveRunJob() !== null;
+}
+
+export function readActiveRunJob(id?: string): JobMeta | null {
+  const job = id ? readStoredRunJob(id) : findActiveRunJob();
+  if (!job || (job.status !== "queued" && job.status !== "running")) return null;
+  const current = hydrateJob(job, true);
+  return current.status === "queued" || current.status === "running" ? current : null;
 }
 
 function newJobId(): string {
@@ -767,7 +834,7 @@ function seedDemoCase(jobRoot: string, spec: DemoFixtureSpec): JobCaseResult {
 
 function isLegacyDemoLayout(dir: string, specs: DemoFixtureSpec[]): boolean {
   if (fs.existsSync(path.join(dir, "demo_case"))) return true;
-  const existing = readJob("job_demo_sample");
+  const existing = readStoredRunJob("job_demo_sample");
   if (!existing?.results?.length) return true;
   if (existing.results.length !== specs.length) return true;
   if (existing.results.some((r) => r.case_id === "demo_weather_001")) return true;
@@ -1026,7 +1093,7 @@ export function createAndStartJob(opts: {
  */
 export function rerunJobOverwrite(
   jobId: string,
-  opts: { mode: "case" | "non_success"; caseId?: string }
+  { mode, caseId }: { mode: JobRerunMode; caseId?: string }
 ): JobMeta {
   if (!cloudMode() && hasActiveRunJob()) {
     throw new Error("已有测试任务在运行，请先停止");
@@ -1050,8 +1117,8 @@ export function rerunJobOverwrite(
   const originalCaseId = job.caseId;
   const datasetPath = resolveJobDataset(job);
   let caseIds: string[] = [];
-  if (opts.mode === "case") {
-    const cid = (opts.caseId || "").trim();
+  if (mode === "case") {
+    const cid = (caseId || "").trim();
     if (!cid) throw new Error("缺少 caseId");
     // Any case id is allowed (pass / fail / error / never finished).
     caseIds = [cid];
@@ -1072,10 +1139,18 @@ export function rerunJobOverwrite(
     if (!originalIds.length) throw new Error("原评测集没有可执行的用例");
     const resultById = new Map(results.map((row) => [row.case_id, row]));
     const progressById = new Map((previousProgress?.cases ?? []).map((row) => [row.case_id, row]));
-    caseIds = originalIds.filter(
-      (id) => getJobCaseStatus(resultById.get(id), progressById.get(id), job.status) !== "passed"
-    );
-    if (!caseIds.length) throw new Error("任务范围内的用例已全部成功");
+    caseIds = originalIds.filter((id) => {
+      const status = getJobCaseStatus(resultById.get(id), progressById.get(id), job.status, getManualCaseVerdict(job, id));
+      return mode === "non_success" ? status !== "passed" : status === mode;
+    });
+    if (!caseIds.length) {
+      const messages = {
+        non_success: "任务范围内的用例已全部成功",
+        failed: "任务范围内没有失败用例",
+        error: "任务范围内没有错误用例",
+      };
+      throw new Error(messages[mode]);
+    }
   }
 
   const dir = jobDir(job.id);
@@ -1083,18 +1158,21 @@ export function rerunJobOverwrite(
   const datasetSourcePath = path.join(dir, `dataset${path.extname(datasetPath).toLowerCase()}`);
   if (datasetPath !== datasetSourcePath) fs.copyFileSync(datasetPath, datasetSourcePath);
   const logPath = job.logPath || path.join(dir, "run.log");
-  if (job.remote) {
-    const selected = new Set(caseIds);
+  const rerunIds = new Set(caseIds);
+  if (job.manualVerdicts) {
+    for (const id of rerunIds) delete job.manualVerdicts[id];
+  }
+  if (job.remote || cloudMode()) {
     if (previousProgress) {
       job.progress = { ...previousProgress, phase: "queued", phase_label: "等待现场执行端领取",
-        cases: previousProgress.cases.map((row) => selected.has(row.case_id)
+        cases: previousProgress.cases.map((row) => rerunIds.has(row.case_id)
           ? { index: row.index, case_id: row.case_id, name: row.name, path_labels: row.path_labels,
               status: "pending", device_status: "pending", judge_status: "pending" }
           : row) };
       writeProgress(job.id, job.progress);
     }
-    recountJob(job, results.filter((row) => !selected.has(row.case_id)));
-    job.remote = { attempt: job.remote.attempt + 1, caseIds };
+    recountJob(job, results.filter((row) => !rerunIds.has(row.case_id)));
+    job.remote = { attempt: (job.remote?.attempt ?? 0) + 1, caseIds };
     job.status = "queued";
     job.completed = false;
     job.startedAt = job.finishedAt = job.error = undefined;
@@ -1113,7 +1191,6 @@ export function rerunJobOverwrite(
   fs.rmSync(pausePath(job.id), { force: true });
   const selectionPath = path.join(dir, "rerun.case-ids.json");
   fs.writeFileSync(selectionPath, JSON.stringify(caseIds), "utf-8");
-  const rerunIds = new Set(caseIds);
 
   // Keep full history on disk; do not narrow job.caseId to the rerun subset.
   job.status = "running";
@@ -1129,7 +1206,7 @@ export function rerunJobOverwrite(
 
   fs.appendFileSync(
     logPath,
-    `\n[echo-eval] rerun overwrite mode=${opts.mode} cases=${caseIds.join(",")}\n`,
+    `\n[echo-eval] rerun overwrite mode=${mode} cases=${caseIds.join(",")}\n`,
     "utf-8"
   );
   const logStart = fs.statSync(logPath).size;

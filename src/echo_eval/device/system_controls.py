@@ -85,18 +85,26 @@ def read_media_volume(adb: AdbClient, *, include_streams: bool = False) -> Media
     return MediaVolume(volume.index, volume.minimum, volume.maximum, details.get("STREAM_MUSIC", ("", None))[1], other or None)
 
 
-def set_media_volume(adb: AdbClient, index: int) -> str:
+def _set_volume(adb: AdbClient, stream: int, index: int, label: str) -> str:
     errors = []
     for prefix in _VOLUME_COMMANDS:
-        command = f"{prefix} --stream {MEDIA_STREAM} --set {int(index)}"
+        command = f"{prefix} --stream {stream} --set {int(index)}"
         try:
             _command_output(adb, command)
-            if read_media_volume(adb).index == index:
+            if _read_volume(adb, stream).index == index:
                 return command
             errors.append("设置后实际档位与目标不同")
         except AdbError as exc:
             errors.append(str(exc))
-    raise AdbError(f"设置媒体音量至 {index} 失败: " + " / ".join(errors))
+    raise AdbError(f"设置{label}音量至 {index} 失败: " + " / ".join(errors))
+
+
+def set_media_volume(adb: AdbClient, index: int) -> str:
+    return _set_volume(adb, MEDIA_STREAM, index, "媒体")
+
+
+def set_system_volume(adb: AdbClient, index: int) -> str:
+    return _set_volume(adb, SYSTEM_STREAM, index, "系统")
 
 
 def read_brightness(adb: AdbClient) -> int:

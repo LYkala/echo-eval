@@ -3,161 +3,159 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
+import {
+  Activity, AudioLines, BookOpen, ChevronDown, ChevronRight, Database, FileSpreadsheet,
+  ListChecks, Menu, Mic, Network, Play, Settings, ShieldCheck, SlidersHorizontal, Terminal, X,
+  type LucideIcon,
+} from "lucide-react";
+import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-type NavChild = { href: string; label: string };
-type NavItem =
-  | { href: string; label: string; children?: undefined; cloudOnly?: boolean }
-  | { href?: undefined; label: string; children: NavChild[]; cloudOnly?: undefined };
+type NavLink = { href: string; label: string; icon: LucideIcon; cloudOnly?: boolean };
 
-const NAV: NavItem[] = [
-  { href: "/env", label: "环境检查" },
-  {
-    label: "数据集管理",
-    children: [
-      { href: "/datasets", label: "数据集" },
-      { href: "/datasets/tts", label: "预合成语音" },
-      { href: "/datasets/calibrate", label: "预置校准" },
-    ],
-  },
-  { href: "/run", label: "开始测试" },
-  { href: "/runs", label: "任务管理" },
-  { href: "/agents", label: "中转设备管理", cloudOnly: true },
-  { href: "/wake-audio", label: "唤醒语音管理" },
-  { href: "/system-config", label: "系统配置" },
-  { href: "/guide", label: "使用指南" },
+const environment: NavLink = { href: "/env", label: "环境检查", icon: Activity };
+const datasets: NavLink[] = [
+  { href: "/datasets", label: "数据集", icon: FileSpreadsheet },
+  { href: "/datasets/tts", label: "预合成语音", icon: AudioLines },
+  { href: "/datasets/calibrate", label: "预置校准", icon: SlidersHorizontal },
+];
+const evaluation: NavLink[] = [
+  { href: "/run", label: "开始测试", icon: Play },
+  { href: "/runs", label: "任务管理", icon: ListChecks },
+];
+const tools: NavLink[] = [
+  { href: "/wake-audio", label: "唤醒语音管理", icon: Mic },
+  { href: "/system-config", label: "系统配置", icon: Settings },
+  { href: "/agents", label: "中转设备管理", icon: Network, cloudOnly: true },
+  { href: "/guide", label: "使用指南", icon: BookOpen },
 ];
 
-function isActive(pathname: string, href: string): boolean {
-  if (href === "/runs") return pathname === "/runs" || pathname.startsWith("/runs/");
-  return pathname === href || pathname.startsWith(href + "/");
+const sidebarLink = "flex min-h-10 items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring";
+
+function SidebarLink({ link, pathname, onNavigate }: { link: NavLink; pathname: string; onNavigate: () => void }) {
+  const active = pathname === link.href || (link.href === "/runs" && pathname.startsWith("/runs/"));
+  const Icon = link.icon;
+  return (
+    <Link
+      href={link.href}
+      aria-current={active ? "page" : undefined}
+      onClick={onNavigate}
+      className={cn(sidebarLink, active
+        ? "bg-sidebar-primary/20 text-white ring-1 ring-inset ring-sidebar-primary/35"
+        : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground")}
+    >
+      <Icon aria-hidden="true" className={cn("size-[17px] shrink-0", active ? "text-sidebar-primary" : "opacity-80")} strokeWidth={1.8} />
+      {link.label}
+    </Link>
+  );
 }
 
-function groupOpen(pathname: string, children: NavChild[]): boolean {
-  return children.some((c) => isActive(pathname, c.href));
+function currentPage(pathname: string): string {
+  if (pathname.startsWith("/runs/")) return pathname.includes("/cases/") ? "用例详情" : "任务详情";
+  if (pathname === "/check") return "无脚本检查";
+  return [environment, ...datasets, ...evaluation, ...tools].find((item) => item.href === pathname)?.label ?? "评测工作台";
 }
 
 export function AppShell({ children, cloud }: { children: React.ReactNode; cloud: boolean }) {
   const pathname = usePathname() || "/";
   const [mobileOpen, setMobileOpen] = useState(false);
   const [datasetsOpen, setDatasetsOpen] = useState(true);
+  const insideDatasets = pathname === "/datasets" || pathname.startsWith("/datasets/");
+  const showDatasets = insideDatasets || datasetsOpen;
+  const closeMenu = () => setMobileOpen(false);
 
   return (
-    <div className="flex min-h-screen bg-background text-foreground">
-      {/* Mobile overlay */}
+    <div className="flex min-h-dvh bg-background text-foreground">
       {mobileOpen ? (
-        <button
-          type="button"
-          className="fixed inset-0 z-30 bg-black/30 lg:hidden"
-          aria-label="关闭菜单"
-          onClick={() => setMobileOpen(false)}
-        />
+        <button type="button" className="fixed inset-0 z-40 bg-slate-950/45 lg:hidden" aria-label="关闭菜单" onClick={closeMenu} />
       ) : null}
 
       <aside
+        id="workspace-sidebar"
+        onKeyDown={(event) => { if (event.key === "Escape") closeMenu(); }}
         className={cn(
-          "fixed inset-y-0 left-0 z-40 flex w-56 flex-col border-r border-border bg-card transition-transform lg:static lg:translate-x-0",
-          mobileOpen ? "translate-x-0" : "-translate-x-full"
+          "fixed inset-y-0 left-0 z-50 flex w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-transform motion-reduce:transition-none lg:visible lg:sticky lg:top-0 lg:h-dvh lg:translate-x-0",
+          mobileOpen ? "visible translate-x-0" : "invisible -translate-x-full"
         )}
       >
-        <div className="flex h-14 items-center border-b border-border px-4">
-          <Link
-            href="/env"
-            className="text-[15px] font-semibold tracking-tight text-foreground"
-            onClick={() => setMobileOpen(false)}
-          >
-            秒控测试平台
+        <div className="flex h-[4.5rem] shrink-0 items-center gap-2 border-b border-sidebar-border px-4">
+          <Link href="/env" onClick={closeMenu} className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring">
+            <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary text-white shadow-sm" aria-hidden="true">
+              <AudioLines className="size-5" />
+            </span>
+            <span className="min-w-0">
+              <span className="block truncate text-sm font-bold text-white">秒控测试平台</span>
+              <span className="block text-[11px] text-sidebar-foreground">S50 语音评测</span>
+            </span>
           </Link>
+          <button type="button" aria-label="关闭菜单" className="rounded-md p-1.5 hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring lg:hidden" onClick={closeMenu}>
+            <X className="size-4" aria-hidden="true" />
+          </button>
         </div>
-        <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 py-3 text-sm">
-          {NAV.map((item) => {
-            if (item.cloudOnly && !cloud) return null;
-            if (item.children) {
-              const open = datasetsOpen || groupOpen(pathname, item.children);
-              return (
-                <div key={item.label} className="pt-1">
-                  <button
-                    type="button"
-                    className="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
-                    onClick={() => setDatasetsOpen((v) => !v)}
-                  >
-                    <span className="font-medium text-foreground/80">{item.label}</span>
-                    <span className="text-xs text-muted-foreground">{open ? "▾" : "▸"}</span>
-                  </button>
-                  {open ? (
-                    <ul className="ml-1 space-y-0.5 border-l border-border pl-2">
-                      {item.children.map((child) => {
-                        const active = isActive(pathname, child.href);
-                        return (
-                          <li key={child.href}>
-                            <Link
-                              href={child.href}
-                              onClick={() => setMobileOpen(false)}
-                              className={cn(
-                                "block rounded-md px-2.5 py-1.5 transition-colors",
-                                active
-                                  ? "bg-primary/10 font-medium text-primary"
-                                  : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
-                              )}
-                            >
-                              {child.label}
-                            </Link>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  ) : null}
-                </div>
-              );
-            }
-            const active = isActive(pathname, item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                onClick={() => setMobileOpen(false)}
-                className={cn(
-                  "block rounded-md px-2.5 py-2 transition-colors",
-                  active
-                    ? "bg-primary/10 font-medium text-primary"
-                    : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
-                )}
+
+        <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-5" aria-label="主导航">
+          <div className="space-y-1">
+            <p className="mb-2 px-3 text-xs font-semibold text-sidebar-foreground/70">评测工作台</p>
+            <SidebarLink link={environment} pathname={pathname} onNavigate={closeMenu} />
+            <div>
+              <button
+                type="button"
+                aria-expanded={showDatasets}
+                aria-controls="dataset-links"
+                className={cn(sidebarLink, "w-full text-left", insideDatasets && "text-white", "hover:bg-sidebar-accent hover:text-sidebar-accent-foreground")}
+                onClick={() => setDatasetsOpen((open) => !open)}
               >
-                {item.label}
-              </Link>
-            );
-          })}
+                <Database aria-hidden="true" className="size-[17px] shrink-0 opacity-80" strokeWidth={1.8} />
+                <span className="flex-1">数据集管理</span>
+                <ChevronDown className={cn("size-4 transition-transform", !showDatasets && "-rotate-90")} aria-hidden="true" />
+              </button>
+              {showDatasets ? (
+                <ul id="dataset-links" className="my-1 ml-[1.25rem] space-y-1 border-l border-sidebar-border pl-2">
+                  {datasets.map((link) => <li key={link.href}><SidebarLink link={link} pathname={pathname} onNavigate={closeMenu} /></li>)}
+                </ul>
+              ) : null}
+            </div>
+            {evaluation.map((link) => <SidebarLink key={link.href} link={link} pathname={pathname} onNavigate={closeMenu} />)}
+          </div>
+          <div className="space-y-1 border-t border-sidebar-border pt-5">
+            <p className="mb-2 px-3 text-xs font-semibold text-sidebar-foreground/70">管理与帮助</p>
+            {tools.filter((link) => cloud || !link.cloudOnly).map((link) => <SidebarLink key={link.href} link={link} pathname={pathname} onNavigate={closeMenu} />)}
+          </div>
         </nav>
-        <div className="border-t border-border px-3 py-3 text-[11px] leading-relaxed text-muted-foreground">
-          {cloud ? "云端控制台" : <>
-            本机控制台 · 端口 59372<br />
-            <Link href="/check" className="underline-offset-2 hover:underline" onClick={() => setMobileOpen(false)}>
-              无脚本检查
+
+        <div className="space-y-2 border-t border-sidebar-border px-5 py-4 text-xs">
+          <div className="flex items-center gap-2 text-sidebar-foreground/80">
+            <Terminal className="size-4 shrink-0" aria-hidden="true" />
+            {cloud ? "云端控制台" : <>本机控制台 <span className="font-mono text-[11px]">:59372</span></>}
+          </div>
+          {cloud ? null : (
+            <Link href="/check" onClick={closeMenu} className="inline-flex items-center gap-2 rounded-sm text-sidebar-foreground hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring">
+              <ShieldCheck className="size-4 shrink-0" aria-hidden="true" />无脚本检查
             </Link>
-          </>}
+          )}
         </div>
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 items-center gap-3 border-b border-border bg-card px-4 lg:px-6">
-          <button
-            type="button"
-            className="rounded-md border border-border px-2 py-1 text-sm lg:hidden"
-            onClick={() => setMobileOpen(true)}
-          >
-            菜单
-          </button>
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-sm text-muted-foreground">语音助手无线评测</p>
+        <header className="sticky top-0 z-30 flex h-[4.5rem] shrink-0 items-center justify-between gap-3 border-b border-border/90 bg-card/95 px-4 backdrop-blur sm:px-6 xl:px-8">
+          <div className="flex min-w-0 items-center gap-3">
+            <button type="button" className={buttonVariants({ variant: "outline", size: "sm", className: "h-9 shrink-0 px-2.5 lg:hidden" })} aria-label="打开菜单" aria-expanded={mobileOpen} aria-controls="workspace-sidebar" onClick={() => setMobileOpen(true)}>
+              <Menu className="size-4" aria-hidden="true" />
+            </button>
+            <nav aria-label="当前位置" className="flex min-w-0 items-center gap-2 text-sm">
+              <span className="hidden shrink-0 text-muted-foreground sm:inline">评测工作台</span>
+              <ChevronRight className="hidden size-3.5 shrink-0 text-muted-foreground/75 sm:block" aria-hidden="true" />
+              <span className="truncate font-semibold" aria-current="page">{currentPage(pathname)}</span>
+            </nav>
           </div>
+          {pathname !== "/run" ? (
+            <Link href="/run" aria-label="开始测试" className={buttonVariants({ size: "sm", className: "shrink-0" })}>
+              <Play className="size-3.5" aria-hidden="true" />开始测试
+            </Link>
+          ) : null}
         </header>
-        <main
-          className={cn(
-            "flex-1 overflow-auto px-4 py-5 lg:px-8 lg:py-6",
-            pathname === "/datasets" && "flex flex-col"
-          )}
-        >
-          {children}
+        <main className="flex flex-1 flex-col px-4 py-5 sm:px-6 sm:py-7 xl:px-8">
+          <div className={cn("mx-auto w-full max-w-[1480px] min-w-0", pathname === "/datasets" && "flex flex-1 flex-col")}>{children}</div>
         </main>
       </div>
     </div>

@@ -6,5 +6,9 @@ export default function nextConfig(phase: string): NextConfig {
   return {
     distDir: phase === PHASE_DEVELOPMENT_SERVER ? ".next-dev" : ".next",
     experimental: { middlewareClientMaxBodySize: "25mb" },
+    // Keep modules warm while operators spend time reviewing a task.
+    ...(phase === PHASE_DEVELOPMENT_SERVER
+      ? { onDemandEntries: { maxInactiveAge: 15 * 60 * 1000, pagesBufferLength: 16 } }
+      : {}),
   };
 }

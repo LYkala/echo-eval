@@ -245,6 +245,7 @@ class RunConfig:
     wake_wait_sec: float = 3.0
     skip_launch_ads: bool = False
     use_text_interface: bool = False
+    mute_after_case: bool = False
 
 
 @dataclass
@@ -505,6 +506,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         wake_enabled=wake_enabled,
         skip_launch_ads=bool(run_raw.get("skip_launch_ads", False)),
         use_text_interface=bool(run_raw.get("use_text_interface", False)),
+        mute_after_case=bool(run_raw.get("mute_after_case", False)),
         wake_text=str(run_raw.get("wake_text") or "小翼管家").strip() or "小翼管家",
         wake_wait_sec=float(
             run_raw.get("wake_wait_sec")
@@ -714,6 +716,7 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
         "wake_enabled": bool(c.run.wake_enabled),
         "skip_launch_ads": bool(c.run.skip_launch_ads),
         "use_text_interface": bool(c.run.use_text_interface),
+        "mute_after_case": bool(c.run.mute_after_case),
         "wake_text": str(c.run.wake_text or "小翼管家"),
         "wake_wait_sec": float(c.run.wake_wait_sec),
         "tts_backend": str(c.tts.backend or "edge"),
@@ -777,6 +780,8 @@ def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) ->
         cfg.run.skip_launch_ads = bool(overrides["skip_launch_ads"])
     if overrides.get("use_text_interface") is not None:
         cfg.run.use_text_interface = bool(overrides["use_text_interface"])
+    if overrides.get("mute_after_case") is not None:
+        cfg.run.mute_after_case = bool(overrides["mute_after_case"])
     if overrides.get("wake_text") is not None:
         text = str(overrides["wake_text"] or "").strip()
         if text:
@@ -853,6 +858,7 @@ def export_config_dict(cfg: AppConfig) -> dict[str, Any]:
             "wake_enabled": cfg.run.wake_enabled,
             "skip_launch_ads": cfg.run.skip_launch_ads,
             "use_text_interface": cfg.run.use_text_interface,
+            "mute_after_case": cfg.run.mute_after_case,
             "wake_text": cfg.run.wake_text,
             "wake_wait_sec": cfg.run.wake_wait_sec,
         },

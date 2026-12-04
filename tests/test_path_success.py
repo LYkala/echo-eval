@@ -1,0 +1,153 @@
+import csv
+import json
+from pathlib import Path
+
+from echo_eval.runner.path_success import job_path_success
+
+
+def _write_json(folder: Path, filename: str, data) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / filename).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def test_counts_each_mixed_path_round_by_its_own_judgment(tmp_path):
+    capture = tmp_path / "capture"
+    _write_json(capture, "case.json", {"case_id": "MIX", "rounds": [
+        {"round_index": 1, "source_row": 2, "category": "快路径 ", "utterances": ["调高音量"], "expected": "音量提高"},
+        {"round_index": 2, "source_row": 3, "category": "中路径", "utterances": ["点击设置"], "expected": "打开设置页"},
+        {"round_index": 2, "source_row": 4, "category": "慢路径", "utterances": ["点左上角", "点第二个图标"], "expected": "显示详情"},
+    ]})
+    _write_json(capture, "evaluation.json", {"result_parsed": [
+        {"round": 2, "expectation": "打开设置页", "result": "failed"},
+        {"round": 1, "result": "success"},
+        {"final_result": "整体", "result": "failed"},
+    ]})
+    result = {"case_id": "MIX", "status": "failed", "run_dir": str(capture)}
+    counts = job_path_success({
+        "auto": {"cases": [result]},
+        "manual_pass": {"cases": [{**result, "manual_verdict": "passed"}]},
+        "manual_fail": {"cases": [{**result, "manual_verdict": "failed"}]},
+    }, tmp_path)
+
+    assert counts["auto"] == {
+        "overall": {"passed": 1, "count": 2},
+        "fast": {"passed": 1, "count": 1},
+        "medium": {"passed": 0, "count": 1},
+        "slow": {"passed": 0, "count": 0},
+    }
+    for verdict in ("manual_pass", "manual_fail"):
+        assert counts[verdict] == {
+            path: {"passed": count if verdict == "manual_pass" else 0, "count": count}
+            for path, count in {"overall": 4, "fast": 1, "medium": 1, "slow": 2}.items()
+        }
+
+
+def test_resolves_legacy_categories_and_keeps_unclassified_utterances_in_overall(tmp_path):
+    source = tmp_path / "snapshot.csv"
+    with source.open("w", encoding="utf-8", newline="") as file:
+        csv.writer(file).writerows([
+            ("用例 ID", "用例名称", "轮次", "文本语料", "预期结果", "用例分类"),
+            ("LEGACY", "旧样例", 1, "调高音量", "音量提高", "快路径"),
+            ("LEGACY", "旧样例", 2, "点击设置", "打开设置页", "中路径"),
+            ("ERROR", "异常样例", 1, "点上方图标", "进入节目页", "慢路径"),
+            ("SKIP", "跳过样例", 1, "调低音量", "音量降低", "快路径"),
+        ])
+    capture = tmp_path / "capture"
+    _write_json(capture, "case.json", {"case_id": "LEGACY", "rounds": [
+        {"round_index": 1, "source_row": 2, "utterances": ["调高音量"], "expected": "音量提高"},
+        {"round_index": 2, "source_row": 3, "category": "", "utterances": ["点击设置"], "expected": "打开设置页"},
+    ]})
+    _write_json(capture, "run_meta.json", {"evaluation": {"result_parsed": [
+        {"expectation": "音量提高", "result": "success"},
+        {"expectation": "打开设置页", "result": "failed"},
+    ]}})
+    counts = job_path_success({"job": {"source": str(source), "cases": [
+        {"case_id": "LEGACY", "status": "failed", "run_dir": str(capture)},
+        {"case_id": "ERROR", "status": "error"},
+        {"case_id": "SKIP", "status": "skipped"},
+    ]}}, tmp_path)
+
+    assert counts["job"] == {
+        "overall": {"passed": 1, "count": 2},
+        "fast": {"passed": 1, "count": 1},
+        "medium": {"passed": 0, "count": 0},
+        "slow": {"passed": 0, "count": 0},
+    }
+
+
+def test_separates_numbered_results_and_keeps_compound_failures_unscored(tmp_path):
+    capture = tmp_path / "capture"
+    _write_json(capture, "case.json", {"case_id": "MULTI", "rounds": [
+        {"round_index": 1, "source_row": 2, "category": "快路径", "utterances": ["声音大一点", "屏幕暗一点"],
+         "expected": "1. 音量提高\n2. 亮度下降"},
+        {"round_index": 2, "source_row": 3, "category": "中路径", "utterances": ["点击设置", "点击通知"],
+         "expected": "1. 打开设置页\n2. 显示通知设置"},
+        {"round_index": 3, "source_row": 4, "category": "慢路径", "utterances": ["点上方图标", "点右侧按钮"],
+         "expected": "打开节目详情"},
+        {"round_index": 4, "source_row": 5, "category": "慢路径", "utterances": ["点圆形按钮", "点绿色图标"],
+         "expected": "节目开始播放"},
+        {"round_index": 5, "source_row": 6, "category": "中路径", "utterances": ["点击字幕", "点击播放"],
+         "expected": "1. 显示字幕\n2. 开始播放"},
+    ]})
+    _write_json(capture, "evaluation.json", {"result_parsed": [
+        {"expectation": "亮度下降", "result": "failed"},
+        {"expectation": "音量提高", "result": "success"},
+        {"round": 2, "result": "success"},
+        {"round": 2, "result": "failed"},
+        {"expectation": "打开节目详情", "result": "failed"},
+        {"expectation": "节目开始播放", "result": "success"},
+        {"expectation": "显示字幕", "result": "success"},
+        {"final_result": "整体", "result": "failed"},
+    ]})
+    counts = job_path_success({"job": {"cases": [{
+        "case_id": "MULTI", "status": "failed", "run_dir": str(capture),
+    }]}}, tmp_path)
+
+    assert counts["job"] == {
+        "overall": {"passed": 5, "count": 7},
+        "fast": {"passed": 1, "count": 2},
+        "medium": {"passed": 2, "count": 3},
+        "slow": {"passed": 2, "count": 2},
+    }
+
+
+def test_error_counts_only_confirmed_command_prefix(tmp_path):
+    capture = tmp_path / "capture"
+    _write_json(capture, "case.json", {"case_id": "ERROR", "rounds": [
+        {"round_index": 1, "source_row": 2, "category": "快路径", "utterances": ["声音大一点"]},
+        {"round_index": 2, "source_row": 3, "category": "中路径", "utterances": ["点击设置", "点击通知"]},
+        {"round_index": 3, "source_row": 4, "category": "慢路径", "utterances": ["点右边的图标"]},
+    ]})
+    _write_json(capture, "timeline.json", {"wake": {"text": "唤醒设备"}, "steps": [
+        {"index": 1, "source_row": 2, "round_index": 1, "text": "声音大一点"},
+        {"index": 2, "source_row": 3, "round_index": 2, "text": "点击设置"},
+        {"index": 2, "source_row": 3, "round_index": 2, "text": "点击通知"},
+    ]})
+    counts = job_path_success({"job": {"cases": [{
+        "case_id": "ERROR", "status": "error", "run_dir": str(capture),
+    }]}}, tmp_path)
+
+    assert counts["job"] == {
+        "overall": {"passed": 0, "count": 2},
+        "fast": {"passed": 0, "count": 1},
+        "medium": {"passed": 0, "count": 1},
+        "slow": {"passed": 0, "count": 0},
+    }
+
+
+def test_legacy_single_utterance_counts_without_a_path_or_round(tmp_path):
+    capture = tmp_path / "capture"
+    _write_json(capture, "case.json", {"case_id": "DEMO", "steps": [{"text": "点击设置"}]})
+    result = {"case_id": "DEMO", "run_dir": str(capture)}
+    counts = job_path_success({
+        "passed": {"cases": [{**result, "status": "passed"}]},
+        "failed": {"cases": [{**result, "status": "failed"}]},
+    }, tmp_path)
+
+    for verdict in ("passed", "failed"):
+        assert counts[verdict] == {
+            "overall": {"passed": int(verdict == "passed"), "count": 1},
+            "fast": {"passed": 0, "count": 0},
+            "medium": {"passed": 0, "count": 0},
+            "slow": {"passed": 0, "count": 0},
+        }

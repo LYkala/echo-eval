@@ -1,10 +1,14 @@
 "use client";
 
+import Link from "next/link";
+
 import { type FormEvent, useEffect, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
-import Link from "next/link";
+import { Braces, BrainCircuit, Cable, FileCog, Save, Settings2, SlidersHorizontal, TabletSmartphone } from "lucide-react";
 import { DeviceSettingsForm } from "@/components/device-settings-form";
+import { PageHeading } from "@/components/page-heading";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
 type ModelSettings = { path: string; models: Record<string, Record<string, unknown>> };
@@ -87,51 +91,78 @@ function ModelSettingsForm() {
     }
   }
 
-  const inputClass = "w-full rounded-md border bg-background px-3 py-2 text-sm";
+  const controlClass = "w-full rounded-md border border-input bg-card px-3 py-2 text-sm text-foreground focus-visible:border-primary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20";
+  const renderField = ({ key, label, kind }: (typeof fields)[number]) => (
+    <label key={key} className={`block min-w-0 space-y-1.5 text-sm ${key === "base_url" ? "sm:col-span-2" : ""}`}>
+      <span className="font-medium">{label}</span>
+      <Input
+        type={kind || "text"}
+        step={kind === "number" ? "any" : undefined}
+        value={values[key] ?? ""}
+        disabled={saving}
+        autoComplete={kind === "password" ? "new-password" : "off"}
+        placeholder={kind === "password" && data?.models[profile]?.api_key ? "已配置，留空保留" : undefined}
+        onChange={(event) => setValues((old) => ({ ...old, [key]: event.target.value }))}
+      />
+    </label>
+  );
+
   return (
-    <div className="space-y-4">
-      <p className="text-sm text-muted-foreground">评测流程使用 vl_eval。其他模型配置也可在这里维护。</p>
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      {message && <p role="status" className="text-sm">{message}</p>}
-      {!data && !error && <p className="text-sm text-muted-foreground">加载中…</p>}
+    <div className="space-y-5">
+      {error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</p>}
+      {message && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{message}</p>}
+      {!data && !error && <Card><p role="status" className="p-5 text-sm text-muted-foreground">加载模型配置…</p></Card>}
       {data && (
-        <form onSubmit={save} className="space-y-5 rounded-lg border bg-card p-5">
-          <label className="block max-w-sm space-y-2 text-sm">
-            <span>模型配置</span>
-            <select className={inputClass} value={profile} disabled={saving} onChange={(event) => {
-              setMessage("");
-              setError("");
-              select(data, event.target.value);
-            }}>
-              {[...new Set(["vl_eval", ...Object.keys(data.models)])].map((name) => (
-                <option key={name} value={name}>{name}</option>
-              ))}
-            </select>
-          </label>
-          <div className="grid gap-4 sm:grid-cols-2">
-            {fields.map(({ key, label, kind }) => (
-              <label key={key} className="block min-w-0 space-y-2 text-sm">
-                <span>{label}</span>
-                <Input
-                  type={kind || "text"}
-                  step={kind === "number" ? "any" : undefined}
-                  value={values[key] ?? ""}
-                  autoComplete={kind === "password" ? "new-password" : "off"}
-                  placeholder={kind === "password" && data.models[profile]?.api_key ? "已配置，留空保留" : undefined}
-                  onChange={(event) => setValues((old) => ({ ...old, [key]: event.target.value }))}
-                />
-              </label>
-            ))}
+        <form onSubmit={save} className="space-y-5">
+          <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+            <Card>
+              <div className="border-b px-5 py-4">
+                <h2 className="flex items-center gap-2 text-base font-semibold"><Cable aria-hidden="true" className="size-4 text-primary" />模型与接口</h2>
+                <p className="mt-1 text-sm text-muted-foreground">评测流程使用 <code className="rounded bg-secondary px-1.5 py-0.5 text-xs text-foreground">vl_eval</code>。</p>
+              </div>
+              <CardContent className="space-y-4 pt-5">
+                <label className="block max-w-sm space-y-1.5 text-sm">
+                  <span className="font-medium">模型配置</span>
+                  <select className={`${controlClass} h-10`} value={profile} disabled={saving} onChange={(event) => {
+                    setMessage("");
+                    setError("");
+                    select(data, event.target.value);
+                  }}>
+                    {[...new Set(["vl_eval", ...Object.keys(data.models)])].map((name) => (
+                      <option key={name} value={name}>{name}</option>
+                    ))}
+                  </select>
+                </label>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  {fields.filter(({ kind }) => kind !== "number").map(renderField)}
+                </div>
+              </CardContent>
+            </Card>
+            <Card>
+              <div className="border-b px-5 py-4">
+                <h2 className="flex items-center gap-2 text-base font-semibold"><SlidersHorizontal aria-hidden="true" className="size-4 text-primary" />请求参数</h2>
+              </div>
+              <CardContent className="space-y-5 pt-5">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  {fields.filter(({ kind }) => kind === "number").map(renderField)}
+                </div>
+                <label className="block space-y-1.5 border-t pt-4 text-sm">
+                  <span className="flex items-center gap-2 font-medium"><Braces aria-hidden="true" className="size-4 text-muted-foreground" />其他参数（JSON）</span>
+                  <textarea className={`${controlClass} min-h-28 resize-y font-mono`} value={extra} disabled={saving} spellCheck={false}
+                    onChange={(event) => setExtra(event.target.value)} />
+                </label>
+              </CardContent>
+            </Card>
           </div>
-          <label className="block space-y-2 text-sm">
-            <span>其他参数（JSON）</span>
-            <textarea className={`${inputClass} min-h-28 font-mono`} value={extra} spellCheck={false}
-              onChange={(event) => setExtra(event.target.value)} />
-          </label>
-          <div className="flex flex-wrap items-center gap-3">
-            <Button disabled={saving}>{saving ? "保存中…" : "保存配置"}</Button>
-            <p className="break-all text-xs text-muted-foreground">{data.path}</p>
-          </div>
+          <Card className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+            <div className="min-w-0 space-y-1">
+              <p className="flex items-center gap-2 text-sm font-medium"><FileCog aria-hidden="true" className="size-4 text-muted-foreground" />配置文件</p>
+              <p className="break-all font-mono text-xs text-muted-foreground">{data.path}</p>
+            </div>
+            <Button type="submit" disabled={saving}>
+              <Save aria-hidden="true" className="size-4" />{saving ? "保存中…" : "保存配置"}
+            </Button>
+          </Card>
         </form>
       )}
     </div>
@@ -139,17 +170,19 @@ function ModelSettingsForm() {
 }
 
 export function SystemSettings({ cloud }: { cloud: boolean }) {
-  const tabClass = "rounded-md px-4 py-2 text-sm font-medium text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=active]:bg-primary data-[state=active]:text-primary-foreground";
+  const tabClass = "flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg px-3.5 py-2.5 text-sm font-semibold text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=active]:bg-card data-[state=active]:text-primary data-[state=active]:shadow-sm sm:flex-initial";
   return (
-    <div className="animate-rise max-w-4xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="font-display text-3xl font-semibold">系统配置</h1>
-        {cloud && <Button asChild variant="outline"><Link href="/agents">中转设备管理</Link></Button>}
-      </div>
-      <Tabs.Root defaultValue="device" className="space-y-4">
-        <Tabs.List aria-label="系统配置分类" className="inline-flex flex-wrap gap-1 rounded-lg border bg-card p-1">
-          <Tabs.Trigger value="device" className={tabClass}>设备与评测</Tabs.Trigger>
-          <Tabs.Trigger value="models" className={tabClass}>模型配置</Tabs.Trigger>
+    <div className="mx-auto max-w-[80rem] animate-rise space-y-6">
+      <PageHeading
+        icon={Settings2}
+        title="系统配置"
+        description={cloud ? "管理云端评测默认值与模型服务。现场 S50 的连接地址在笔记本 Agent 中设置。" : "管理 S50 设备连接、采集与评测默认值，以及模型服务。"}
+        actions={cloud ? <Button asChild variant="outline"><Link href="/agents">中转设备管理</Link></Button> : undefined}
+      />
+      <Tabs.Root defaultValue="device" className="space-y-5">
+        <Tabs.List aria-label="系统配置分类" className="flex gap-1 rounded-xl border bg-secondary/70 p-1.5 sm:inline-flex">
+          <Tabs.Trigger value="device" className={tabClass}><TabletSmartphone aria-hidden="true" className="size-4" />设备与评测</Tabs.Trigger>
+          <Tabs.Trigger value="models" className={tabClass}><BrainCircuit aria-hidden="true" className="size-4" />模型配置</Tabs.Trigger>
         </Tabs.List>
         <Tabs.Content value="device" forceMount className="data-[state=inactive]:hidden">
           <DeviceSettingsForm />

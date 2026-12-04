@@ -90,7 +90,7 @@ export async function POST(req: Request) {
   if (body.action === "signal") {
     const state = getAgentState(agentId);
     if (state) updateAgentState({ ...state, connectionId, onlineAt });
-    const jobs = listJobs().filter((job) => job.remote);
+    const jobs = listJobs({ includeMetrics: false }).filter((job) => job.remote);
     const active = jobs.find((job) => job.status === "running");
     const ownJob = active?.remote?.agentId === agentId ? active : undefined;
     return json({
@@ -104,7 +104,7 @@ export async function POST(req: Request) {
       detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });
     if (!updated) return json({ error: "连接已失效" }, 409);
     if (body.action === "heartbeat") return json({ ok: true });
-    const jobs = listJobs().filter((job) => job.remote);
+    const jobs = listJobs({ includeMetrics: false }).filter((job) => job.remote);
     const active = jobs.find((job) => job.status === "running");
     if (active) return json({ job: null, blocked: active.id });
     if (body.deviceOk !== true) return json({ job: null });
@@ -125,7 +125,8 @@ export async function POST(req: Request) {
   }
 
   if (body.action === "recover") {
-    const active = listJobs().find((entry) => entry.status === "running" && entry.remote?.agentId === agentId);
+    const active = listJobs({ includeMetrics: false })
+      .find((entry) => entry.status === "running" && entry.remote?.agentId === agentId);
     if (!active?.remote?.claimId) return json({ job: null });
     return json({ job: { id: active.id, claimId: active.remote.claimId, attempt: active.remote.attempt } });
   }

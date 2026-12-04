@@ -136,3 +136,30 @@ def test_csv_export_preserves_input_and_protects_generated_text(tmp_path):
         "2026-12-01T15:00:02.250+08:00\n2026-12-01T15:00:04.000+08:00", "0.25\n-0.100001", "—\n慢路径",
     ]
     assert result[2][6:] == ["已停止", "'  =2+2", "", "", "", ""]
+
+
+@pytest.mark.parametrize(("verdict", "expected"), [("passed", "通过"), ("failed", "失败")])
+def test_manual_case_verdict_takes_precedence_over_automatic_round_results(tmp_path, verdict, expected):
+    source = tmp_path / "dataset.csv"
+    output = tmp_path / "result.csv"
+    with source.open("w", encoding="utf-8", newline="") as file:
+        csv.writer(file).writerows([
+            SOURCE_HEADERS,
+            ("SYS-1", "多轮用例", 1, "打开设置", "打开设置页", "快路径"),
+            ("SYS-1", "多轮用例", 2, "点击显示", "打开显示页", "慢路径"),
+        ])
+    artifacts = tmp_path / "artifacts"
+    capture = artifacts / "capture"
+    capture.mkdir(parents=True)
+    _write_json(capture, "evaluation.json", {"result_parsed": [
+        {"round": 1, "result": "success", "reason": "已打开设置"},
+        {"round": 2, "result": "failed", "reason": "未打开显示页"},
+    ]})
+
+    export_results(source, output, [
+        {"case_id": "SYS-1", "status": verdict, "manual_verdict": verdict, "run_dir": str(capture)},
+    ], artifacts)
+
+    with output.open(encoding="utf-8-sig", newline="") as file:
+        rows = list(csv.reader(file))
+    assert [row[6:8] for row in rows[1:]] == [[expected, f"整例手工标记：{expected}"]] * 2

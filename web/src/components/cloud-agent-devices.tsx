@@ -1,6 +1,8 @@
 "use client";
 
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { Network } from "lucide-react";
+import { PageHeading } from "@/components/page-heading";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -129,7 +131,7 @@ export function CloudAgentDevices() {
 
   return (
     <div className="animate-rise max-w-5xl space-y-5">
-      <h1 className="font-display text-3xl font-semibold">中转设备管理</h1>
+      <PageHeading icon={Network} title="中转设备管理" />
       {listError && <p role="alert" className="text-sm text-destructive">{listError}</p>}
       {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
 

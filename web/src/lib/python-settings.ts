@@ -2,12 +2,14 @@ import { spawn } from "node:child_process";
 import { repoRoot } from "@/lib/paths";
 import { pythonChildEnv } from "@/lib/python-env";
 
-export function runPythonSettings(module: string, label: string, body?: unknown) {
+export function runPythonModule(module: string, label: string, { args = [], body, timeoutMs = 10_000 }: {
+  args?: string[];
+  body?: unknown;
+  timeoutMs?: number;
+} = {}) {
   return new Promise<{ data: unknown; status: number }>((resolve) => {
     const python = process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3");
-    const args = ["-B", "-m", module];
-    if (body !== undefined) args.push("save");
-    const child = spawn(python, args, {
+    const child = spawn(python, ["-B", "-m", module, ...args], {
       cwd: repoRoot(), env: pythonChildEnv(), windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
     });
@@ -15,7 +17,7 @@ export function runPythonSettings(module: string, label: string, body?: unknown)
     const timer = setTimeout(() => {
       resolve({ data: { error: `${label}操作超时` }, status: 504 });
       child.kill();
-    }, 10_000);
+    }, timeoutMs);
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
     child.stdin.on("error", () => {});
     child.on("error", () => {
@@ -32,4 +34,8 @@ export function runPythonSettings(module: string, label: string, body?: unknown)
     });
     child.stdin.end(body === undefined ? undefined : JSON.stringify(body));
   });
+}
+
+export function runPythonSettings(module: string, label: string, body?: unknown) {
+  return runPythonModule(module, label, { args: body === undefined ? [] : ["save"], body });
 }

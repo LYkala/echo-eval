@@ -1,5 +1,11 @@
 import { Badge } from "@/components/ui/badge";
 
+const pathBadgeColors = new Map([
+  ["快路径", "border-emerald-200 bg-emerald-100 text-emerald-800"],
+  ["中路径", "border-yellow-200 bg-yellow-100 text-yellow-900"],
+  ["慢路径", "border-orange-200 bg-orange-100 text-orange-900"],
+]);
+
 const executionTime = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai",
   year: "numeric",
@@ -24,7 +30,7 @@ export function CasePathLabels({ pathLabels }: { pathLabels?: string[] }) {
   return (
     <ul className="flex flex-wrap gap-1.5" aria-label="语料用例分类">
       {pathLabels.map((label) => (
-        <li key={label}><Badge variant="outline">{label}</Badge></li>
+        <li key={label}><Badge variant="outline" className={pathBadgeColors.get(label)}>{label}</Badge></li>
       ))}
     </ul>
   );
@@ -33,11 +39,10 @@ export function CasePathLabels({ pathLabels }: { pathLabels?: string[] }) {
 export function CaseActualPaths({ paths }: { paths: Array<"fast" | "slow"> }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5 text-xs" aria-label="实际执行类型">
-      {paths.length ? paths.map((path) => (
-        <Badge key={path} variant={path === "fast" ? "pass" : "secondary"}>
-          {path === "fast" ? "快路径" : "慢路径"}
-        </Badge>
-      )) : <span className="text-muted-foreground">未确认</span>}
+      {paths.length ? paths.map((path) => {
+        const label = path === "fast" ? "快路径" : "慢路径";
+        return <Badge key={path} variant="outline" className={pathBadgeColors.get(label)}>{label}</Badge>;
+      }) : <span className="text-muted-foreground">未确认</span>}
     </span>
   );
 }

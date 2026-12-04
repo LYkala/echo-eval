@@ -3,6 +3,10 @@ setlocal
 cd /d "%~dp0" || goto :failed
 set "ECHO_EVAL_ROOT=%CD%"
 set "ECHO_EVAL_START_URL=http://127.0.0.1:59372"
+set "ECHO_EVAL_WEB_MODE=start"
+if /I "%~1"=="--dev" set "ECHO_EVAL_WEB_MODE=dev"
+if not "%~1"=="" if /I not "%~1"=="--dev" goto :usage
+if not "%~2"=="" goto :usage
 
 where.exe npm.cmd >nul 2>&1
 if errorlevel 1 (
@@ -40,10 +44,20 @@ powershell.exe -NoLogo -NoProfile -Command ^
     "for ($i = 0; $i -lt 20; $i++) { if (!(Get-NetTCPConnection -LocalPort $url.Port -State Listen -ErrorAction SilentlyContinue)) { exit 0 }; Start-Sleep -Milliseconds 250 }; throw ('Port ' + $url.Port + ' was not released.');"
 if errorlevel 1 goto :failed
 
+if "%ECHO_EVAL_WEB_MODE%"=="start" (
+    echo Building the web console...
+    call npm.cmd run build
+    if errorlevel 1 goto :failed
+)
+
 echo Starting Echo Eval at %ECHO_EVAL_START_URL%
 echo Press Ctrl+C to stop the server.
-call npm.cmd run dev
+call npm.cmd run %ECHO_EVAL_WEB_MODE%
 exit /b %ERRORLEVEL%
+
+:usage
+echo Usage: start.cmd [--dev]
+exit /b 2
 
 :failed
 echo Echo Eval could not start. See the message above.

@@ -48,11 +48,14 @@ tts:
 run:
   step_wait_sec: 3
   head_delay_sec: 1
+  # 最后一条语料的观察窗口结束后额外录制的秒数
   tail_sec: 0
-  # 每条结束后按系统 Home，再等待后再开下一条（失败仅告警）
+  # 每条用例结束后按一次系统 Home，再等一会再开下一条
   return_home_after_case: true
   return_home_wait_sec: 2
-  # 设备串行；抽帧+评判后台并行（false=恢复同步）
+  # 每条用例取证完成后，将系统和媒体音量设为 0
+  mute_after_case: false
+  # 设备串行，抽帧和评判后台并行。设为 false 可恢复同步执行。
   judge_async: true
   judge_parallel: 3
   wake_enabled: true

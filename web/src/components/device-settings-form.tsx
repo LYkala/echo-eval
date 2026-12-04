@@ -1,8 +1,9 @@
 "use client";
 
 import { type FormEvent, useEffect, useState } from "react";
-import { ChevronDown } from "lucide-react";
+import { AudioLines, FileCog, ListChecks, Mic, Save, SlidersHorizontal, Speaker, TabletSmartphone, Timer, Video, Volume2, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
 type Value = string | number | boolean | string[] | Record<string, number> | null;
@@ -15,12 +16,12 @@ type DeviceSettings = {
   values: Settings;
 };
 
-const sections: { key: string; title: string; labels: Record<string, string> }[] = [
-  { key: "adb", title: "S50 设备连接", labels: {
+const sections: { key: string; title: string; icon: LucideIcon; labels: Record<string, string> }[] = [
+  { key: "adb", title: "S50 设备连接", icon: TabletSmartphone, labels: {
     host: "S50 IP 地址", port: "ADB 端口", serial: "设备序列号",
     adb_path: "ADB 路径", connect_timeout_sec: "连接超时（秒）",
   } },
-  { key: "capture", title: "录屏与抽帧", labels: {
+  { key: "capture", title: "录屏与抽帧", icon: Video, labels: {
     backend: "录屏方式", duration_sec: "单次录屏时长（秒）", fps: "抽帧帧率（帧/秒）",
     remote_dir: "设备端录屏目录", remote_filename: "设备端录屏文件名", local_dir: "本机产物目录",
     ffmpeg_path: "FFmpeg 路径", scrcpy_path: "scrcpy 路径", scrcpy_max_size: "scrcpy 视频最长边（像素）",
@@ -28,37 +29,38 @@ const sections: { key: string; title: string; labels: Record<string, string> }[]
     scrcpy_audio_encoder: "scrcpy 音频编码器", scrcpy_require_audio: "要求录制音轨",
     scrcpy_extra_args: "scrcpy 附加参数（每行一项）",
   } },
-  { key: "tts", title: "TTS 与语音库", labels: {
+  { key: "tts", title: "TTS 与语音库", icon: Speaker, labels: {
     backend: "TTS 后端", voice: "音色", rate: "语速调整", lookup_dir: "文件模式音频目录",
     fallback_sapi: "Edge TTS 失败时回退到 SAPI", library_dir: "预合成语音库目录", prefer_library: "优先使用预合成语音库",
   } },
-  { key: "run", title: "用例执行与唤醒", labels: {
+  { key: "run", title: "用例执行与唤醒", icon: SlidersHorizontal, labels: {
     step_wait_sec: "每条语料的默认等待（秒）", head_delay_sec: "开录后等待（秒）", tail_sec: "观察结束后额外录制（秒）",
     return_home_after_case: "用例结束后返回桌面", return_home_wait_sec: "返回桌面后等待（秒）",
     judge_async: "后台并行判分", judge_parallel: "判分并发数", wake_enabled: "用例开始前唤醒",
     wake_text: "唤醒词", wake_wait_sec: "唤醒后等待（秒）", skip_launch_ads: "尝试跳过开屏广告",
     use_text_interface: "默认使用 S50 文字接口（ADB）",
+    mute_after_case: "默认在用例结束后将音量设为 0",
   } },
-  { key: "precondition", title: "预置条件", labels: {
+  { key: "precondition", title: "预置条件", icon: ListChecks, labels: {
     enabled: "执行预置条件", coverage_check: "开测前检查校准覆盖", verify_after_replay: "回放后复核",
     max_retries: "最大重试次数", step_settle_sec: "每步默认等待（秒）",
     step_settle_overrides: "指定步骤等待时间（JSON）", cache_dir: "校准缓存目录", packages_path: "App 包名配置路径",
   } },
-  { key: "asr", title: "ASR 识别评判", labels: {
+  { key: "asr", title: "ASR 识别评判", icon: Mic, labels: {
     enabled: "启用 ASR 评判", capture_mode: "截图采集方式", interval_sec: "采图间隔（秒）",
     window_sec: "采图窗口（秒）", early_stop: "允许提前停止采图", early_stop_stable_frames: "提前停止所需稳定帧数",
     bottom_band_ratio: "底部识别区域高度占比", ignore_texts: "忽略的提示文本（每行一条）",
   } },
-  { key: "latency", title: "端到端时延", labels: {
+  { key: "latency", title: "端到端时延", icon: Timer, labels: {
     enabled: "启用时延统计", fps: "图像分析帧率（帧/秒）", window_sec: "指令执行等待窗口（秒）",
     bottom_band_ratio: "图像分析忽略的底部占比", change_threshold: "图像分析画面变化阈值",
   } },
-  { key: "mos", title: "音质 MOS", labels: {
+  { key: "mos", title: "音质 MOS", icon: AudioLines, labels: {
     enabled: "启用 MOS 评判", source: "音频来源", window_sec: "采音窗口（秒）", sample_rate: "采样率（Hz）",
     min_speech_sec: "最短有效语音（秒）", ignore_non_speech: "忽略非语音音频",
     input_format: "主机录音输入格式", input_device: "主机录音设备",
   } },
-  { key: "stimulus", title: "录屏调试音频", labels: {
+  { key: "stimulus", title: "录屏调试音频", icon: Volume2, labels: {
     enabled: "录屏调试时播放音频", type: "音频类型", path: "音频文件路径",
     play_device: "播放设备", start_delay_sec: "开录后播放延迟（秒）",
   } },
@@ -81,7 +83,7 @@ const hints: Record<string, string> = {
   "asr.ignore_texts": "留空时恢复默认提示文本。",
 };
 
-const controlClass = "w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+const controlClass = "w-full rounded-md border border-input bg-card px-3 py-2 text-sm focus-visible:border-primary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/20";
 
 function displayValue(value: Value): string | boolean {
   if (typeof value === "boolean") return value;
@@ -117,6 +119,7 @@ export function DeviceSettingsForm() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [activeSection, setActiveSection] = useState("adb");
 
   useEffect(() => {
     async function load() {
@@ -169,27 +172,36 @@ export function DeviceSettingsForm() {
   }
 
   if (!data) return error
-    ? <p role="alert" className="text-sm text-destructive">{error}</p>
-    : <p className="text-sm text-muted-foreground">加载设备配置…</p>;
+    ? <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</p>
+    : <Card><p role="status" className="p-5 text-sm text-muted-foreground">加载设备配置…</p></Card>;
+
+  const section = sections.find(({ key }) => key === activeSection) ?? sections[0];
+  const SectionIcon = section.icon;
 
   return (
-    <form onSubmit={save} noValidate className="space-y-3">
-      <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border bg-card p-4">
-        <div className="min-w-0 space-y-1 text-sm">
-          <p className="break-all text-muted-foreground">默认配置 <span className="font-mono text-xs">{data.base_path}</span></p>
-          {data.has_overrides && <p className="break-all text-muted-foreground">网页覆盖 <span className="font-mono text-xs">{data.override_path}</span></p>}
-          {error && <p role="alert" className="text-destructive">{error}</p>}
-          {message && <p role="status">{message}</p>}
-        </div>
-        <Button disabled={saving || !Object.keys(draft).length}>{saving ? "保存中…" : "保存设备配置"}</Button>
-      </div>
-      {sections.map((section) => (
-        <details key={section.key} open={section.key === "adb"} className="group rounded-lg border bg-card">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 p-4 font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
-            {section.title}
-            <ChevronDown aria-hidden="true" className="h-4 w-4 text-muted-foreground group-open:rotate-180" />
-          </summary>
-          <fieldset disabled={saving} className="grid gap-4 border-t p-4 sm:grid-cols-2">
+    <form onSubmit={save} noValidate className="space-y-5">
+      <div className="grid items-start gap-5 xl:grid-cols-[13.5rem_minmax(0,1fr)]">
+        <Card>
+          <div className="border-b px-4 py-3 text-sm font-semibold">配置分组</div>
+          <div className="flex flex-wrap gap-1 p-2 xl:flex-col" role="group" aria-label="设备配置分组">
+            {sections.map(({ key, title, icon: Icon }) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={key === activeSection}
+                className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-primary/10 aria-pressed:font-semibold aria-pressed:text-primary xl:w-full"
+                onClick={() => setActiveSection(key)}
+              >
+                <Icon aria-hidden="true" className="size-4 shrink-0" />{title}
+              </button>
+            ))}
+          </div>
+        </Card>
+        <Card>
+          <div className="border-b px-5 py-4">
+            <h2 className="flex items-center gap-2 text-base font-semibold"><SectionIcon aria-hidden="true" className="size-4 text-primary" />{section.title}</h2>
+          </div>
+          <fieldset disabled={saving} className="grid min-w-0 gap-4 p-5 md:grid-cols-2">
             {Object.entries(data.values[section.key] ?? {}).map(([key, original]) => {
               const field = `${section.key}.${key}`;
               const value = draft[section.key]?.[key] ?? displayValue(original);
@@ -200,24 +212,27 @@ export function DeviceSettingsForm() {
               };
               if (typeof value === "boolean") {
                 return (
-                  <label key={key} className="flex min-h-10 cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-sm">
-                    <input type="checkbox" checked={value} onChange={(event) => update(event.target.checked)} className="h-4 w-4 accent-primary" />
-                    {label}
+                  <label key={key} className="flex min-h-11 cursor-pointer items-center justify-between gap-3 rounded-lg border bg-secondary/30 px-3 py-2 text-sm font-medium">
+                    <span>{label}</span>
+                    <span className="relative shrink-0">
+                      <input type="checkbox" checked={value} onChange={(event) => update(event.target.checked)} className="peer sr-only" />
+                      <span aria-hidden="true" className="block h-5 w-9 rounded-full bg-slate-300 transition-colors after:absolute after:left-0.5 after:top-0.5 after:size-4 after:rounded-full after:bg-white after:shadow-sm after:transition-transform peer-checked:bg-primary peer-checked:after:translate-x-4 peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-disabled:opacity-60" />
+                    </span>
                   </label>
                 );
               }
               const choices = options[field];
               const multiline = original !== null && typeof original === "object";
               return (
-                <label key={key} className={`block min-w-0 space-y-2 text-sm ${multiline ? "sm:col-span-2" : ""}`}>
-                  <span>{label}</span>
+                <label key={key} className={`block min-w-0 space-y-1.5 text-sm ${multiline ? "md:col-span-2" : ""}`}>
+                  <span className="font-medium">{label}</span>
                   {choices ? (
-                    <select className={controlClass} value={value} onChange={(event) => update(event.target.value)}>
+                    <select className={`${controlClass} h-10`} value={value} onChange={(event) => update(event.target.value)}>
                       {!(value in choices) && <option value={value}>{value}</option>}
                       {Object.entries(choices).map(([option, name]) => <option key={option} value={option}>{name}</option>)}
                     </select>
                   ) : multiline ? (
-                    <textarea className={`${controlClass} font-mono`} rows={3} value={value} spellCheck={false} onChange={(event) => update(event.target.value)} />
+                    <textarea className={`${controlClass} resize-y font-mono`} rows={3} value={value} spellCheck={false} onChange={(event) => update(event.target.value)} />
                   ) : (
                     <Input type={typeof original === "number" ? "number" : "text"} step="any" value={value}
                       autoComplete="off" onChange={(event) => update(event.target.value)} />
@@ -227,8 +242,20 @@ export function DeviceSettingsForm() {
               );
             })}
           </fieldset>
-        </details>
-      ))}
+        </Card>
+      </div>
+      {error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</p>}
+      {message && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{message}</p>}
+      <Card className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+        <div className="min-w-0 space-y-1 break-all text-xs text-muted-foreground">
+          <p className="mb-2 flex items-center gap-2 text-sm font-medium text-foreground"><FileCog aria-hidden="true" className="size-4 text-muted-foreground" />配置来源</p>
+          <p>默认配置 <span className="font-mono">{data.base_path}</span></p>
+          {data.has_overrides && <p>网页覆盖 <span className="font-mono">{data.override_path}</span></p>}
+        </div>
+        <Button type="submit" disabled={saving || !Object.keys(draft).length}>
+          <Save aria-hidden="true" className="size-4" />{saving ? "保存中…" : "保存设备配置"}
+        </Button>
+      </Card>
     </form>
   );
 }

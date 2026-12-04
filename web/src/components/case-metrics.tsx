@@ -1,6 +1,7 @@
 "use client";
 
 import { Badge } from "@/components/ui/badge";
+import { AudioLines, Timer, Waves } from "lucide-react";
 import { CaseActualPaths } from "@/components/case-execution-details";
 
 type AsrUtterance = {
@@ -85,9 +86,9 @@ function pct(n: number | null | undefined): string {
 
 function Stat({ label, value }: { label: string; value: string | number }) {
   return (
-    <div className="rounded-md border border-border/70 bg-secondary/40 px-3 py-2 text-center">
-      <div className="text-[11px] text-muted-foreground">{label}</div>
-      <div className="text-lg font-semibold tabular-nums">{value}</div>
+    <div className="min-w-0 rounded-lg border bg-muted/60 px-3 py-3">
+      <div className="text-xs text-muted-foreground">{label}</div>
+      <div className="mt-0.5 text-lg font-semibold tabular-nums">{value}</div>
     </div>
   );
 }
@@ -111,18 +112,18 @@ export function CaseMetricsPanels({
   const showMos = mos && (mos.enabled !== false || (mos.total ?? 0) > 0);
   if (!showAsr && !showLat && !showMos) {
     return (
-      <p className="text-sm text-muted-foreground">
+      <p className="rounded-xl border bg-card px-5 py-4 text-sm text-muted-foreground">
         暂无 ASR / 时延 / MOS 数据（可能未启用或用例尚未写完指标文件）。
       </p>
     );
   }
 
   return (
-    <div className="space-y-8">
+    <div className="min-w-0 space-y-5">
       {showAsr ? (
-        <section className="space-y-3">
+        <section className="min-w-0 space-y-3 rounded-xl border bg-card p-4 shadow-sm sm:p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="font-display text-xl font-semibold">ASR 准确率</h2>
+            <h2 className="flex items-center gap-2 text-base font-semibold"><AudioLines className="size-4 text-primary" aria-hidden="true" />ASR 准确率</h2>
             <span className="text-xs text-muted-foreground">与 GUI 成功率互不影响</span>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -131,9 +132,9 @@ export function CaseMetricsPanels({
             <Stat label="失败句" value={asr.failed ?? 0} />
             <Stat label="总句数" value={asr.total ?? 0} />
           </div>
-          <ul className="space-y-2">
+          <ul className="divide-y">
             {(asr.utterances || []).map((u, i) => (
-              <li key={i} className="rounded-md border bg-card/70 px-3 py-2 text-sm">
+              <li key={i} className="px-1 py-2.5 text-sm [overflow-wrap:anywhere]">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">第 {u.index ?? i + 1} 句</span>
                   {u.passed ? (
@@ -161,6 +162,7 @@ export function CaseMetricsPanels({
                     key={f.url}
                     src={f.url}
                     alt={f.name}
+                    loading="lazy"
                     className="h-28 w-auto shrink-0 rounded border bg-black/5 object-contain"
                     title={f.name}
                   />
@@ -172,9 +174,10 @@ export function CaseMetricsPanels({
       ) : null}
 
       {showLat ? (
-        <section className="space-y-3">
+        <section className="min-w-0 space-y-3 rounded-xl border bg-card p-4 shadow-sm sm:p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="font-display text-xl font-semibold">
+            <h2 className="flex items-center gap-2 text-base font-semibold">
+              <Timer className="size-4 text-primary" aria-hidden="true" />
               {fromSecperf ? "时延与实际执行类型" : latency.start_event === "text_broadcast_return" ? "文字指令时延" : "端到端时延"}
             </h2>
             <span className="text-xs text-muted-foreground">
@@ -196,9 +199,9 @@ export function CaseMetricsPanels({
             <Stat label={fromSecperf ? "未见目标动作" : "无操控"} value={latency.no_action ?? 0} />
             <Stat label="总句数" value={latency.total ?? 0} />
           </div>
-          <ul className="space-y-2">
+          <ul className="divide-y">
             {(latency.utterances || []).map((u, i) => (
-              <li key={i} className="rounded-md border bg-card/70 px-3 py-2 text-sm">
+              <li key={i} className="px-1 py-2.5 text-sm [overflow-wrap:anywhere]">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">第 {u.index ?? i + 1} 句 {u.text || ""}</span>
                   {fromSecperf ? <CaseActualPaths paths={u.actual_path ? [u.actual_path] : []} /> : null}
@@ -230,9 +233,9 @@ export function CaseMetricsPanels({
       ) : null}
 
       {showMos ? (
-        <section className="space-y-3">
+        <section className="min-w-0 space-y-3 rounded-xl border bg-card p-4 shadow-sm sm:p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="font-display text-xl font-semibold">TTS MOS</h2>
+            <h2 className="flex items-center gap-2 text-base font-semibold"><Waves className="size-4 text-primary" aria-hidden="true" />TTS MOS</h2>
             <span className="text-xs text-muted-foreground">主机麦 · 无回复记 N/A</span>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -248,9 +251,9 @@ export function CaseMetricsPanels({
             <Stat label="N/A" value={mos.na ?? 0} />
             <Stat label="总句数" value={mos.total ?? 0} />
           </div>
-          <ul className="space-y-2">
+          <ul className="divide-y">
             {(mos.utterances || []).map((u, i) => (
-              <li key={i} className="rounded-md border bg-card/70 px-3 py-2 text-sm">
+              <li key={i} className="px-1 py-2.5 text-sm [overflow-wrap:anywhere]">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">第 {u.index ?? i + 1} 句</span>
                   {u.status === "scored" ? (

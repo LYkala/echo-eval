@@ -1,34 +1,23 @@
-import { ensureDemoJob, listJobs } from "@/lib/jobs";
+import Link from "next/link";
+import { ClipboardList, Plus } from "lucide-react";
+import { ensureDemoJob, listJobSummaries } from "@/lib/jobs";
+import { PageHeading } from "@/components/page-heading";
 import { RunsListClient } from "@/components/runs-list-client";
+import { Button } from "@/components/ui/button";
 
 export const dynamic = "force-dynamic";
 
 export default function RunsPage() {
   ensureDemoJob();
-  const jobs = listJobs().map((j) => ({
-    id: j.id,
-    datasetName: j.datasetName,
-    backend: j.backend,
-    status: j.status,
-    completed: j.completed,
-    startedAt: j.startedAt,
-    finishedAt: j.finishedAt,
-    pauseState: j.pauseState,
-    demo: j.demo,
-    passed: j.passed,
-    failed: j.failed,
-    errors: j.errors,
-    mediaPurged: j.mediaPurged,
-    mediaBytesFreed: j.mediaBytesFreed,
-  }));
+  const jobs = listJobSummaries();
   return (
-    <div className="mx-auto max-w-4xl animate-rise space-y-6">
-      <div className="space-y-1">
-        <h1 className="text-xl font-semibold tracking-tight">任务管理</h1>
-        <p className="text-sm text-muted-foreground">
-          本机 artifacts/web/jobs 下的评测记录。可清理录屏等大文件以释放磁盘。
-        </p>
-      </div>
+    <div className="animate-rise space-y-6">
+      <PageHeading
+        icon={ClipboardList}
+        title="任务管理"
+        description="查看评测任务的状态和结果，或清理已结束任务的录屏。"
+        actions={<Button asChild><Link href="/run"><Plus className="size-4" aria-hidden="true" />新建测试</Link></Button>}
+      />
       <RunsListClient initialJobs={jobs} />
     </div>
   );

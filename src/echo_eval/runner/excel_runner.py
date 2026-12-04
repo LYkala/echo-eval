@@ -40,7 +40,7 @@ from echo_eval.device.adb import AdbClient, AdbError
 from echo_eval.device.app_cleanup import CaseAppCleanup
 from echo_eval.device.launch_ads import LAUNCH_AD_WINDOW_SEC, launch_app_name, skip_launch_ad
 from echo_eval.device.secperf import summarize_secperf
-from echo_eval.device.system_controls import read_system_snapshot
+from echo_eval.device.system_controls import read_system_snapshot, set_media_volume, set_system_volume
 from echo_eval.judge.asr import judge_asr_utterance
 from echo_eval.judge.mos import judge_mos_utterance
 from echo_eval.judge.service import JudgeError, judge_images
@@ -325,6 +325,20 @@ def _return_to_system_home(
     return info
 
 
+def _reset_case_volume(adb: AdbClient, case_id: str) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    for stream, set_volume in (("system_volume", set_system_volume), ("media_volume", set_media_volume)):
+        try:
+            command = set_volume(adb, 0)
+        except (AdbError, OSError) as exc:
+            results[stream] = {"ok": False, "error": str(exc)}
+            print(f"[echo-eval][warn] 音量归零失败 case={case_id} stream={stream}: {exc}", flush=True)
+        else:
+            results[stream] = {"ok": True, "index": 0, "command": command}
+            print(f"[echo-eval] 音量已归零 case={case_id} stream={stream}", flush=True)
+    return results
+
+
 def _prog_device(
     case: EvalCase,
     *,
@@ -395,6 +409,8 @@ def capture_one_case(
         )
     except BaseException:
         cleanup.stop(adb, case_id=case.case_id)
+        if cfg.run.mute_after_case:
+            _reset_case_volume(adb, case.case_id)
         raise
 
 
@@ -1188,6 +1204,8 @@ def _capture_one_case(
         cfg, adb=adb, case_id=case.case_id, phase="after_pull", wait=True
     )
     timeline["return_home_after_pull"] = home_after_pull
+    if cfg.run.mute_after_case:
+        timeline["volume_reset_after_case"] = _reset_case_volume(adb, case.case_id)
     timeline["device_finished_at"] = datetime.now(timezone.utc).isoformat()
     (run_dir / "timeline.json").write_text(
         json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8"
