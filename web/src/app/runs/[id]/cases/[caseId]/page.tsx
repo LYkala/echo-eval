@@ -1,13 +1,17 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { ArrowLeft, Camera, ClipboardCheck, FileText, ListChecks, Target } from "lucide-react";
 import { getCaseDetail } from "@/lib/jobs";
 import { loadJobPathLabels } from "@/lib/job-case-metadata";
-import { getJobCaseStatus } from "@/lib/job-case-status";
+import { getJobCaseStatus, getManualCaseVerdict } from "@/lib/job-case-status";
 import { caseListHref, parseCaseListQuery, type CaseListQuery } from "@/lib/run-case-list-query";
 import { Badge } from "@/components/ui/badge";
+import { Card, CardContent } from "@/components/ui/card";
 import { CaseExecutionError, CaseExecutionTimes, CasePathLabels } from "@/components/case-execution-details";
 import { CaseMedia } from "@/components/case-media";
 import { CaseMetricsPanels } from "@/components/case-metrics";
+import { CaseVerdictControl } from "@/components/case-verdict-control";
+import { PageHeading } from "@/components/page-heading";
 
 export const dynamic = "force-dynamic";
 
@@ -23,16 +27,22 @@ export default async function CaseDetailPage({
   if (!detail) notFound();
   const returnHref = `${caseListHref(id, parseCaseListQuery(query))}#case-results`;
   const progress = detail.job.progress?.cases.find((row) => row.case_id === detail.result.case_id);
-  const status = getJobCaseStatus(detail.result, progress, detail.job.status);
+  const automaticStatus = getJobCaseStatus(detail.result, progress, detail.job.status);
+  const manualVerdict = getManualCaseVerdict(detail.job, detail.result.case_id);
+  const status = manualVerdict ?? automaticStatus;
+  const canMark = !detail.job.demo && !["queued", "running"].includes(detail.job.status);
   const pathLabels = progress?.path_labels ?? detail.result.path_labels
     ?? (await loadJobPathLabels(detail.job)).get(detail.result.case_id);
 
-  const steps =
-    (detail.caseJson as { steps?: { text: string; wait_sec: number }[] } | null)?.steps || [];
-  const textMode = (detail.caseJson as { input_mode?: string } | null)?.input_mode === "text";
-  const expected =
-    (detail.caseJson as { expected?: string } | null)?.expected ||
-    ((detail.evaluation as { result_parsed?: unknown }) ? "" : "");
+  const storedCase = detail.caseJson as {
+    steps?: { text: string; wait_sec: number }[];
+    input_mode?: string;
+    expected?: string;
+    exceptions?: string[];
+  } | null;
+  const steps = storedCase?.steps || [];
+  const textMode = storedCase?.input_mode === "text";
+  const expected = storedCase?.expected || storedCase?.exceptions?.join("\n");
   const parsed =
     (
       detail.evaluation as {
@@ -44,89 +54,107 @@ export default async function CaseDetailPage({
   const badgeLabel = mode === "adb_system_settings" ? "ADB" : mode === "adb_and_gui" ? "ADB / GUI" : "GUI";
 
   return (
-    <div className="animate-rise space-y-8">
-      <header className="space-y-3">
-        <Link href={returnHref} className="text-sm text-muted-foreground hover:text-foreground">
-          ← 返回任务
-        </Link>
-        <div className="grid items-start gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.45fr)_minmax(0,0.9fr)_minmax(0,1fr)_auto] lg:items-center">
-          <div className="min-w-0 [overflow-wrap:anywhere]">
-            <h1 className="font-display text-3xl font-semibold">{detail.result.case_id}</h1>
-            <p className="mt-1 text-sm text-muted-foreground">{detail.result.name}</p>
-          </div>
-          <div className="min-w-0 space-y-1.5">
-            <p className="text-xs text-muted-foreground">用例分类</p>
-            {pathLabels?.length ? <CasePathLabels pathLabels={pathLabels} /> : <p className="text-sm">—</p>}
-          </div>
-          <CaseExecutionTimes
-            startedAt={progress?.started_at || detail.result.started_at}
-            finishedAt={progress?.finished_at || detail.result.finished_at}
-          />
-          <div className="justify-self-start sm:justify-self-end">
+    <div className="animate-rise space-y-6">
+      <PageHeading
+        icon={ClipboardCheck}
+        title={detail.result.case_id}
+        description={detail.result.name !== detail.result.case_id ? detail.result.name : undefined}
+        actions={
+          <>
             {status === "passed" ? (
-              <Badge variant="pass">{badgeLabel} PASS</Badge>
+              <Badge variant="pass">{manualVerdict ? "手工通过" : `${badgeLabel} PASS`}</Badge>
             ) : status === "failed" ? (
-              <Badge variant="fail">{badgeLabel} FAIL</Badge>
+              <Badge variant="fail">{manualVerdict ? "手工失败" : `${badgeLabel} FAIL`}</Badge>
             ) : status === "error" ? (
               <Badge variant="fail">错误</Badge>
             ) : (
               <Badge variant="secondary">—</Badge>
             )}
-          </div>
+            {canMark ? <CaseVerdictControl jobId={id} caseId={detail.result.case_id} verdict={manualVerdict} /> : null}
+          </>
+        }
+      >
+        <Link href={returnHref} className="inline-flex items-center gap-2 text-sm font-medium text-muted-foreground hover:text-primary">
+          <ArrowLeft className="size-4" aria-hidden="true" /> 返回任务
+        </Link>
+      </PageHeading>
+
+      <Card className="grid items-start gap-4 px-4 py-4 sm:grid-cols-2 sm:px-5">
+        <div className="min-w-0 space-y-1.5">
+          <p className="text-xs font-medium text-muted-foreground">用例分类</p>
+          {pathLabels?.length ? <CasePathLabels pathLabels={pathLabels} /> : <p className="text-sm">—</p>}
         </div>
-      </header>
+        <CaseExecutionTimes
+          startedAt={progress?.started_at || detail.result.started_at}
+          finishedAt={progress?.finished_at || detail.result.finished_at}
+        />
+      </Card>
 
-      {status === "error" ? <CaseExecutionError reason={progress?.error || detail.result.error} /> : null}
+      {automaticStatus === "error" ? <CaseExecutionError reason={progress?.error || detail.result.error} /> : null}
 
-      <section className="space-y-3">
-        <h2 className="font-display text-xl font-semibold">
-          {textMode ? "测试步骤 / ADB 文字指令" : "测试步骤 / 音频"}
-        </h2>
-        <ol className="space-y-2 text-sm">
-          {steps.map((s, i) => (
-            <li key={i} className="rounded-md border bg-card/70 px-3 py-2">
-              <span className="font-medium">
-                {i + 1}. {s.text}
-              </span>
-              <span className="ml-2 text-muted-foreground">wait {s.wait_sec}s</span>
-            </li>
-          ))}
-        </ol>
-        {detail.job.mediaPurged && !detail.video && !(detail.frames || []).length ? (
-          <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-sm text-muted-foreground">
-            该任务媒体已瘦身清理（录屏/截帧/步骤音频已删除），评判文字结果仍保留。可在「任务管理」查看清理状态。
-          </p>
-        ) : (
-          <CaseMedia audios={detail.audios} frames={detail.frames} video={detail.video} />
-        )}
-      </section>
-
-      <section className="space-y-3">
-        <h2 className="font-display text-xl font-semibold">预期结果</h2>
-        <pre className="whitespace-pre-wrap rounded-md border bg-card/70 p-3 text-sm">
-          {expected ||
-            (detail.caseJson as { exceptions?: string[] } | null)?.exceptions?.join("\n") ||
-            "—"}
-        </pre>
-      </section>
-
-      <section className="space-y-3">
-        <h2 className="font-display text-xl font-semibold">{badgeLabel} 评判</h2>
-        <ul className="space-y-2">
-          {parsed.length ? (
-            parsed.map((p, i) => (
-              <li key={i} className="rounded-md border bg-card/70 px-3 py-2 text-sm">
-                <div className="font-medium">
-                  {p.expectation || "预期结果"} · {p.result === "needs_review" ? "需复核" : p.result}
-                </div>
-                <div className="break-all text-muted-foreground">{p.reason}</div>
-              </li>
-            ))
+      <Card>
+        <h2 className="flex items-center gap-2 px-5 pb-3 pt-5 text-base font-semibold"><Camera className="size-4 text-primary" aria-hidden="true" />执行证据</h2>
+        <CardContent>
+          {detail.job.mediaPurged && !detail.video && !(detail.frames || []).length ? (
+            <p className="rounded-lg border bg-muted px-4 py-3 text-sm text-muted-foreground">
+              已清理录屏、截帧和步骤音频。评判文字结果仍可查看。
+            </p>
           ) : (
-            <li className="text-sm text-muted-foreground">无解析结果</li>
+            <CaseMedia audios={detail.audios} frames={detail.frames} video={detail.video} />
           )}
-        </ul>
-      </section>
+        </CardContent>
+      </Card>
+
+      <div className="grid min-w-0 gap-4 lg:grid-cols-2">
+        <Card>
+          <h2 className="flex items-center gap-2 px-5 pb-3 pt-5 text-base font-semibold"><ListChecks className="size-4 text-primary" aria-hidden="true" />{textMode ? "ADB 文字指令" : "测试步骤"}</h2>
+          <CardContent>
+            {steps.length ? (
+              <ol className="divide-y rounded-lg border bg-muted/40 text-sm">
+                {steps.map((s, i) => (
+                  <li key={i} className="flex flex-wrap items-baseline gap-x-2 gap-y-1 px-3 py-2.5">
+                    <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{i + 1}. {s.text}</span>
+                    <span className="shrink-0 text-xs text-muted-foreground">等待 {s.wait_sec}s</span>
+                  </li>
+                ))}
+              </ol>
+            ) : <p className="text-sm text-muted-foreground">暂无测试步骤</p>}
+          </CardContent>
+        </Card>
+        <Card>
+          <h2 className="flex items-center gap-2 px-5 pb-3 pt-5 text-base font-semibold"><Target className="size-4 text-primary" aria-hidden="true" />预期结果</h2>
+          <CardContent>
+            <p className="whitespace-pre-wrap rounded-lg border bg-muted/40 px-3 py-2.5 text-sm leading-relaxed [overflow-wrap:anywhere]">
+              {expected || "—"}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <h2 className="flex items-center gap-2 px-5 pb-3 pt-5 text-base font-semibold"><ClipboardCheck className="size-4 text-primary" aria-hidden="true" />{manualVerdict ? "原始 " : ""}{badgeLabel} 评判</h2>
+        <CardContent>
+          <ul className={parsed.length ? "divide-y rounded-lg border bg-muted/40" : undefined}>
+            {parsed.length ? (
+              parsed.map((p, i) => (
+                <li key={i} className="px-3 py-2.5 text-sm">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium [overflow-wrap:anywhere]">{p.expectation || "预期结果"}</span>
+                    {p.result ? (
+                      <Badge variant={p.result === "success" ? "pass" : p.result === "failed" ? "fail" : "secondary"}>
+                        {p.result === "success" ? "通过" : p.result === "failed" ? "失败" : p.result === "needs_review" ? "需复核" : p.result}
+                      </Badge>
+                    ) : null}
+                  </div>
+                  <div className="mt-1.5 text-muted-foreground [overflow-wrap:anywhere]">{p.reason}</div>
+                </li>
+              ))
+            ) : (
+              <li className="text-sm text-muted-foreground">无解析结果</li>
+            )}
+          </ul>
+        </CardContent>
+      </Card>
 
       <CaseMetricsPanels
         asr={detail.asr as never}
@@ -137,12 +165,14 @@ export default async function CaseDetailPage({
       />
 
       {detail.report ? (
-        <section className="space-y-3">
-          <h2 className="font-display text-xl font-semibold">报告</h2>
-          <pre className="whitespace-pre-wrap rounded-md border bg-card/70 p-3 text-sm">
-            {detail.report}
-          </pre>
-        </section>
+        <Card>
+          <details>
+            <summary className="cursor-pointer px-5 py-4 text-base font-semibold text-foreground marker:text-primary">
+              <span className="ml-2 inline-flex items-center gap-2"><FileText className="size-4 text-primary" aria-hidden="true" />运行报告</span>
+            </summary>
+            <pre className="mx-5 mb-5 whitespace-pre-wrap rounded-lg border bg-muted/40 p-4 text-sm leading-relaxed [overflow-wrap:anywhere]">{detail.report}</pre>
+          </details>
+        </Card>
       ) : null}
     </div>
   );

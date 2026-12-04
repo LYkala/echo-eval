@@ -1,14 +1,28 @@
 import { NextResponse } from "next/server";
 import { BUILTIN_DATASET_ID, BUILTIN_V012_ID, getDataset } from "@/lib/datasets";
-import { createAndStartJob, ensureDemoJob, listJobs, readJob } from "@/lib/jobs";
+import { createAndStartJob, ensureDemoJob, listJobs, listJobSummaries, readJob } from "@/lib/jobs";
 import { runEnvCheck } from "@/lib/env-check";
+import { readJobPathLatency, type JobPathLatency } from "@/lib/job-path-latency";
 import { readRunParamDefaults, sanitizeOverrides, type RunParamOverrides } from "@/lib/run-params";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: Request) {
   ensureDemoJob();
+  const view = new URL(req.url).searchParams.get("view");
+  if (view === "summary") return NextResponse.json({ items: listJobSummaries() });
+  if (view === "path-latency") {
+    const jobs = listJobs({ includeMetrics: false });
+    const entries: Array<[string, JobPathLatency]> = [];
+    for (let offset = 0; offset < jobs.length; offset += 3) {
+      const batch = await Promise.all(jobs.slice(offset, offset + 3).map(async (job): Promise<[string, JobPathLatency]> =>
+        [job.id, await readJobPathLatency(job)]
+      ));
+      entries.push(...batch);
+    }
+    return NextResponse.json({ items: Object.fromEntries(entries) });
+  }
   return NextResponse.json({ items: listJobs() });
 }
 

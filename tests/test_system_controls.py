@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from echo_eval.device.adb import AdbError
 from echo_eval.device.launch_ads import find_skip_button, launch_package_from_utterance
-from echo_eval.device.system_controls import MediaVolume, read_media_volume, read_system_snapshot
+from echo_eval.device.system_controls import MediaVolume, read_media_volume, read_system_snapshot, set_system_volume
 from echo_eval.precondition import deterministic
 
 
@@ -90,6 +90,23 @@ def test_readback_includes_media_stream_range_and_mute_status():
     state = read_media_volume(adb, include_streams=True)
     assert (state.index, state.minimum, state.maximum, state.muted) == (0, 0, 25, True)
     assert state.other_streams == {"STREAM_ALARM": "2 (speaker): 6 muted=false"}
+
+
+def test_set_system_volume_checks_the_system_stream_readback():
+    adb = Mock()
+    adb.shell.side_effect = [
+        Mock(stdout="", stderr=""),
+        Mock(stdout="[v] volume is 2 in range [0..7]", stderr=""),
+        Mock(stdout="", stderr=""),
+        Mock(stdout="[v] volume is 0 in range [0..7]", stderr=""),
+    ]
+    assert set_system_volume(adb, 0) == "media volume --stream 1 --set 0"
+    assert [call.args[0] for call in adb.shell.call_args_list] == [
+        "cmd media_session volume --stream 1 --set 0",
+        "cmd media_session volume --stream 1 --get",
+        "media volume --stream 1 --set 0",
+        "cmd media_session volume --stream 1 --get",
+    ]
 
 
 def test_system_case_sends_context_readbacks_and_frames_to_model(tmp_path, monkeypatch):

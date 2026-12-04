@@ -201,6 +201,7 @@ def _result_rows(source: Path, cases: list[dict], artifacts_root: Path) -> dict[
     for case in parse_cases_file(source):
         result = results.get(case.case_id) or {}
         status = str(result.get("status") or "pending")
+        manual_verdict = result.get("manual_verdict")
         evidence = _case_evidence(result.get("run_dir") or "", artifacts_root)
         meta = evidence.get("run_meta") or {}
         evaluation = evidence.get("evaluation") or meta.get("evaluation") or {}
@@ -219,7 +220,10 @@ def _result_rows(source: Path, cases: list[dict], artifacts_root: Path) -> dict[
                 summary = "\n".join(dict.fromkeys(str(item["reason"]) for item in items if item.get("reason")))
                 if not summary and overall.get("reason"):
                     summary = f"整例：{overall['reason']}"
-            if items and status in ("passed", "failed"):
+            if manual_verdict in ("passed", "failed"):
+                row_status = manual_verdict
+                summary = f"整例手工标记：{STATUS_TEXT[row_status]}"
+            elif items and status in ("passed", "failed"):
                 row_status = "passed" if all(item.get("result") == "success" for item in items) else "failed"
             latencies = measures.get(row, [])
             start, end, elapsed, actual_path = (_combine_latency([values[i] for values in latencies]) for i in range(4))

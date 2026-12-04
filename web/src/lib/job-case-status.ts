@@ -1,12 +1,20 @@
-import type { JobCaseResult, JobProgressCase, JobStatus } from "./jobs";
+import type { JobCaseResult, JobMeta, JobProgressCase, JobStatus } from "./jobs";
 
 export type JobCaseStatus = "passed" | "failed" | "error" | "skipped" | "cancelled" | "pending" | "running";
+export type ManualCaseVerdict = "passed" | "failed";
+
+export function getManualCaseVerdict(job: Pick<JobMeta, "manualVerdicts">, caseId: string): ManualCaseVerdict | undefined {
+  const verdict = job.manualVerdicts?.[caseId];
+  return verdict === "passed" || verdict === "failed" ? verdict : undefined;
+}
 
 export function getJobCaseStatus(
   result?: JobCaseResult,
   progress?: JobProgressCase,
   jobStatus?: JobStatus,
+  manualVerdict?: ManualCaseVerdict,
 ): JobCaseStatus {
+  if (manualVerdict) return manualVerdict;
   const status = progress?.status;
   if (status === "skipped" || progress?.device_status === "skipped") return "skipped";
   if (status === "passed" || status === "failed" || status === "error") return status;

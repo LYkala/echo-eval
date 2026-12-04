@@ -54,18 +54,24 @@ def test_device_settings_feed_new_job_defaults_and_keep_base_yaml(tmp_path, monk
     initial = device_settings.public_device_settings()
     assert initial["has_overrides"] is False
     assert initial["values"]["adb"]["host"] == "10.0.0.2"
-    changed = device_settings.save_device_settings({"adb": {"host": "10.0.0.3", "serial": None}, "run": {"step_wait_sec": 6}})
+    assert initial["values"]["run"]["mute_after_case"] is False
+    changed = device_settings.save_device_settings({
+        "adb": {"host": "10.0.0.3", "serial": None},
+        "run": {"step_wait_sec": 6, "mute_after_case": True},
+    })
     assert changed["has_overrides"] is True
     assert changed["values"]["adb"]["host"] == "10.0.0.3"
     assert base.read_text(encoding="utf-8") == original
     assert config.public_run_defaults()["step_wait_sec"] == 6
+    assert config.public_run_defaults()["mute_after_case"] is True
 
     base.write_text(original.replace("5555", "5557"), encoding="utf-8")
     device_settings.save_device_settings({"precondition": {"step_settle_overrides": {"打开爱奇艺": 3.5}}})
-    job_path = config.materialize_config(tmp_path / "job.json", {"step_wait_sec": 0})
+    job_path = config.materialize_config(tmp_path / "job.json", {"step_wait_sec": 0, "mute_after_case": False})
     job = config.load_config(job_path)
     assert job.adb.resolved_serial == "10.0.0.3:5557"
     assert job.run.step_wait_sec == 0
+    assert job.run.mute_after_case is False
     assert job.precondition.step_settle_overrides == {"打开爱奇艺": 3.5}
     assert config.load_config(base).adb.resolved_serial == "10.0.0.2:5557"
     assert json.loads(override.read_text(encoding="utf-8"))["adb"] == {"host": "10.0.0.3", "serial": None}

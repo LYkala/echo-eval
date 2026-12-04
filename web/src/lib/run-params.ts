@@ -23,6 +23,7 @@ export type RunParamOverrides = {
   mos_input_device?: string;
   wake_enabled?: boolean;
   skip_launch_ads?: boolean;
+  mute_after_case?: boolean;
   use_text_interface?: boolean;
   wake_text?: string;
   wake_wait_sec?: number;
@@ -51,6 +52,7 @@ export type RunParamDefaults = {
   mos_input_device: string;
   wake_enabled: boolean;
   skip_launch_ads: boolean;
+  mute_after_case: boolean;
   use_text_interface: boolean;
   wake_text: string;
   wake_wait_sec: number;
@@ -79,6 +81,7 @@ const FALLBACK_DEFAULTS: RunParamDefaults = {
   mos_input_device: "",
   wake_enabled: true,
   skip_launch_ads: false,
+  mute_after_case: false,
   use_text_interface: false,
   wake_text: "小翼管家",
   wake_wait_sec: 3,
@@ -141,6 +144,7 @@ export function readRunParamDefaults(): RunParamDefaults {
       mos_input_device: String(raw.mos_input_device ?? FALLBACK_DEFAULTS.mos_input_device),
       wake_enabled: raw.wake_enabled !== undefined ? Boolean(raw.wake_enabled) : FALLBACK_DEFAULTS.wake_enabled,
       skip_launch_ads: raw.skip_launch_ads !== undefined ? Boolean(raw.skip_launch_ads) : FALLBACK_DEFAULTS.skip_launch_ads,
+      mute_after_case: raw.mute_after_case ?? FALLBACK_DEFAULTS.mute_after_case,
       use_text_interface: raw.use_text_interface ?? FALLBACK_DEFAULTS.use_text_interface,
       wake_text: String(raw.wake_text ?? FALLBACK_DEFAULTS.wake_text) || FALLBACK_DEFAULTS.wake_text,
       wake_wait_sec: Number(raw.wake_wait_sec ?? FALLBACK_DEFAULTS.wake_wait_sec),
@@ -189,6 +193,7 @@ export function sanitizeOverrides(input: RunParamOverrides | null | undefined): 
     "mos_enabled",
     "wake_enabled",
     "skip_launch_ads",
+    "mute_after_case",
     "use_text_interface",
     "tts_prefer_library",
   ] as const;

@@ -4,26 +4,35 @@
 
 @layer base {
   :root {
-    --background: 210 20% 98%;
-    --foreground: 215 25% 14%;
+    --background: 218 39% 96%;
+    --foreground: 222 40% 15%;
     --card: 0 0% 100%;
-    --card-foreground: 215 25% 14%;
+    --card-foreground: 222 40% 15%;
     --popover: 0 0% 100%;
-    --popover-foreground: 215 25% 14%;
-    --primary: 215 70% 35%;
+    --popover-foreground: 222 40% 15%;
+    --primary: 225 66% 47%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 210 16% 94%;
-    --secondary-foreground: 215 20% 22%;
-    --muted: 210 14% 95%;
-    --muted-foreground: 215 10% 42%;
-    --accent: 210 16% 94%;
-    --accent-foreground: 215 25% 14%;
-    --destructive: 0 65% 45%;
+    --secondary: 221 40% 94%;
+    --secondary-foreground: 222 35% 27%;
+    --muted: 219 32% 94%;
+    --muted-foreground: 219 19% 40%;
+    --accent: 224 74% 95%;
+    --accent-foreground: 225 62% 35%;
+    --destructive: 353 66% 43%;
     --destructive-foreground: 0 0% 100%;
-    --border: 214 16% 88%;
-    --input: 214 16% 88%;
-    --ring: 215 70% 35%;
-    --radius: 0.375rem;
+    --border: 219 29% 88%;
+    --input: 219 29% 86%;
+    --ring: 225 66% 47%;
+    --radius: 0.625rem;
+    --sidebar: 224 41% 13%;
+    --sidebar-foreground: 218 34% 80%;
+    --sidebar-border: 222 26% 26%;
+    --sidebar-accent: 222 38% 20%;
+    --sidebar-accent-foreground: 220 45% 95%;
+    --sidebar-primary: 222 89% 70%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-ring: 222 89% 70%;
+    --font-sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC";
   }
 
   * {
@@ -31,10 +40,13 @@
   }
 
   body {
-    @apply bg-background text-foreground antialiased;
-    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    @apply bg-background font-sans text-foreground antialiased;
     min-height: 100vh;
   }
+
+  input[type="checkbox"], input[type="radio"] { accent-color: hsl(var(--primary)); }
+
+  ::selection { background: hsl(var(--primary) / 0.18); }
 }
 
 @keyframes rise {
@@ -67,5 +79,9 @@
 }
 
 .font-display {
-  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  font-family: var(--font-sans), system-ui, sans-serif;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rise, .animate-pulse-dot { animation: none; }
 }

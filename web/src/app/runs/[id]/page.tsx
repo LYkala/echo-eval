@@ -1,17 +1,41 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { AlertTriangle, ArrowLeft, AudioLines, CircleCheck, CircleX, ClipboardList, ListFilter, Timer, Waves, type LucideIcon } from "lucide-react";
 import { readJob } from "@/lib/jobs";
 import { loadJobPathLabels } from "@/lib/job-case-metadata";
-import { getJobCaseStatus, type JobCaseStatus } from "@/lib/job-case-status";
+import { getJobCaseStatus, getManualCaseVerdict, type JobCaseStatus } from "@/lib/job-case-status";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import { caseListHref, caseListSearch, categoryLabels, pageSizes, parseCaseListQuery, resultLabels, type CaseListQuery } from "@/lib/run-case-list-query";
 import { buttonVariants } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { PageHeading } from "@/components/page-heading";
 import { RunCaseRow } from "@/components/run-case-row";
 import { RunExportButton } from "@/components/run-export-button";
 import { RunRerunControls } from "@/components/run-rerun-controls";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 
 export const dynamic = "force-dynamic";
+
+function MetricTile({ label, value, Icon, color, count }: {
+  label: string;
+  value: string | number;
+  Icon: LucideIcon;
+  color: string;
+  count?: number;
+}) {
+  return (
+    <Card className="px-3 py-3.5 sm:px-4 sm:py-4">
+      <div className={`grid size-8 place-items-center rounded-lg ${color}`}>
+        <Icon className="size-4" aria-hidden="true" />
+      </div>
+      <p className="mt-2.5 text-xs font-medium text-muted-foreground">{label}</p>
+      <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <span className="text-xl font-bold tracking-tight tabular-nums sm:text-2xl">{value}</span>
+        {count ? <span className="text-xs text-muted-foreground">{count} 条</span> : null}
+      </div>
+    </Card>
+  );
+}
 
 function countResults(cases: { status: JobCaseStatus }[]) {
   const counts = new Map<string, number>([["all", cases.length]]);
@@ -61,7 +85,13 @@ export default async function RunDetailPage({ params, searchParams }: {
   const cases = orderedIds.map((caseId) => {
     const r = resultById.get(caseId);
     const c = progressById.get(caseId);
-    return { caseId, r, c, status: getJobCaseStatus(r, c, job.status) };
+    const automaticStatus = getJobCaseStatus(r, c, job.status);
+    const manualVerdict = getManualCaseVerdict(job, caseId);
+    const runDirMatches = (c?.run_dir || "") === (r?.run_dir || "");
+    const currentResult = automaticStatus === "pending" || (c?.path_labels !== undefined && !runDirMatches)
+      ? undefined
+      : r;
+    return { caseId, r, c, automaticStatus, manualVerdict, status: manualVerdict ?? automaticStatus, currentResult };
   });
   const resultCounts = countResults(cases);
   let pathLabelsById = new Map<string, string[]>();
@@ -69,9 +99,11 @@ export default async function RunDetailPage({ params, searchParams }: {
   if (activeCategory !== "all") {
     const categoryLabel = categoryLabels.get(activeCategory) ?? "";
     pathLabelsById = await loadJobPathLabels(job);
-    casesByCategory = cases.filter(({ caseId, c, r }) =>
-      (c?.path_labels ?? r?.path_labels ?? pathLabelsById.get(caseId))?.includes(categoryLabel)
-    );
+    casesByCategory = cases.filter(({ caseId, c, r, currentResult }) => {
+      const corpusPaths = c?.path_labels ?? r?.path_labels ?? pathLabelsById.get(caseId);
+      const actualPaths = currentResult?.metrics?.actual_paths;
+      return corpusPaths?.includes(categoryLabel) || actualPaths?.some((path) => path === activeCategory);
+    });
   }
   const filterCounts = activeCategory === "all" ? resultCounts : countResults(casesByCategory);
   const filteredCases = activeResult === "all" ? casesByCategory : casesByCategory.filter((row) => row.status === activeResult);
@@ -88,13 +120,9 @@ export default async function RunDetailPage({ params, searchParams }: {
     pathLabelsById = await loadJobPathLabels(job);
   }
 
-  const visibleRows = pageCases.map(({ caseId, r, c, status }) => {
+  const visibleRows = pageCases.map(({ caseId, r, c, automaticStatus, manualVerdict, status, currentResult }) => {
     const stopped = job.status === "cancelled";
     const judgeBusy = ["pending", "queued", "running", "等待"].includes(c?.judge_status || c?.judge_label || "");
-    const runDirMatches = (c?.run_dir || "") === (r?.run_dir || "");
-    const currentResult = status === "pending" || (c?.path_labels !== undefined && !runDirMatches)
-      ? undefined
-      : r;
     return {
       case_id: caseId,
       name: c?.name || r?.name || caseId,
@@ -107,88 +135,72 @@ export default async function RunDetailPage({ params, searchParams }: {
       device_label: stopped && c?.device_status === "running" ? "已停止" : c?.device_label || c?.device_status,
       judge_label: stopped && judgeBusy ? "已停止" : c?.judge_label || c?.judge_status,
       status,
+      manualVerdict,
+      executionError: automaticStatus === "error",
     };
   });
 
+  const hasMetrics = Boolean(agg.asr_n || agg.latency_n || agg.mos_n);
   return (
     <div className="animate-rise space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <Link href="/runs" className="text-sm text-muted-foreground hover:text-foreground">
-            ← 历史任务
-          </Link>
-          <h1 className="mt-2 font-display text-3xl font-semibold">{job.id}</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {job.datasetName} · backend={job.backend}
-            {job.caseId ? ` · case=${job.caseId}` : " · 全表"}
-            {job.status === "cancelled" ? " · 已停止（保留已完成用例）" : ""}
+      <PageHeading
+        icon={ClipboardList}
+        title="任务详情"
+        description={job.id}
+        actions={<RunStatusBadge status={job.status} completed={job.completed} pauseState={job.pauseState} />}
+      >
+        <Link href="/runs" className="inline-flex items-center gap-2 text-sm font-medium text-muted-foreground hover:text-primary">
+          <ArrowLeft className="size-4" aria-hidden="true" /> 历史任务
+        </Link>
+      </PageHeading>
+
+      <Card className="flex flex-wrap items-start justify-between gap-4 px-4 py-4 sm:px-5">
+        <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
+          <p className="text-sm font-semibold">{job.datasetName}</p>
+          <p className="text-xs text-muted-foreground">
+            {job.backend} 评判 · {job.caseId ? `用例 ${job.caseId}` : "全表"}
+            {job.status === "cancelled" ? " · 保留已完成用例" : ""}
           </p>
         </div>
-        <div className="flex flex-col items-end gap-2">
-          <RunStatusBadge status={job.status} completed={job.completed} pauseState={job.pauseState} />
-          {running && !job.demo && (
-            <RunTaskControls
-              job={{ id: job.id, pauseState: job.pauseState, pauseSupported: job.pauseSupported }}
-              phase={job.progress?.phase}
-            />
-          )}
-          {canRerunJob ? (
-            <div className="flex flex-wrap items-start justify-end gap-2">
-              <RunRerunControls jobId={job.id} />
-              <RunExportButton jobId={job.id} />
-            </div>
-          ) : null}
-        </div>
+        {running && !job.demo ? (
+          <RunTaskControls
+            job={{ id: job.id, pauseState: job.pauseState, pauseSupported: job.pauseSupported }}
+            phase={job.progress?.phase}
+          />
+        ) : null}
+        {canRerunJob ? (
+          <div className="flex min-w-0 flex-wrap items-start gap-2">
+            <RunRerunControls jobId={job.id} mode="failed" disabled={!resultCounts.get("failed")} />
+            <RunRerunControls jobId={job.id} mode="error" disabled={!resultCounts.get("error")} />
+            <RunRerunControls jobId={job.id} />
+            <RunExportButton jobId={job.id} />
+          </div>
+        ) : null}
+      </Card>
+
+      <div className={hasMetrics ? "grid grid-cols-3 gap-2 sm:gap-3 xl:grid-cols-6" : "grid grid-cols-3 gap-2 sm:gap-3"}>
+        <MetricTile label="GUI 通过" value={resultCounts.get("passed") ?? 0} Icon={CircleCheck} color="bg-emerald-50 text-emerald-700" />
+        <MetricTile label="GUI 失败" value={resultCounts.get("failed") ?? 0} Icon={CircleX} color="bg-rose-50 text-rose-700" />
+        <MetricTile label="错误" value={resultCounts.get("error") ?? 0} Icon={AlertTriangle} color="bg-amber-50 text-amber-800" />
+        {hasMetrics ? (
+          <>
+            <MetricTile label="平均 ASR 准确率" value={agg.asr_mean != null ? `${(agg.asr_mean * 100).toFixed(0)}%` : "—"} count={agg.asr_n} Icon={AudioLines} color="bg-blue-50 text-blue-700" />
+            <MetricTile label="平均时延" value={agg.latency_mean_sec != null ? `${agg.latency_mean_sec.toFixed(3)}s` : "—"} count={agg.latency_n} Icon={Timer} color="bg-violet-50 text-violet-700" />
+            <MetricTile label="平均 MOS" value={agg.mos_mean != null ? agg.mos_mean.toFixed(1) : "—"} count={agg.mos_n} Icon={Waves} color="bg-cyan-50 text-cyan-800" />
+          </>
+        ) : null}
       </div>
 
-      <div className="grid grid-cols-3 gap-3 text-center">
-        <div className="rounded-lg border bg-card/80 px-3 py-4">
-          <div className="text-xs text-muted-foreground">GUI 通过</div>
-          <div className="text-2xl font-semibold">{resultCounts.get("passed") ?? 0}</div>
-        </div>
-        <div className="rounded-lg border bg-card/80 px-3 py-4">
-          <div className="text-xs text-muted-foreground">GUI 失败</div>
-          <div className="text-2xl font-semibold">{resultCounts.get("failed") ?? 0}</div>
-        </div>
-        <div className="rounded-lg border bg-card/80 px-3 py-4">
-          <div className="text-xs text-muted-foreground">错误</div>
-          <div className="text-2xl font-semibold">{resultCounts.get("error") ?? 0}</div>
-        </div>
-      </div>
-
-      {agg.asr_n || agg.latency_n || agg.mos_n ? (
-        <div className="grid gap-3 text-center sm:grid-cols-3">
-          <div className="rounded-lg border bg-card/80 px-3 py-4">
-            <div className="text-xs text-muted-foreground">
-              ASR 准确率（均）{agg.asr_n ? ` · n=${agg.asr_n}` : ""}
-            </div>
-            <div className="text-2xl font-semibold">
-              {agg.asr_mean != null ? `${(agg.asr_mean * 100).toFixed(0)}%` : "—"}
-            </div>
-          </div>
-          <div className="rounded-lg border bg-card/80 px-3 py-4">
-            <div className="text-xs text-muted-foreground">
-              时延均值{agg.latency_n ? ` · n=${agg.latency_n}` : ""}
-            </div>
-            <div className="text-2xl font-semibold">
-              {agg.latency_mean_sec != null ? `${agg.latency_mean_sec.toFixed(3)}s` : "—"}
-            </div>
-          </div>
-          <div className="rounded-lg border bg-card/80 px-3 py-4">
-            <div className="text-xs text-muted-foreground">
-              MOS 均值{agg.mos_n ? ` · n=${agg.mos_n}` : ""}
-            </div>
-            <div className="text-2xl font-semibold">
-              {agg.mos_mean != null ? agg.mos_mean.toFixed(1) : "—"}
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {!job.completed && job.error ? <p className="text-sm text-rose-700">{job.error}</p> : null}
+      {!job.completed && job.error ? <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 [overflow-wrap:anywhere]">{job.error}</p> : null}
 
       {cases.length ? (
-        <div id="case-results" className="scroll-mt-4 space-y-3">
+        <Card id="case-results" className="scroll-mt-20 px-4 py-4 sm:px-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-base font-semibold"><ListFilter className="size-4 text-primary" aria-hidden="true" />用例结果</h2>
+            <p className="text-xs tabular-nums text-muted-foreground">
+              {visibleRows.length ? `第 ${offset + 1}–${offset + visibleRows.length} 条，共 ${filteredCases.length} 条` : "当前筛选没有匹配的用例。"}
+            </p>
+          </div>
           <nav className="flex flex-wrap items-center gap-2" aria-label="按执行结果筛选">
             {Array.from(resultLabels, ([result, label]) => (
               <Link
@@ -197,14 +209,15 @@ export default async function RunDetailPage({ params, searchParams }: {
                 prefetch={false}
                 scroll={false}
                 aria-current={activeResult === result ? "page" : undefined}
-                className={buttonVariants({ size: "sm", variant: activeResult === result ? "default" : "outline" })}
+                className={buttonVariants({ size: "sm", variant: activeResult === result ? "default" : "outline", className: "rounded-full" })}
               >
                 {label} <span className="tabular-nums opacity-80">{filterCounts.get(result) || 0}</span>
               </Link>
             ))}
           </nav>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <nav className="flex flex-wrap items-center gap-1.5" aria-label="按用例分类筛选">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t pt-3">
+            <nav className="flex flex-wrap items-center gap-1.5" aria-label="按语料分类或实测路径筛选">
+              <span className="mr-1 text-sm text-muted-foreground">语料或实测路径</span>
               {Array.from(categoryLabels, ([category, label]) => (
                 <Link
                   key={category}
@@ -212,7 +225,7 @@ export default async function RunDetailPage({ params, searchParams }: {
                   prefetch={false}
                   scroll={false}
                   aria-current={activeCategory === category ? "true" : undefined}
-                  className={buttonVariants({ size: "sm", variant: activeCategory === category ? "default" : "outline" })}
+                  className={buttonVariants({ size: "sm", variant: activeCategory === category ? "secondary" : "ghost" })}
                 >
                   {label}
                 </Link>
@@ -228,37 +241,34 @@ export default async function RunDetailPage({ params, searchParams }: {
                   scroll={false}
                   aria-label={`每页 ${size} 条`}
                   aria-current={size === pageSize ? "true" : undefined}
-                  className={buttonVariants({ size: "sm", variant: size === pageSize ? "default" : "outline" })}
+                  className={buttonVariants({ size: "sm", variant: size === pageSize ? "secondary" : "ghost" })}
                 >
                   {size} 条
                 </Link>
               ))}
             </nav>
           </div>
-          <p className="text-sm tabular-nums text-muted-foreground">
-            {visibleRows.length
-              ? `第 ${offset + 1}–${offset + visibleRows.length} 条，共 ${filteredCases.length} 条`
-              : "当前筛选没有匹配的用例。"}
-          </p>
-        </div>
+        </Card>
       ) : (
-        <p className="text-sm text-muted-foreground">暂无用例记录。</p>
+        <Card className="px-4 py-8 text-center text-sm text-muted-foreground">暂无用例记录。</Card>
       )}
 
       {visibleRows.length ? (
         <>
-          <ul className="space-y-2" aria-label="用例列表">
-            {visibleRows.map((row) => (
-              <RunCaseRow
-                key={row.case_id}
-                jobId={job.id}
-                row={row}
-                detailSearch={detailSearch}
-                canRerun={canRerunJob}
-                statusLabel={resultLabels.get(row.status) || row.status}
-              />
-            ))}
-          </ul>
+          <Card>
+            <ul className="divide-y" aria-label="用例列表">
+              {visibleRows.map((row) => (
+                <RunCaseRow
+                  key={row.case_id}
+                  jobId={job.id}
+                  row={row}
+                  detailSearch={detailSearch}
+                  canRerun={canRerunJob}
+                  statusLabel={resultLabels.get(row.status) || row.status}
+                />
+              ))}
+            </ul>
+          </Card>
           {totalPages > 1 ? (
             <nav className="flex flex-wrap items-center justify-end gap-2" aria-label="用例分页">
               {page > 1 ? (

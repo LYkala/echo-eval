@@ -53,8 +53,13 @@ def capture_device(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("precondition", [True, False])
-def test_each_case_closes_its_app_after_recording(capture_device, tmp_path, precondition):
+@pytest.mark.parametrize("mute_after_case", [False, True])
+def test_each_case_cleans_up_after_recording(capture_device, tmp_path, monkeypatch, precondition, mute_after_case):
     cfg, events = capture_device
+    cfg.run.mute_after_case = mute_after_case
+    for stream in ("system_volume", "media_volume"):
+        monkeypatch.setattr(excel_runner, f"set_{stream}",
+                            lambda adb, index, stream=stream: events.append((stream, index)) or stream)
     for case_id in ("APP-1", "APP-2"):
         case = EvalCase(
             case_id,
@@ -65,6 +70,13 @@ def test_each_case_closes_its_app_after_recording(capture_device, tmp_path, prec
         )
         capture = excel_runner.capture_one_case(case, cfg)
         assert capture.timeline["app_cleanup"] == [{"package": "com.example.media", "ok": True}]
+        if mute_after_case:
+            assert capture.timeline["volume_reset_after_case"] == {
+                stream: {"ok": True, "index": 0, "command": stream}
+                for stream in ("system_volume", "media_volume")
+            }
+        else:
+            assert "volume_reset_after_case" not in capture.timeline
         assert not (tmp_path / "case-apps.json").exists()
 
     first_open, second_open = [("launch", "com.example.media")], [("cached", "am start")]
@@ -72,15 +84,20 @@ def test_each_case_closes_its_app_after_recording(capture_device, tmp_path, prec
         first_open, second_open = [], []
     command = "点击热播" if precondition else "打开芒果TV"
     end = [("text", command), "record saved", ("stop", "com.example.media"), "home"]
+    if mute_after_case:
+        end.extend([("system_volume", 0), ("media_volume", 0)])
     assert events == ["home", *first_open, *end, "home", *second_open, *end]
 
 
-def test_precondition_failure_still_closes_the_app(capture_device, tmp_path):
+def test_precondition_failure_still_cleans_up(capture_device, tmp_path, monkeypatch):
     cfg, events = capture_device
+    cfg.run.mute_after_case = True
+    monkeypatch.setattr(excel_runner, "set_system_volume", Mock(side_effect=AdbError("device busy")))
+    monkeypatch.setattr(excel_runner, "set_media_volume", lambda adb, index: events.append(("media_volume", index)))
     case = EvalCase("APP-1", "预置回放失败", precondition_steps=["打开芒果TV", "点击不存在的按钮"])
     with pytest.raises(PreconditionSkip):
         excel_runner.capture_one_case(case, cfg)
-    assert events == ["home", ("launch", "com.example.media"), ("stop", "com.example.media")]
+    assert events == ["home", ("launch", "com.example.media"), ("stop", "com.example.media"), ("media_volume", 0)]
     assert not (tmp_path / "case-apps.json").exists()
 
 

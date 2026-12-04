@@ -3,17 +3,25 @@
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import type { JobRerunMode } from "@/lib/jobs";
+
+const labels: Record<JobRerunMode, string> = {
+  case: "重跑本条",
+  non_success: "重跑全部非成功用例",
+  failed: "重跑失败用例",
+  error: "重跑错误用例",
+};
 
 export function RunRerunControls({
   jobId,
   caseId,
+  mode = caseId ? "case" : "non_success",
   disabled,
-  label,
 }: {
   jobId: string;
   caseId?: string;
+  mode?: JobRerunMode;
   disabled?: boolean;
-  label?: string;
 }) {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
@@ -21,11 +29,9 @@ export function RunRerunControls({
 
   async function rerun() {
     if (busy || disabled) return;
-    const mode = caseId ? "case" : "non_success";
-    const tip = caseId
-      ? `重新执行用例 ${caseId}？将覆盖本任务中该条历史结果。`
-      : "重跑本任务内所有非成功用例？包括失败、错误、跳过、已停止和未执行的用例。";
-    if (!window.confirm(tip)) return;
+    const scope = mode === "case" ? `重新执行用例 ${caseId}` : labels[mode];
+    const details = mode === "non_success" ? "范围包括失败、错误、跳过、已停止和未执行的用例。" : "";
+    if (!window.confirm(`${scope}？${details}重跑结果将覆盖对应的历史结果。`)) return;
     setBusy(true);
     setMsg("");
     try {
@@ -54,7 +60,7 @@ export function RunRerunControls({
         disabled={busy || disabled}
         onClick={() => void rerun()}
       >
-        {busy ? "重跑中…" : label || (caseId ? "重跑本条" : "重跑全部非成功用例")}
+        {busy ? "重跑中…" : labels[mode]}
       </Button>
       {msg ? <span className="max-w-[14rem] text-right text-xs text-muted-foreground">{msg}</span> : null}
     </span>

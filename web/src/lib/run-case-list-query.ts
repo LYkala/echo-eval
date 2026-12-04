@@ -13,7 +13,7 @@ export const resultLabels = new Map([
 ]);
 
 export const categoryLabels = new Map([
-  ["all", "全部分类"],
+  ["all", "全部路径"],
   ["fast", "快路径"],
   ["medium", "中路径"],
   ["slow", "慢路径"],
