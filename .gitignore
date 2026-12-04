@@ -1,26 +1,9 @@
-/artifacts/
 __pycache__/
 *.pyc
-.venv/
-venv/
-.env
-*.egg-info/
-dist/
-build/
 .pytest_cache/
-web/node_modules/
-web/.next/
-web/.next-dev/
-web/out/
-
-# Prebuilt TTS wavs (index may be local-only)
-assets/tts_library/**
-!assets/tts_library/.gitkeep
-
-# Secrets — vendor TestApp 真密钥勿进仓；本仓库 configs/model.yaml 仅放占位符
-vendor/testApp/configs/model.yaml
-!configs/model.yaml
-!configs/model.yaml.example
-!configs/device.yaml
-!configs/device.yaml.example
-!**/configs/model.yaml.example
+.venv/
+results/
+data/
+configs/model.yaml
+configs/model.json
+.env
