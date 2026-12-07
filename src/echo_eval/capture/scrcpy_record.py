@@ -183,6 +183,8 @@ def start_scrcpy_record(
         cmd=cmd,
         stop_early=stop_early,
     )
+    print(f"[echo-eval] scrcpy 启动 pid={meta.pid} serial={serial} adb={env.get('ADB') or 'scrcpy 默认'} "
+          f"video_bit_rate={video_bit_rate}", flush=True)
     return proc, meta
 
 
@@ -311,17 +313,23 @@ def wait_scrcpy_record(
 def stop_scrcpy_record(proc: subprocess.Popen[str] | None) -> None:
     if proc is None:
         return
-    if proc.poll() is not None:
-        return
     try:
-        proc.terminate()
+        was_running = proc.poll() is None
+        if was_running:
+            proc.terminate()
         try:
-            proc.communicate(timeout=15)
+            stdout, stderr = proc.communicate(timeout=15 if was_running else 1)
         except subprocess.TimeoutExpired:
+            if not was_running:
+                return
             proc.kill()
-            proc.communicate(timeout=5)
+            stdout, stderr = proc.communicate(timeout=5)
     except Exception:
         try:
             proc.kill()
         except Exception:
             pass
+        return
+    details = "\n".join(part.strip() for part in (stdout, stderr) if part)[-1600:]
+    if details:
+        print(f"[echo-eval][warn] scrcpy 中断 pid={proc.pid} exit={proc.returncode}\n{details}", flush=True)

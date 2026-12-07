@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from echo_eval.capture import scrcpy_record
+from echo_eval.capture import scrcpy_record, screenrecord
 from echo_eval.capture.scrcpy_record import ScrcpyError, ScrcpyRecording, build_scrcpy_cmd, wait_scrcpy_started
 from echo_eval.config import load_config
 from echo_eval.runner.excel_runner import _mos_use_video_deferred
@@ -81,3 +82,26 @@ def test_wait_scrcpy_started_fails_when_recording_never_begins(tmp_path):
     proc.communicate.return_value = ("", "encoder failed")
     with pytest.raises(ScrcpyError, match="encoder failed"):
         wait_scrcpy_started(proc, meta)
+
+
+def test_record_session_passes_resolved_client_to_scrcpy(tmp_path, monkeypatch):
+    config_path = tmp_path / "device.json"
+    config_path.write_text('{"adb":{"host":"test-device"},"capture":{"backend":"scrcpy"}}', encoding="utf-8")
+    config = load_config(config_path)
+    config.capture.local_dir = str(tmp_path / "captures")
+    adb = Mock(adb_bin=r"D:\platform-tools\adb.exe")
+    adb.device_state.return_value = SimpleNamespace(ok=True)
+    command = Mock(return_value=SimpleNamespace(pid=12))
+    monkeypatch.setattr(scrcpy_record, "resolve_scrcpy_bin", lambda _: "scrcpy")
+    monkeypatch.setattr(scrcpy_record.subprocess, "Popen", command)
+    monkeypatch.setenv("ADB", r"C:\bundled\adb.exe")
+
+    def finish_recording(_proc, meta, **_kwargs):
+        Path(meta.path).write_bytes(b"capture")
+
+    monkeypatch.setattr(screenrecord, "wait_scrcpy_record", finish_recording)
+    monkeypatch.setattr(screenrecord, "probe_has_audio", lambda *_args, **_kwargs: True)
+    screenrecord.record_session(config, client=adb, extract=False, play_audio=False)
+
+    assert config.adb.adb_path == ""
+    assert command.call_args.kwargs["env"]["ADB"] == adb.adb_bin

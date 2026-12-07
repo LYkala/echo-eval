@@ -58,13 +58,17 @@ def test_case_clock_retries_only_when_requested_before_recording(capsys):
 
     assert _read_case_device_time(adb, "case-1", "录屏启动前", retry_timeout=True) == stamp
     assert adb.device_system_time.call_count == 2
+    adb.device_state.assert_not_called()
     assert "case-1 录屏启动前" in capsys.readouterr().out
 
     adb.device_system_time.reset_mock(side_effect=True)
     adb.device_system_time.side_effect = AdbTimeoutError("adb 超时")
+    adb.device_state.return_value = SimpleNamespace(state="offline")
     with pytest.raises(AdbError, match="第 1 条语料语音播放后.*adb 超时"):
         _read_case_device_time(adb, "case-1", "第 1 条语料语音播放后")
     adb.device_system_time.assert_called_once_with()
+    adb.device_state.assert_called_once_with()
+    assert "目标设备状态=offline" in capsys.readouterr().out
 
 
 def test_send_text_passes_utterance_as_one_remote_argument(monkeypatch):

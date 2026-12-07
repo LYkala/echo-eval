@@ -34,6 +34,8 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
         return next(timestamps)
 
     def record(path, **kwargs):
+        assert not cfg.adb.adb_path
+        assert kwargs["adb_path"] == adb.adb_bin
         events.append("record")
         path.touch()
         return object(), object()
@@ -42,6 +44,7 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
         events.append(path)
 
     adb = Mock()
+    adb.adb_bin = r"D:\platform-tools\adb.exe"
     adb.device_state.return_value = SimpleNamespace(ok=True)
     adb.read_secperf_log.return_value = ""
     adb.device_system_time.side_effect = read_clock

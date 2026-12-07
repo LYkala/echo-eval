@@ -120,7 +120,7 @@ def record_session(
                 serial=serial,
                 duration_sec=cfg.capture.duration_sec,
                 scrcpy_path=cfg.capture.scrcpy_path,
-                adb_path=cfg.adb.adb_path,
+                adb_path=adb.adb_bin,
                 audio_codec=cfg.capture.scrcpy_audio_codec,
                 audio_encoder=cfg.capture.scrcpy_audio_encoder,
                 max_size=int(cfg.capture.scrcpy_max_size),

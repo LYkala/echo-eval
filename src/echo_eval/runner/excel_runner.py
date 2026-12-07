@@ -404,6 +404,16 @@ def _read_case_device_time(adb: AdbClient, case_id: str, phase: str, *, retry_ti
             print(f"[echo-eval][warn] case={case_id} {phase}读取 S50 系统时间超时，重试一次：{exc}", flush=True)
             return adb.device_system_time()
     except AdbError as exc:
+        if isinstance(exc, AdbTimeoutError):
+            try:
+                state = adb.device_state()
+            except AdbTimeoutError:
+                status = "adb devices 同样超时"
+            except AdbError as probe_error:
+                status = f"adb devices 查询失败：{probe_error}"
+            else:
+                status = f"adb devices 中的目标设备状态={state.state if state else 'missing'}"
+            print(f"[echo-eval][warn] case={case_id} {phase}：{status}", flush=True)
         raise AdbError(f"读取 S50 系统时间失败（{phase}）：{exc}") from exc
 
 
@@ -739,7 +749,7 @@ def _capture_one_case(
                     serial=serial,
                     duration_sec=duration_sec,
                     scrcpy_path=cfg.capture.scrcpy_path,
-                    adb_path=cfg.adb.adb_path,
+                    adb_path=adb.adb_bin,
                     audio_codec=cfg.capture.scrcpy_audio_codec,
                     audio_encoder=cfg.capture.scrcpy_audio_encoder,
                     max_size=int(cfg.capture.scrcpy_max_size),
@@ -757,6 +767,7 @@ def _capture_one_case(
             if scrcpy_proc is not None and scrcpy_meta is not None:
                 try:
                     wait_scrcpy_started(scrcpy_proc, scrcpy_meta)
+                    print(f"[echo-eval] case={case.case_id} scrcpy 录屏已就绪", flush=True)
                 except ScrcpyError as exc:
                     if attempt > 0:
                         raise
