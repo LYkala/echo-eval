@@ -1990,7 +1990,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               <p className="text-sm font-semibold">评判项（本次任务）</p>
               {!params.use_text_interface && (
                 <p className="text-xs text-muted-foreground">
-                  现场播放真实录音唤醒，再播报正式语料。ASR 默认离线抽帧，MOS 默认从录屏取音频。
+                  {wakeActive ? "唤醒时优先随机播放一条已上传的录音，无可用录音时用 TTS 播放唤醒词。" : ""}
+                  ASR 默认离线抽帧，MOS 默认从录屏取音频。
                 </p>
               )}
               <div className="grid gap-3 sm:grid-cols-2">
@@ -2107,7 +2108,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                     disabled={params.use_text_interface}
                     onChange={(e) => setBoolParam("wake_enabled", e.target.checked)}
                   />
-                  用例前随机播放唤醒录音
+                  用例开始前唤醒
                 </label>
                 <div className="space-y-1">
                   <Label className="text-xs text-muted-foreground">唤醒后等待（秒）</Label>
@@ -2121,7 +2122,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   />
                 </div>
                 <div className="space-y-1 sm:col-span-2">
-                  <Label className="text-xs text-muted-foreground">录音中的唤醒词（供模型识别）</Label>
+                  <Label className="text-xs text-muted-foreground">唤醒词（用于识别及 TTS 回退）</Label>
                   <Input
                     disabled={!wakeActive}
                     value={params.wake_text}

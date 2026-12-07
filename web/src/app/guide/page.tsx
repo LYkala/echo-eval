@@ -119,7 +119,7 @@ export default function GuidePage() {
                 <h3 className="flex items-center gap-2 text-base font-semibold"><Mic className="size-4 text-primary" aria-hidden="true" />语音外放</h3>
                 <p>验证从笔记本播报、S50 收音与语音识别到设备操控的完整流程。开测时关闭「使用 S50 文字接口（ADB）」。</p>
                 <ul className="list-disc space-y-2 pl-4">
-                  <li>把笔记本扬声器朝向 S50 麦克风。开启用例前唤醒时，先上传真实唤醒录音。</li>
+                  <li>把笔记本扬声器朝向 S50 麦克风。开启用例前唤醒时，优先随机播放一条已上传的真实录音。无可用录音时，用 TTS 播放「开始测试」中的唤醒词。</li>
                   <li>语音库有可用音色后即可开测。在「预合成语音」可批量生成正式语料，也可补齐缺失的 WAV。</li>
                   <li>保持「运行时优先用语音库」开启时，优先复用同一音色的 WAV，缺失条目在该用例录屏前合成。</li>
                 </ul>

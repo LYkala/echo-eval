@@ -63,7 +63,7 @@ export default function WakeAudioPage() {
 
   return (
     <div className="mx-auto max-w-[80rem] animate-rise space-y-6">
-      <PageHeading icon={Mic} title="唤醒语音管理" description="每次唤醒从已上传的录音随机选择一条。" />
+      <PageHeading icon={Mic} title="唤醒语音管理" description="语音模式开启唤醒时，优先随机播放一条已上传的录音。无可用录音时用 TTS 播放配置中的唤醒词。" />
       {error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">{error}</p>}
       <div className="grid items-start gap-5 xl:grid-cols-[minmax(17.5rem,0.82fr)_minmax(0,1.6fr)]">
         <Card>

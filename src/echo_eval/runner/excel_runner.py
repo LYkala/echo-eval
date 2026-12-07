@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -61,14 +62,19 @@ from echo_eval.runner.progress import (
     wait_if_paused,
 )
 from echo_eval.stimulus.audio import play_audio_file
-from echo_eval.stimulus.tts import synthesize_with_library, wav_duration_sec
-from echo_eval.stimulus.wake_audio import require_wake_audio, select_wake_audio
+from echo_eval.stimulus.tts import TtsResult, synthesize_with_library, wav_duration_sec
+from echo_eval.stimulus.wake_audio import WakeRecordingUnavailable, select_wake_audio
 
 JudgeBackend = Literal["auto", "vl", "mock"]
 
 
 class WakeFailed(RuntimeError):
     """Wake word not confirmed after retries; skip remaining utterances."""
+
+
+@dataclass
+class _WakeAudioCache:
+    fallback: TtsResult | None = None
 
 
 @dataclass
@@ -388,6 +394,47 @@ def _prog_judge(
     )
 
 
+def _prepare_wake_attempts(cfg: AppConfig, steps_dir: Path, cache: _WakeAudioCache | None) -> list[dict[str, Any]]:
+    recordings = []
+    for attempt in (1, 2):
+        try:
+            recording = select_wake_audio(steps_dir / f"wake_{attempt}.wav")
+        except WakeRecordingUnavailable:
+            break
+        recordings.append({
+            "wav": recording["path"], "duration_sec": recording["duration_sec"], "backend": "recording",
+            "source": "recording", "recording_name": recording["name"], "recording_id": recording["id"],
+        })
+    if len(recordings) == 2:
+        return recordings
+    if recordings:
+        # A recording selected for the first attempt remains available in this case.
+        return recordings * 2
+
+    wake_wav = steps_dir / "wake.wav"
+    fallback = cache.fallback if cache is not None else None
+    if fallback is not None:
+        try:
+            shutil.copyfile(fallback.path, wake_wav)
+        except FileNotFoundError:
+            fallback = None
+    if fallback is None:
+        fallback = synthesize_with_library(
+            str(cfg.run.wake_text), wake_wav,
+            backend=cfg.tts.backend, voice=cfg.tts.voice, rate=cfg.tts.rate,
+            case_id="_wake_", step_index=0, ffmpeg_path=cfg.capture.ffmpeg_path,
+            fallback_sapi=cfg.tts.fallback_sapi, prefer_library=cfg.tts.prefer_library,
+            library_dir=str(cfg.tts.library_dir or ""),
+        )
+        wake_wav = Path(fallback.path)
+        if cache is not None:
+            cache.fallback = fallback
+    return [{
+        "wav": str(wake_wav), "duration_sec": fallback.duration_sec or wav_duration_sec(wake_wav),
+        "backend": fallback.backend, "source": "tts", "voice": fallback.voice,
+    }] * 2
+
+
 def capture_one_case(
     case: EvalCase,
     cfg: AppConfig,
@@ -398,6 +445,7 @@ def capture_one_case(
     precondition_cache: PreconditionCache | None = None,
     judge_backend: JudgeBackend = "auto",
     app_cleanup: CaseAppCleanup | None = None,
+    wake_audio_cache: _WakeAudioCache | None = None,
 ) -> _DeviceCapture:
     """Capture the device evidence and clean up apps before starting the next case."""
     adb = AdbClient(serial=cfg.adb.resolved_serial, adb_path=cfg.adb.adb_path)
@@ -406,6 +454,7 @@ def capture_one_case(
         return _capture_one_case(
             case, cfg, adb=adb, app_cleanup=cleanup, case_index=case_index, case_total=case_total,
             extract_frames_flag=extract_frames_flag, precondition_cache=precondition_cache, judge_backend=judge_backend,
+            wake_audio_cache=wake_audio_cache,
         )
     except BaseException:
         cleanup.stop(adb, case_id=case.case_id)
@@ -425,6 +474,7 @@ def _capture_one_case(
     extract_frames_flag: bool,
     precondition_cache: PreconditionCache | None,
     judge_backend: JudgeBackend,
+    wake_audio_cache: _WakeAudioCache | None,
 ) -> _DeviceCapture:
     device_started_at = datetime.now(timezone.utc).isoformat()
     _prog_device(
@@ -453,9 +503,7 @@ def _capture_one_case(
     input_mode = "text" if text_mode else "voice"
     asr_enabled = cfg.asr.enabled and not text_mode
     wake_enabled = cfg.run.wake_enabled and not text_mode
-    wake_recordings = [
-        select_wake_audio(steps_dir / f"wake_{attempt}.wav") for attempt in (1, 2)
-    ] if wake_enabled else []
+    wake_recordings = _prepare_wake_attempts(cfg, steps_dir, wake_audio_cache) if wake_enabled else []
 
     case_payload = {
         "case_id": case.case_id,
@@ -750,7 +798,7 @@ def _capture_one_case(
                 except AdbError as e:
                     print(f"[echo-eval][warn] wake before screencap: {e}", flush=True)
                 wake_play_started, wake_offset = sample_device_time()
-                play_audio_file(recording["path"], ffmpeg_path=cfg.capture.ffmpeg_path)
+                play_audio_file(recording["wav"], ffmpeg_path=cfg.capture.ffmpeg_path)
                 wake_play_ended, wake_end_offset = sample_device_time()
                 observe = max(1.5, min(wake_wait, 4.0)) if wake_wait > 0 else 2.0
                 after_paths: list[str] = []
@@ -781,11 +829,7 @@ def _capture_one_case(
                 timeline["wake"] = {
                     "text": str(cfg.run.wake_text),
                     "wait_sec": wake_wait,
-                    "wav": recording["path"],
-                    "backend": "recording",
-                    "recording_name": recording["name"],
-                    "recording_id": recording["id"],
-                    "duration_sec": recording["duration_sec"],
+                    **recording,
                     "play_started_at": wake_play_started,
                     "play_ended_at": wake_play_ended,
                     "play_offset_sec": wake_offset,
@@ -1544,6 +1588,7 @@ def run_one_case(
     case_total: int = 1,
     precondition_cache: PreconditionCache | None = None,
     app_cleanup: CaseAppCleanup | None = None,
+    wake_audio_cache: _WakeAudioCache | None = None,
 ) -> RunResult:
     """Synchronous path (device + judge). Used when judge_async is false."""
     cap = capture_one_case(
@@ -1555,6 +1600,7 @@ def run_one_case(
         precondition_cache=precondition_cache,
         judge_backend=judge_backend,
         app_cleanup=app_cleanup,
+        wake_audio_cache=wake_audio_cache,
     )
     return judge_one_capture(cap, cfg, judge_backend=judge_backend)
 
@@ -1632,8 +1678,6 @@ def run_excel(
     extract_frames_flag: bool = True,
 ) -> BatchSummary:
     cfg = load_config(config_path) if config_path else load_config()
-    if cfg.run.wake_enabled and not cfg.run.use_text_interface:
-        require_wake_audio()
     print(
         f"[echo-eval] run_excel return_home_after_case={cfg.run.return_home_after_case} "
         f"input_mode={'text' if cfg.run.use_text_interface else 'voice'} "
@@ -1695,6 +1739,7 @@ def run_excel(
     async_mode = bool(cfg.run.judge_async)
     workers = max(1, int(cfg.run.judge_parallel))
     app_cleanup = CaseAppCleanup()
+    wake_audio_cache = _WakeAudioCache()
 
     if not async_mode:
         for idx, case in enumerate(cases, 1):
@@ -1717,6 +1762,7 @@ def run_excel(
                     case_total=total,
                     precondition_cache=pre_cache,
                     app_cleanup=app_cleanup,
+                    wake_audio_cache=wake_audio_cache,
                 )
             except PreconditionSkip as e:
                 result = _mark_case_skipped(
@@ -1789,6 +1835,7 @@ def run_excel(
                         precondition_cache=pre_cache,
                         judge_backend=judge_backend,
                         app_cleanup=app_cleanup,
+                        wake_audio_cache=wake_audio_cache,
                     )
                     fut = pool.submit(
                         judge_one_capture,

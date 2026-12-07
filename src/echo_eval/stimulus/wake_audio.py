@@ -17,17 +17,16 @@ from echo_eval.stimulus.tts import TtsError, wav_duration_sec
 WAKE_AUDIO_DIR = Path(os.environ.get("ECHO_EVAL_WAKE_DIR") or REPO_ROOT / "artifacts" / "web" / "wake-audio")
 
 
+class WakeRecordingUnavailable(TtsError):
+    """No uploaded wake audio is available to copy."""
+
+
 def available_wake_audio(root: Path | None = None) -> list[Path]:
     root = root if root is not None else WAKE_AUDIO_DIR
     return [
         p for p in root.glob("*/recording.wav")
         if re.fullmatch(r"[a-f0-9-]{36}", p.parent.name) and p.is_file()
     ]
-
-
-def require_wake_audio() -> None:
-    if not available_wake_audio():
-        raise TtsError("尚无唤醒录音，请在「唤醒语音管理」上传录音，或关闭用例前唤醒")
 
 
 def select_wake_audio(out: Path, *, root: Path | None = None) -> dict:
@@ -44,7 +43,7 @@ def select_wake_audio(out: Path, *, root: Path | None = None) -> dict:
         except (OSError, ValueError, TypeError, KeyError):
             name = recording.parent.name
         return {"id": recording.parent.name, "name": name, "path": str(out), "duration_sec": duration}
-    raise TtsError("尚无唤醒录音，请在「唤醒语音管理」上传录音，或关闭用例前唤醒")
+    raise WakeRecordingUnavailable("尚无可用的已上传唤醒录音")
 
 
 def prepare_wake_audio(source: Path, out: Path, *, ffmpeg_path: str = "") -> float:

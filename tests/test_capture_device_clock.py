@@ -194,12 +194,12 @@ def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monk
     adb.read_secperf_log.assert_called_once()
     assert not (capture.run_dir / "asr_summary.json").exists()
 
-    require_wake = Mock(side_effect=AssertionError("text mode must skip wake audio preflight"))
-    monkeypatch.setattr(excel_runner, "require_wake_audio", require_wake)
+    prepare_wake = Mock(side_effect=AssertionError("text mode must skip wake audio preparation"))
+    monkeypatch.setattr(excel_runner, "_prepare_wake_attempts", prepare_wake)
     monkeypatch.setattr(excel_runner, "load_cases", Mock(return_value=[]))
     with pytest.raises(ValueError, match="未解析到任何用例"):
         excel_runner.run_excel(tmp_path / "test.csv", config_path=config_path)
-    require_wake.assert_not_called()
+    prepare_wake.assert_not_called()
 
 
 @pytest.mark.parametrize("startup_failures", [0, 1, 2])
