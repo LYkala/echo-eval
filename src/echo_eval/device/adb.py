@@ -22,6 +22,10 @@ class AdbError(RuntimeError):
     pass
 
 
+class AdbTimeoutError(AdbError):
+    pass
+
+
 @dataclass
 class DeviceState:
     serial: str
@@ -79,7 +83,9 @@ class AdbClient:
                 check=False,
             )
         except subprocess.TimeoutExpired as e:
-            raise AdbError(f"adb 超时: {' '.join(cmd)}") from e
+            raise AdbTimeoutError(f"adb 超时（超过 {e.timeout:g} 秒）: {' '.join(cmd)}") from e
+        except FileNotFoundError as e:
+            raise AdbError(f"无法启动 adb，找不到可执行文件: {self.adb_bin}") from e
         if check and proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
             raise AdbError(f"adb 失败 ({proc.returncode}): {' '.join(cmd)}\n{err}")

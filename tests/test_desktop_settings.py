@@ -3,10 +3,13 @@ import os
 import shutil
 import subprocess
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from echo_eval.config import load_config
+from echo_eval import desktop_runtime
 from echo_eval.desktop_settings import (
     DesktopSettings,
     desktop_device_config,
@@ -109,3 +112,38 @@ def test_imports_existing_powershell_credential(tmp_path):
     assert settings.agent_id == "legacy-agent"
     assert settings.token == TOKEN
     assert not (runtime / "desktop-settings.json").exists()
+
+
+def test_restarting_agent_displays_only_current_session_log(tmp_path, monkeypatch):
+    pytest.importorskip("tkinter")
+    from echo_eval.agent_gui import AgentDesktop
+
+    settings = replace(SAMPLE, cloud_address="ws://cloud.example:8744", agent_id="field-1")
+    monkeypatch.setattr(desktop_runtime, "save_desktop_settings", lambda _root, settings: settings)
+    monkeypatch.setattr(desktop_runtime, "desktop_device_config", lambda root: root / "device.json")
+    monkeypatch.setattr(desktop_runtime.subprocess, "Popen", Mock(return_value=SimpleNamespace(poll=lambda: 0)))
+    controller = desktop_runtime.AgentController(tmp_path)
+    desktop = AgentDesktop.__new__(AgentDesktop)
+    desktop.controller = controller
+    desktop.log_version = None
+    desktop.log = Mock()
+    desktop.log.yview.return_value = (0.2, 0.5)
+
+    controller.start(settings)
+    old_log = controller.log_path
+    old_log.write_text("旧日志\n", encoding="utf-8")
+    desktop._read_log()
+    desktop.log.insert.assert_called_once_with("end", "旧日志\n")
+
+    controller.start(settings)
+    new_log = controller.log_path
+    new_log.write_text("新日志\n", encoding="utf-8")
+    old_stat = old_log.stat()
+    os.utime(new_log, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    desktop._read_log()
+
+    assert old_log.read_text(encoding="utf-8") == "旧日志\n"
+    assert new_log != old_log
+    desktop.log.delete.assert_called_with("1.0", "end")
+    desktop.log.insert.assert_called_with("end", "新日志\n")
+    assert desktop.log.see.call_count == 2

@@ -37,7 +37,7 @@ from echo_eval.config import (
     load_object_packages,
     load_packages_map,
 )
-from echo_eval.device.adb import AdbClient, AdbError
+from echo_eval.device.adb import AdbClient, AdbError, AdbTimeoutError
 from echo_eval.device.app_cleanup import CaseAppCleanup
 from echo_eval.device.launch_ads import LAUNCH_AD_WINDOW_SEC, launch_app_name, skip_launch_ad
 from echo_eval.device.secperf import summarize_secperf
@@ -394,6 +394,19 @@ def _prog_judge(
     )
 
 
+def _read_case_device_time(adb: AdbClient, case_id: str, phase: str, *, retry_timeout: bool = False) -> datetime:
+    try:
+        try:
+            return adb.device_system_time()
+        except AdbTimeoutError as exc:
+            if not retry_timeout:
+                raise
+            print(f"[echo-eval][warn] case={case_id} {phase}读取 S50 系统时间超时，重试一次：{exc}", flush=True)
+            return adb.device_system_time()
+    except AdbError as exc:
+        raise AdbError(f"读取 S50 系统时间失败（{phase}）：{exc}") from exc
+
+
 def _prepare_wake_attempts(cfg: AppConfig, steps_dir: Path, cache: _WakeAudioCache | None) -> list[dict[str, Any]]:
     recordings = []
     for attempt in (1, 2):
@@ -708,17 +721,17 @@ def _capture_one_case(
         )
         return summary
 
-    def sample_device_time() -> tuple[str, float]:
+    def sample_device_time(phase: str) -> tuple[str, float]:
         nonlocal last_device_time
-        observed = adb.device_system_time()
+        observed = _read_case_device_time(adb, case.case_id, phase)
         if observed < last_device_time:
-            raise AdbError("设备系统时间回拨，无法对齐指令与录屏")
+            raise AdbError(f"设备系统时间回拨（{phase}），无法对齐指令与录屏")
         last_device_time = observed
         return observed.isoformat(), round((observed - recording_reference).total_seconds(), 3)
 
     try:
         for attempt in range(2 if use_scrcpy else 1):
-            recording_reference = adb.device_system_time()
+            recording_reference = _read_case_device_time(adb, case.case_id, "录屏启动前", retry_timeout=True)
             recording_timer = time.monotonic()
             if use_scrcpy:
                 scrcpy_proc, scrcpy_meta = start_scrcpy_record(
@@ -797,9 +810,9 @@ def _capture_one_case(
                     adb.screencap_png(before)
                 except AdbError as e:
                     print(f"[echo-eval][warn] wake before screencap: {e}", flush=True)
-                wake_play_started, wake_offset = sample_device_time()
+                wake_play_started, wake_offset = sample_device_time(f"第 {attempt} 次唤醒播放前")
                 play_audio_file(recording["wav"], ffmpeg_path=cfg.capture.ffmpeg_path)
-                wake_play_ended, wake_end_offset = sample_device_time()
+                wake_play_ended, wake_end_offset = sample_device_time(f"第 {attempt} 次唤醒播放后")
                 observe = max(1.5, min(wake_wait, 4.0)) if wake_wait > 0 else 2.0
                 after_paths: list[str] = []
                 # 2 frames in observe window
@@ -878,12 +891,14 @@ def _capture_one_case(
             if item["observe_app_launch"]:
                 app_cleanup.begin_foreground_check(adb)
             app_cleanup.remember(item["app_package"])
-            started_at, start_offset = sample_device_time()
+            action = "文字广播" if text_mode else "语音播放"
+            started_at, start_offset = sample_device_time(f"第 {step_i} 条语料{action}前")
             if text_mode:
                 adb.send_sec_control_text(item["text"])
             else:
                 play_audio_file(item["wav"], ffmpeg_path=cfg.capture.ffmpeg_path)
-            ended_at, end_offset = sample_device_time()
+            # A delayed retry here would no longer represent the dispatch or playback end.
+            ended_at, end_offset = sample_device_time(f"第 {step_i} 条语料{action}后")
             if text_mode:
                 timing = {
                     "broadcast_started_at": started_at,

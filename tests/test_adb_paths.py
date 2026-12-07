@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from shlex import split
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,7 +8,8 @@ import pytest
 
 from echo_eval.capture.screenrecord import _device_posix
 from echo_eval.device import adb as adb_module
-from echo_eval.device.adb import AdbClient, AdbError, _remote_arg
+from echo_eval.device.adb import AdbClient, AdbError, AdbTimeoutError, _remote_arg
+from echo_eval.runner.excel_runner import _read_case_device_time
 
 
 def test_double_slash_for_pull():
@@ -34,6 +35,36 @@ def test_device_system_time_rejects_output_without_subseconds(monkeypatch):
 
     with pytest.raises(AdbError, match="亚秒系统时间"):
         adb.device_system_time()
+
+
+def test_device_clock_uses_the_same_command_with_explicit_adb_or_path(monkeypatch):
+    executable = r"D:\platform-tools\adb.EXE"
+    monkeypatch.setattr(adb_module.shutil, "which", lambda _name: executable)
+    run = Mock(side_effect=TimeoutExpired(executable, 5))
+    monkeypatch.setattr(adb_module.subprocess, "run", run)
+
+    for path in (executable, ""):
+        with pytest.raises(AdbTimeoutError, match="超过 5 秒"):
+            AdbClient("test-device", adb_path=path).device_system_time()
+
+    expected = [executable, "-s", "test-device", "shell", "date +%s.%N"]
+    assert [call.args[0] for call in run.call_args_list] == [expected, expected]
+
+
+def test_case_clock_retries_only_when_requested_before_recording(capsys):
+    stamp = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    adb = Mock(spec=AdbClient)
+    adb.device_system_time.side_effect = [AdbTimeoutError("adb 超时"), stamp]
+
+    assert _read_case_device_time(adb, "case-1", "录屏启动前", retry_timeout=True) == stamp
+    assert adb.device_system_time.call_count == 2
+    assert "case-1 录屏启动前" in capsys.readouterr().out
+
+    adb.device_system_time.reset_mock(side_effect=True)
+    adb.device_system_time.side_effect = AdbTimeoutError("adb 超时")
+    with pytest.raises(AdbError, match="第 1 条语料语音播放后.*adb 超时"):
+        _read_case_device_time(adb, "case-1", "第 1 条语料语音播放后")
+    adb.device_system_time.assert_called_once_with()
 
 
 def test_send_text_passes_utterance_as_one_remote_argument(monkeypatch):

@@ -19,7 +19,7 @@ class AgentDesktop:
         self.stopping = False
         self.closing = False
         self.was_running = False
-        self.log_version: tuple[int, int] | None = None
+        self.log_version: tuple[Path, int, int] | None = None
 
         load_error = ""
         try:
@@ -150,12 +150,14 @@ class AgentDesktop:
         try:
             self.controller.start(self._read_inputs())
         except (OSError, RuntimeError, ValueError) as error:
+            self._read_log()
             messagebox.showerror("无法启动 Agent", str(error), parent=self.window)
             return
         self.was_running = True
         self.summary.set("Agent 正在启动")
         self.detail.set("")
         self._set_controls(running=True)
+        self._read_log()
 
     def stop(self) -> None:
         if not self.controller.running or self.stopping:
@@ -210,26 +212,30 @@ class AgentDesktop:
         self.window.after(500, self.refresh)
 
     def _read_log(self) -> None:
+        log_path = self.controller.log_path
+        if log_path is None:
+            return
         try:
-            info = self.controller.log_path.stat()
-            version = (info.st_mtime_ns, info.st_size)
+            info = log_path.stat()
+            version = (log_path, info.st_mtime_ns, info.st_size)
             if version == self.log_version:
                 return
             offset = max(0, info.st_size - 65_536)
-            with self.controller.log_path.open("rb") as stream:
+            with log_path.open("rb") as stream:
                 stream.seek(offset)
                 tail = stream.read(65_536)
         except OSError:
             return
+        new_session = self.log_version is None or self.log_version[0] != log_path
         self.log_version = version
         if offset and b"\n" in tail:
             tail = tail.partition(b"\n")[2]
         top, bottom = self.log.yview()
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
-        self.log.insert("end", tail.decode("utf-8", errors="replace"))
+        self.log.insert("end", tail.decode("utf-8", errors="replace").replace("\r\n", "\n"))
         self.log.configure(state="disabled")
-        if bottom >= 0.99:
+        if new_session or bottom >= 0.99:
             self.log.see("end")
         else:
             self.log.yview_moveto(top)

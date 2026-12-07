@@ -18,8 +18,11 @@ class AgentController:
         self.root = root
         self.work = root / "artifacts" / "agent"
         self.session: Path | None = None
-        self.log_path = self.work / "desktop.log"
         self._process: subprocess.Popen | None = None
+
+    @property
+    def log_path(self) -> Path | None:
+        return self.session / "desktop.log" if self.session is not None else None
 
     @property
     def running(self) -> bool:
@@ -34,8 +37,10 @@ class AgentController:
             raise RuntimeError("现场 Agent 已运行。")
         settings = save_desktop_settings(self.root, settings)
         config_path = desktop_device_config(self.root)
-        self.session = self.work / "desktop" / uuid4().hex
-        self.session.mkdir(parents=True)
+        session = self.work / "desktop" / uuid4().hex
+        session.mkdir(parents=True)
+        self.session = session
+        log_path = session / "desktop.log"
         env = {
             **os.environ,
             RUNTIME_ROOT_ENV: str(self.root),
@@ -49,10 +54,10 @@ class AgentController:
             "--cloud", settings.cloud_address, "--config", str(config_path),
             "--work", str(self.work),
         ]
-        with self.log_path.open("a", encoding="utf-8", buffering=1) as log:
-            log.write(f"\n[{datetime.now():%Y-%m-%d %H:%M:%S}] 启动 {settings.agent_id} → {settings.cloud_address}\n")
+        with log_path.open("a", encoding="utf-8", buffering=1) as log:
+            log.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] 启动 {settings.agent_id} → {settings.cloud_address}\n")
             if getattr(sys, "frozen", False):
-                argv = [sys.executable, "--internal-agent", str(self.log_path), *launch_args]
+                argv = [sys.executable, "--internal-agent", str(log_path), *launch_args]
             else:
                 python = Path(sys.executable)
                 if python.name.lower() == "pythonw.exe":

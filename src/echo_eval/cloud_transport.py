@@ -5,7 +5,7 @@ import json
 import threading
 import time
 import uuid
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 
@@ -100,9 +100,10 @@ class _Reply:
 
 
 class WebSocketRpc:
-    def __init__(self, origin: str, headers: dict[str, str]):
+    def __init__(self, origin: str, headers: dict[str, str], *, on_connection: Callable[[bool], None] | None = None):
         self.endpoint = agent_origin(origin) + "/ws/agent"
         self.headers = headers
+        self._on_connection = on_connection
         self._condition = threading.Condition()
         self._socket: ClientConnection | None = None
         self._pending: dict[str, tuple[ClientConnection, _Reply]] = {}
@@ -120,11 +121,13 @@ class WebSocketRpc:
                     raise CloudResponseError(self.endpoint, error.response.status_code, None) from error
                 except (WebSocketException, OSError) as error:
                     raise URLError(f"连接云端 WebSocket 失败 ({type(error).__name__})") from error
+                if self._on_connection is not None:
+                    self._on_connection(True)
                 threading.Thread(target=self._receive, args=(self._socket,), daemon=True,
                                  name="cloud-websocket").start()
             return self._socket
 
-    def _disconnect(self, socket: ClientConnection, error: Exception) -> None:
+    def _disconnect(self, socket: ClientConnection, error: Exception, *, closing: bool = False) -> None:
         with self._condition:
             if self._socket is not socket:
                 return
@@ -132,6 +135,8 @@ class WebSocketRpc:
             pending = [reply for owner, reply in self._pending.values() if owner is socket]
             self._state = {}
             self._revision += 1
+            if not closing and self._on_connection is not None:
+                self._on_connection(False)
             self._condition.notify_all()
         for reply in pending:
             reply.fail(error)
@@ -226,4 +231,4 @@ class WebSocketRpc:
         with self._condition:
             socket = self._socket
         if socket is not None:
-            self._disconnect(socket, URLError("现场 Agent 已关闭 WebSocket"))
+            self._disconnect(socket, URLError("现场 Agent 已关闭 WebSocket"), closing=True)

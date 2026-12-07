@@ -18,6 +18,7 @@ export const dynamic = "force-dynamic";
 const maxFileBytes = 256 * 1024 * 1024;
 const json = (value: unknown, status = 200) => NextResponse.json(value, { status });
 const safeJob = /^job_[0-9A-Za-z_-]+$/;
+const loggedProgressPhases = new Set(["queued", "device", "device_running", "paused", "judging", "finished"]);
 const evidenceNames = /^(?:(?:capture\.mp4|case\.json|precondition\.json|timeline\.json|run_meta\.json|evaluation\.json|report\.md|(?:asr|latency|mos)_summary\.json)|(?:frames|steps|asr_frames|latency_frames|mos_audio|wake_check|post_speech_frames)\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|wav))$/i;
 
 function agentFor(req: Request): string | null {
@@ -135,17 +136,29 @@ export async function POST(req: Request) {
       return json({ ok: false });
     }
     if (body.action === "env-check-claim") {
-      return json({ ok: !agentHasActiveJob(agentId) && claimAgentEnvCheck(agentId, connectionId, checkId) });
+      const ok = !agentHasActiveJob(agentId) && claimAgentEnvCheck(agentId, connectionId, checkId);
+      if (ok) console.info("[cloud-agent] environment check claimed", { at: onlineAt, agentId, checkId });
+      return json({ ok });
     }
     const report = envCheckReport(body);
-    return json({ ok: !!report && finishAgentEnvCheck(agentId, connectionId, checkId, report.items, report.error) });
+    const ok = !!report && finishAgentEnvCheck(agentId, connectionId, checkId, report.items, report.error);
+    if (ok && report) {
+      const failedChecks = report.items.filter((item) => !item.ok).map((item) => item.key);
+      console.info("[cloud-agent] environment check finished", {
+        at: onlineAt, agentId, checkId, failedChecks, errorReported: Boolean(report.error),
+      });
+    }
+    return json({ ok });
   }
   if (body.action === "heartbeat" || body.action === "claim") {
-    const updated = updateAgentState({ agentId, connectionId, onlineAt, deviceOk: body.deviceOk === true,
+    const deviceOk = body.deviceOk === true;
+    const previousDeviceOk = getAgentState(agentId)?.deviceOk;
+    const updated = updateAgentState({ agentId, connectionId, onlineAt, deviceOk,
       envCheckSupported: typeof body.envCheckSupported === "boolean" ? body.envCheckSupported : undefined,
       s50Ip: reportedS50Ip(body.s50Ip),
       detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });
     if (!updated) return json({ error: "连接已失效" }, 409);
+    if (previousDeviceOk !== deviceOk) console.info("[cloud-agent] S50 state changed", { at: onlineAt, agentId, deviceOk });
     if (body.action === "heartbeat") return json({ ok: true });
     if (pendingAgentEnvCheck(agentId, connectionId)) return json({ job: null });
     const jobs = listJobs({ includeMetrics: false }).filter((job) => job.remote);
@@ -161,6 +174,7 @@ export async function POST(req: Request) {
     job.startedAt = new Date().toISOString();
     job.note = undefined;
     writeJob(job);
+    console.info("[cloud-job] claimed", { at: job.startedAt, jobId: job.id, agentId, attempt: job.remote.attempt });
     return json({ job: {
       id: job.id, caseId: job.caseId, caseIds: job.remote.caseIds, params: job.params,
       backend: job.backend === "mock" ? "mock" : "vl", attempt: job.remote.attempt,
@@ -189,9 +203,32 @@ export async function POST(req: Request) {
     return json({ error: "连接已失效" }, 409);
   }
   if (body.action === "progress") {
+    const previousPhase = job.progress?.phase;
+    const previousDone = job.progress?.done ?? 0;
+    const previousResultCount = job.results.length;
+    const previousErrors = job.errors ?? 0;
     if (Array.isArray(body.progress?.cases) && body.progress.cases.length <= 20_000) syncProgress(job, body.progress);
     if (Array.isArray(body.results)) mergeResults(job, body.results);
     writeJob(job);
+    const phase = job.progress?.phase;
+    const done = job.progress?.done ?? 0;
+    const total = job.progress?.total ?? 0;
+    const errors = job.errors ?? 0;
+    const newPhase = phase && loggedProgressPhases.has(phase) && phase !== previousPhase;
+    const firstResult = previousResultCount === 0 && job.results.length > 0;
+    const doneMilestone = Math.floor(done / 10) > Math.floor(previousDone / 10) ||
+      (total > 0 && done >= total && previousDone < total);
+    const errorMilestone = errors > previousErrors &&
+      (previousErrors === 0 || Math.floor(errors / 10) > Math.floor(previousErrors / 10));
+    if (newPhase || firstResult || doneMilestone || errorMilestone) {
+      const context = {
+        at: onlineAt, jobId: job.id, agentId, attempt: job.remote?.attempt,
+        phase: phase && loggedProgressPhases.has(phase) ? phase : undefined,
+        done, total, passed: job.passed ?? 0, failed: job.failed ?? 0, errors,
+      };
+      if (errorMilestone) console.warn("[cloud-job] case errors reported", context);
+      else console.info("[cloud-job] progress", context);
+    }
     return json({ command: job.remote?.command ?? null });
   }
   if (body.action === "finish") {
@@ -213,6 +250,14 @@ export async function POST(req: Request) {
     job.note = undefined;
     job.finishedAt = new Date().toISOString();
     writeJob(job);
+    const context = {
+      at: job.finishedAt, jobId: job.id, agentId, attempt: job.remote?.attempt, status: job.status,
+      exitCode: typeof body.exitCode === "number" && Number.isInteger(body.exitCode) ? body.exitCode : undefined,
+      passed: job.passed ?? 0, failed: job.failed ?? 0, errors: job.errors ?? 0,
+      errorReported: Boolean(job.error),
+    };
+    if (job.status === "error") console.warn("[cloud-job] finished", context);
+    else console.info("[cloud-job] finished", context);
     return json({ ok: true });
   }
   return json({ error: "未知操作" }, 400);

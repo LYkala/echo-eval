@@ -980,7 +980,10 @@ export function createAndStartJob(opts: {
     ...(targetAgentId ? { remote: { attempt: 1, targetAgentId }, note: "已加入队列，等待指定现场 Agent 领取" } : {}),
   };
   writeJob(job);
-  if (job.remote) return job;
+  if (job.remote) {
+    console.info("[cloud-job] queued", { at: job.createdAt, jobId: job.id, agentId: job.remote.targetAgentId, attempt: job.remote.attempt, backend: job.backend });
+    return job;
+  }
 
   const configPath = materializeJobConfig(path.join(dir, "device.override.json"), params);
 
@@ -1204,6 +1207,7 @@ export function rerunJobOverwrite(
     job.mediaPurged = false;
     job.note = "已加入队列，等待指定现场 Agent 领取";
     writeJob(job);
+    console.info("[cloud-job] rerun queued", { at: new Date().toISOString(), jobId: job.id, agentId: targetAgentId, attempt: job.remote.attempt, caseCount: rerunIds.size });
     return job;
   }
   const params = sanitizeOverrides(job.params);
@@ -1537,6 +1541,7 @@ export function cancelJob(id: string): JobMeta | null {
   if (!job) return null;
   if (job.demo || !["queued", "running"].includes(job.status)) return job;
   if (job.remote) {
+    const alreadyStopping = job.remote.command === "stop";
     if (job.status === "queued") {
       job.status = "cancelled";
       job.finishedAt = new Date().toISOString();
@@ -1547,6 +1552,10 @@ export function cancelJob(id: string): JobMeta | null {
     }
     delete job.pauseState;
     writeJob(job);
+    if (!alreadyStopping) {
+      const event = job.status === "cancelled" ? "queued job cancelled" : "stop requested";
+      console.info(`[cloud-job] ${event}`, { at: new Date().toISOString(), jobId: id, agentId: job.remote.agentId ?? job.remote.targetAgentId });
+    }
     return job;
   }
   if (!killJobProcess(live.get(id), job.pid)) {
@@ -1578,9 +1587,14 @@ export function setJobPaused(id: string, paused: boolean): JobMeta | null {
   }
   if (job.remote) {
     if (job.remote.command === "stop") throw new Error("任务正在停止");
+    const previousCommand = job.remote.command;
     job.remote.command = paused ? "pause" : undefined;
     job.pauseState = paused ? "pausing" : job.status === "running" ? "resuming" : undefined;
     writeJob(job);
+    if (previousCommand !== job.remote.command) {
+      const event = paused ? "pause requested" : "resume requested";
+      console.info(`[cloud-job] ${event}`, { at: new Date().toISOString(), jobId: id, agentId: job.remote.agentId ?? job.remote.targetAgentId });
+    }
     return job;
   }
   if (paused) fs.writeFileSync(pausePath(id), "");

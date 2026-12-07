@@ -52,6 +52,10 @@ mkdir -p artifacts
 nohup ./start-cloud.sh > artifacts/cloud-console.log 2>&1 </dev/null &
 ```
 
+任务事件和 WebSocket 连接日志会写入云端启动终端。按上面的方式后台启动后，可用 `tail -f artifacts/cloud-console.log` 查看，按任务 ID 对照排队、领取、进度和结束事件。
+
+笔记本每次启动 Agent 都会新建 `artifacts/agent/desktop/<启动会话>/desktop.log`，窗口只显示本次启动的内容。任务进程的完整日志在 `artifacts/agent/<任务ID>/<执行次数>/run.log`，Agent 在启动任务时会打印文件路径。独立 EXE 的工作目录是 `%LOCALAPPDATA%\EchoEvalAgent`。
+
 ### 保存 HTTP 启动配置
 
 如果脚本无法获取公网地址，可在云服务器项目根目录的 `.env` 中保存以下选项。将 `ECS公网IP` 替换为实际地址。此前保存过 HTTPS 模式时，清空 `ECHO_EVAL_PUBLIC_HTTPS_IP`。
