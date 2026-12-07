@@ -46,13 +46,13 @@ export function selectedCloudDevice(devices: CloudAgentDevice[], pickedId: strin
     : devices.length === 1 ? devices[0] : undefined;
 }
 
-export function CloudDeviceSelect({ id, label, devices, value, disabled, checkSupport, help, onChange }: {
+export function CloudDeviceSelect({ id, label, devices, value, disabled, showEnvCheckSupport, help, onChange }: {
   id: string;
   label: string;
   devices: CloudAgentDevice[];
   value: string;
   disabled: boolean;
-  checkSupport?: boolean;
+  showEnvCheckSupport?: boolean;
   help?: React.ReactNode;
   onChange: (agentId: string) => void;
 }) {
@@ -70,9 +70,9 @@ export function CloudDeviceSelect({ id, label, devices, value, disabled, checkSu
       >
         <option value="" disabled>请选择设备</option>
         {devices.map(({ agentId, name, s50Ip, envCheckSupported }) => (
-          <option key={agentId} value={agentId} disabled={checkSupport && !envCheckSupported}>
+          <option key={agentId} value={agentId}>
             {name}{name !== agentId ? " (" + agentId + ")" : ""} · {s50Ip ?? "S50 IP 未上报"}
-            {checkSupport && !envCheckSupported ? " · 需更新 Agent" : ""}
+            {showEnvCheckSupport && !envCheckSupported ? " · 需更新 Agent" : ""}
           </option>
         ))}
       </select>

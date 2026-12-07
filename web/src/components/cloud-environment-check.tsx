@@ -43,8 +43,7 @@ export function CloudEnvironmentCheck() {
   useEffect(() => () => pendingCheck.current?.abort(), []);
 
   const online = loadError ? [] : (devices ?? []).filter(({ enabled, online }) => enabled && online);
-  const supported = online.filter(({ envCheckSupported }) => envCheckSupported);
-  const selected = selectedCloudDevice(supported, pickedAgentId);
+  const selected = selectedCloudDevice(online, pickedAgentId);
   const status = check?.result.status;
   const checking = busyStatus(status);
   const items = check?.result.items ?? [];
@@ -53,9 +52,9 @@ export function CloudEnvironmentCheck() {
   const deviceHelp = loadError ? "无法读取设备状态，正在重试。"
     : !devices ? "正在读取设备…"
       : !online.length ? "暂无在线且已启用的设备。"
-        : !supported.length ? "请更新在线设备的 Agent 以支持环境检查。"
-          : pickedAgentId && !selected ? "原来选择的设备已不可用，请重新选择。"
-            : !selected ? "请选择要检查的设备。" : "";
+        : pickedAgentId && !selected ? "原来选择的设备已不可用，请重新选择。"
+          : !selected ? "请选择要检查的设备。"
+            : !selected.envCheckSupported ? "请将该设备的现场 Agent 升级到支持环境检查的版本，重启 Agent 后再开始检查。" : "";
   const progress = status === "submitting" ? "正在提交检查请求…"
     : status === "queued" ? "等待所选设备领取检查…"
       : status === "running" ? "现场 Agent 正在执行检查…"
@@ -63,7 +62,7 @@ export function CloudEnvironmentCheck() {
           : status === "error" ? "检查未能完成。" : "对所选设备发起检查，结果会显示在这里。";
 
   async function startCheck(device: CloudAgentDevice) {
-    if (pendingCheck.current) return;
+    if (pendingCheck.current || !device.envCheckSupported) return;
     const controller = new AbortController();
     pendingCheck.current = controller;
     const { signal } = controller;
@@ -123,13 +122,13 @@ export function CloudEnvironmentCheck() {
             label="检查设备"
             devices={online}
             value={selected?.agentId ?? ""}
-            disabled={checking || !supported.length}
-            checkSupport
+            disabled={checking || !online.length}
+            showEnvCheckSupport
             help={deviceHelp}
             onChange={setPickedAgentId}
           />
           <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" disabled={checking || !selected} onClick={() => { if (selected) void startCheck(selected); }}>
+            <Button type="button" disabled={checking || !selected?.envCheckSupported} onClick={() => { if (selected) void startCheck(selected); }}>
               <RefreshCw className="size-4" aria-hidden="true" />
               {checking ? "检查中…" : check && check.device.agentId === selected?.agentId ? "重新检查" : "开始检查"}
             </Button>
