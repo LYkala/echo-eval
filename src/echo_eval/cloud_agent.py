@@ -24,6 +24,7 @@ from echo_eval.config import REPO_ROOT, apply_runtime_overrides, export_config_d
 from echo_eval.desktop_session import SESSION_ENV, check_stop, publish_status, wait_for_change
 from echo_eval.device.adb import AdbClient, AdbError
 from echo_eval.device.app_cleanup import cleanup_interrupted_job
+from echo_eval.windows_paths import extend_windows_tool_path
 
 TERMINAL = {"passed", "failed", "error", "skipped"}
 MAX_EVIDENCE_BYTES = 256 * 1024 * 1024
@@ -446,6 +447,7 @@ def main() -> None:
     token = os.environ.get("ECHO_EVAL_AGENT_TOKEN", "")
     if len(token) < 32:
         parser.error("ECHO_EVAL_AGENT_TOKEN 至少 32 字符")
+    extend_windows_tool_path()
     client = CloudClient(origin, os.environ.get("ECHO_EVAL_AGENT_ID", "s50-site"), token)
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)

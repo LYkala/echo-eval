@@ -49,7 +49,7 @@ def _probe_program(program: str | None, *args: str) -> tuple[bool, str]:
     except subprocess.TimeoutExpired:
         return False, f"{Path(program).name} 检查超时（{PROBE_TIMEOUT} 秒）"
     except OSError as error:
-        return False, str(error)
+        return False, f"无法启动 {program}：{error}"
     output = (result.stdout if result.returncode == 0 else result.stderr or result.stdout).strip()
     first_line = output.splitlines()[0] if output else ""
     if result.returncode != 0:
@@ -133,9 +133,14 @@ def inspect_agent_environment(config_path: Path) -> EnvironmentReport:
         ffmpeg = resolve_ffmpeg(ffmpeg_path)
         ffmpeg_ok, detail = _probe_program(ffmpeg, "-version")
     except FrameExtractError as error:
-        ffmpeg_ok, detail = False, str(error)
+        ffmpeg_ok = False
+        detail = ("未找到 FFmpeg。请在现场 Agent 的「显示工具路径」或配置 capture.ffmpeg_path 中填写 "
+                  "ffmpeg.exe 的完整路径，重启 Agent 后重新检查。") if sys.platform == "win32" else str(error)
     add("ffmpeg", "FFmpeg", ffmpeg_ok, detail)
-    ffprobe_ok, detail = _probe_program(_resolve_ffprobe(ffmpeg_path), "-version")
+    ffprobe = _resolve_ffprobe(ffmpeg_path)
+    ffprobe_ok, detail = _probe_program(ffprobe, "-version")
+    if not ffprobe and sys.platform == "win32":
+        detail = "未找到 ffprobe.exe。请确认它与 Agent 中配置的 ffmpeg.exe 在同一目录，或在 Windows PATH 中。"
     add("ffprobe", "FFprobe", ffprobe_ok, detail,
         required=cfg.capture.use_scrcpy and cfg.capture.scrcpy_require_audio)
 
