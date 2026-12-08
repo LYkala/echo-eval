@@ -85,6 +85,13 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "数据集不存在" }, { status: 404 });
   }
 
+  const quiet = body.params?.dialogue_reply_quiet_sec;
+  if (quiet !== undefined && (!Number.isSafeInteger(quiet) || quiet < 1)) {
+    return NextResponse.json({error: "主对话追问等待秒数必须是正整数"}, {status: 400});
+  }
+  if (body.params?.dialogue_case_video !== undefined && typeof body.params.dialogue_case_video !== "boolean") {
+    return NextResponse.json({error: "无效的主对话录屏开关"}, {status: 400});
+  }
   const params = sanitizeOverrides(body.params);
   params.use_text_interface ??= readRunParamDefaults().use_text_interface;
   const backend = body.backend === "mock" || body.backend === "vl" ? body.backend : "auto";

@@ -189,6 +189,7 @@ export async function POST(req: Request) {
     }
     return json({ job: {
       audioMosModel,
+      ...(job.taskType === "dialogue-voice" ? {voiceCaseVideo: true} : {}),
       id: job.id, taskType: job.taskType, datasetSha256: job.datasetSha256, caseId: job.caseId, caseIds: job.remote.caseIds, params: job.params,
       backend: job.backend === "mock" ? "mock" : "vl", attempt: job.remote.attempt,
       claimId: job.remote.claimId, extension: path.extname(resolveJobDataset(job)),
@@ -326,7 +327,7 @@ export async function PUT(req: Request) {
   const empty = req.headers.get("content-length") === "0";
   const voice = job.taskType === "dialogue-voice";
   const batchFile = voice && /^batch\/(?:summary\.json|turn_results\.csv|batch_results\.csv|quality\/(?:turns\.csv|turns\.html|ASR待复核\.csv|summary\.json))$/.test(name);
-  const permitted = voice ? batchFile || /^(?:turn-\d+\/)?(?:voice\.json|timeline\.json|steps\/microphone\.wav)$/.test(name) : evidenceNames.test(name);
+  const permitted = voice ? name === "capture.mp4" || name === "capture-status.json" || batchFile || /^(?:turn-\d+\/)?(?:voice\.json|timeline\.json|steps\/microphone\.wav)$/.test(name) : evidenceNames.test(name);
   if (!caseId || caseId.length > 250 || !permitted || name.includes("..") ||
       (!req.body && !empty) || !/^[a-f0-9]{64}$/.test(sha)) {
     return json({ error: "无效证据路径或校验值" }, 400);

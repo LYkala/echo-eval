@@ -206,11 +206,16 @@ def case_rows(client: CloudClient, job: dict, folder: Path, progress: dict, done
                     len(rel.parts) == 2 and rel.parts[0] in MEDIA_DIRS and file.suffix.lower() in {".jpg", ".jpeg", ".png", ".wav"}
                 )
                 allowed = TURN_FILE.fullmatch(rel.as_posix()) if job.get("taskType") == "dialogue-voice" else legacy
+                upload_name = rel.as_posix()
+                if (job.get("taskType") == "dialogue-voice" and job.get("voiceCaseVideo") is True
+                        and upload_name in ("screen/capture.mp4", "screen/capture-status.json")):
+                    upload_name = file.name
+                    allowed = True
                 if allowed:
                     if file.stat().st_size > MAX_EVIDENCE_BYTES:
                         oversized.append(rel.as_posix())
                     else:
-                        client.upload(job, case_id, rel.as_posix(), file)
+                        client.upload(job, case_id, upload_name, file)
         if oversized:
             result["evidence_warning"] = f"以下证据超过上传上限，已保存在现场：{', '.join(oversized)}"
         status = row["status"]

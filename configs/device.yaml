@@ -8,6 +8,8 @@ adb:
   connect_timeout_sec: 15
 
 capture:
+  dialogue_case_video: true
+  dialogue_reply_quiet_sec: 5
   duration_sec: 15
   remote_dir: "/sdcard/echo_eval"
   remote_filename: "capture.mp4"

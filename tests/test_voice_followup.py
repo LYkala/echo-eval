@@ -14,6 +14,8 @@ from echo_eval.judge.dialogue_links import OutputLinks, device_hash, device_ms
 
 @pytest.mark.parametrize("change,remaining", [
     ({}, 0), ({"now": 11999}, 1), ({"playback": "PLAYING"}, None),
+    ({"seconds": 2, "now": 8999}, 1), ({"seconds": 2, "now": 9000}, 0),
+    ({"seconds": 9, "caption": 11500}, 8500), ({"seconds": 25}, 20000),
     ({"admitted": "false"}, None), ({"generation": "4"}, None),
     ({"stage": "stop_requested"}, None), ({"observedMedia": "106"}, None),
     ({"busy": 7100}, None), ({"new_output": 7100}, None), ({"caption": 11500}, 4500),
@@ -31,7 +33,7 @@ def test_unowned_idle_epoch_only_schedules_next_prompt(change, remaining):
     if "caption" in change:
         events.append(dict(wake, event="TTS_TEXT", observed_at_ms=change["caption"]))
     assert voice.next_question_wait_ms(state, 7000, change.get("now", 12000), wake, 1000, events, (),
-                                       change.get("busy", 5000)) == remaining
+                                       change.get("busy", 5000), quiet_seconds=change.get("seconds", 5)) == remaining
 
 
 def test_idle_epoch_reset_survives_preplay_recheck(tmp_path, monkeypatch):

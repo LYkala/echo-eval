@@ -311,6 +311,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
     return sessionStorage.getItem(DATASET_ID_KEY) || "__builtin_v012__";
   });
   const [caseId, setCaseId] = useState("");
+  const [voiceVideo, setVoiceVideo] = useState("agent");
+  const [voiceQuiet, setVoiceQuiet] = useState("");
   const [modelJudgeEnabled, setModelJudgeEnabled] = useState(true);
   const [calBackend, setCalBackend] = useState<"auto" | "vl" | "mock">("vl");
   /** pending = 只校准未通过（默认）；all = 全部重新校准 */
@@ -1214,6 +1216,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   }
 
   async function startRun(demo = false) {
+    if (!demo && voiceSelected && voiceQuiet && (!Number.isSafeInteger(Number(voiceQuiet)) || Number(voiceQuiet) < 1)) {
+      setMsg("主对话追问等待秒数必须是正整数");
+      return;
+    }
     if (!demo && needsTestDevice) {
       setMsg("请选择可用的测试设备");
       return;
@@ -1243,6 +1249,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 ...(cloud ? { agentId: selectedAgentId } : {}),
                 params: {
                   ...changedRunParams(),
+                  ...(cloud && voiceSelected && voiceVideo !== "agent" ? {dialogue_case_video: voiceVideo === "on"} : {}),
+                  ...(cloud && voiceSelected && voiceQuiet ? {dialogue_reply_quiet_sec: Number(voiceQuiet)} : {}),
                   mos_enabled: params.mos_enabled,
                   mute_after_case: params.mute_after_case,
                 },
@@ -1884,7 +1892,18 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   placeholder="留空跑全部；也可填单个编号"
                 />
               </div>
-              {voiceSelected ? <p className="text-sm">主对话语音批测使用数据集原声。现场 Agent 录音并评分，数据按轮回传。</p> : <div className="space-y-1.5 self-end rounded-lg border border-primary/15 bg-accent/40 px-3 py-2.5">
+              {voiceSelected ? <div className="space-y-2">
+                <p className="text-sm">主对话语音批测使用数据集原声。现场 Agent 录音并评分，数据按轮回传。</p>
+                {cloud && <>
+                  <Label htmlFor="dialogue-video">整条用例录屏（带现场声音）</Label>
+                  <select id="dialogue-video" className="w-full rounded border p-2" value={voiceVideo} onChange={e => setVoiceVideo(e.target.value)}>
+                    <option value="agent">使用 Agent 配置</option><option value="on">开启</option><option value="off">关闭</option>
+                  </select>
+                  <Label htmlFor="dialogue-quiet">无新回复或播放活动后追问（秒）</Label>
+                  <Input id="dialogue-quiet" type="number" min={1} step={1} placeholder="使用 Agent 配置，默认 5 秒"
+                    value={voiceQuiet} onChange={e => setVoiceQuiet(e.target.value)}/>
+                </>}
+              </div> : <div className="space-y-1.5 self-end rounded-lg border border-primary/15 bg-accent/40 px-3 py-2.5">
                 <label className="flex items-center gap-2 text-sm font-medium">
                   <input
                     type="checkbox"

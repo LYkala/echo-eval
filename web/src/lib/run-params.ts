@@ -5,6 +5,8 @@ import { repoRoot } from "./paths";
 
 /** Flat overrides the console can pass for a single job (not written to device.yaml). */
 export type RunParamOverrides = {
+  dialogue_case_video?: boolean;
+  dialogue_reply_quiet_sec?: number;
   step_wait_sec?: number;
   head_delay_sec?: number;
   tail_sec?: number;
@@ -167,6 +169,9 @@ export function readRunParamDefaults(): RunParamDefaults {
 export function sanitizeOverrides(input: RunParamOverrides | null | undefined): RunParamOverrides {
   if (!input) return {};
   const out: RunParamOverrides = {};
+  if (typeof input.dialogue_case_video === "boolean") out.dialogue_case_video = input.dialogue_case_video;
+  const quiet = input.dialogue_reply_quiet_sec;
+  if (typeof quiet === "number" && Number.isSafeInteger(quiet) && quiet >= 1) out.dialogue_reply_quiet_sec = quiet;
   const numKeys = [
     "step_wait_sec",
     "head_delay_sec",

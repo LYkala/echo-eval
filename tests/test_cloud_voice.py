@@ -86,7 +86,7 @@ def test_dialogue_text_reads_saved_web_profile(tmp_path, monkeypatch):
 def test_upload_failed_and_stopped_voice_case(tmp_path):
     case = tmp_path / "captures" / "voice-test" / "1"
     expected = {"turn-1/steps/microphone.wav", "turn-1/voice.json", "turn-1/timeline.json"}
-    for name in expected | {"turn-1/steps/question.wav", "turn-1/device.log"}:
+    for name in expected | {"turn-1/steps/question.wav", "turn-1/device.log", "screen/capture.mp4", "screen/capture-status.json", "screen/screen.mp4"}:
         file = case / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.touch()
@@ -98,6 +98,8 @@ def test_upload_failed_and_stopped_voice_case(tmp_path):
     assert case_rows(client, job, tmp_path, progress, set(), final=True)[0]["passed"] is None
     assert {call.args[2] for call in client.upload.call_args_list} == expected
     client.reset_mock()
+    job["voiceCaseVideo"] = True
+    expected.update(("capture.mp4", "capture-status.json"))
     row["status"] = "failed"
     assert not case_rows(client, job, tmp_path, progress, {"12"})
     assert case_rows(client, job, tmp_path, progress, set())[0]["passed"] is False
@@ -108,11 +110,13 @@ def test_cloud_capture_enables_live_scoring(tmp_path, monkeypatch):
     dest = tmp_path / "captures"
     monkeypatch.setattr(sys, "argv", ["worker", "--data", str(tmp_path / "dataset.csv"),
                                      "--config", "device.json", "--output", str(dest), "--case-id", "12"])
-    cfg = SimpleNamespace(adb=SimpleNamespace(resolved_serial="S50", adb_path="adb"))
+    cfg = SimpleNamespace(adb=SimpleNamespace(resolved_serial="S50", adb_path="adb"),
+                          capture=SimpleNamespace(dialogue_case_video=False, dialogue_reply_quiet_sec=9))
     monkeypatch.setattr(cloud_voice, "load_config", lambda _: cfg)
     monkeypatch.setattr(cloud_voice, "voice_serial_lock", lambda _: nullcontext())
     monkeypatch.setattr(cloud_voice, "find_model_config_path", lambda: tmp_path / "model.yaml")
     def capture(args):
+        assert args.case_video is False and args.reply_quiet_seconds == 9
         assert args.case_id == "12" and args.wait_for_quality and args.wake.is_file()
         assert not getattr(args, "no_quality", False)
         assert args.quality_model_config == tmp_path / "model.yaml"

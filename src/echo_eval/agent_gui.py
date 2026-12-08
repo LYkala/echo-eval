@@ -32,13 +32,14 @@ class AgentDesktop:
             key: tk.StringVar(window, value=str(getattr(settings, key)))
             for key in (
                 "cloud_address", "agent_id", "token", "device_host", "device_port",
-                "adb_path", "ffmpeg_path", "scrcpy_path",
+                "adb_path", "ffmpeg_path", "scrcpy_path", "dialogue_reply_quiet_sec",
             )
         }
+        self.video_enabled = tk.BooleanVar(window, value=settings.dialogue_case_video)
         self.show_settings = tk.BooleanVar(window, value=not all((settings.cloud_address, settings.agent_id, settings.token)))
         self.summary = tk.StringVar(window, value="Agent 未启动")
         self.detail = tk.StringVar(window, value=load_error)
-        self.editors: list[ttk.Entry | ttk.Button] = []
+        self.editors: list[ttk.Entry | ttk.Button | ttk.Checkbutton] = []
 
         window.title("Echo Eval 现场 Agent")
         window.geometry("650x640" if self.show_settings.get() else "650x480")
@@ -65,6 +66,10 @@ class AgentDesktop:
         device.columnconfigure(1, weight=1)
         self._entry(device, "device_host", "S50 IP", 0)
         self._entry(device, "device_port", "ADB 端口", 1)
+        self._entry(device, "dialogue_reply_quiet_sec", "追问静候（秒）", 2)
+        video = ttk.Checkbutton(device, text="主对话整条用例录屏（带现场声音）", variable=self.video_enabled)
+        video.grid(row=3, column=1, sticky="w")
+        self.editors.append(video)
 
         ttk.Checkbutton(panel, text="云端连接与工具路径", variable=self.show_settings, command=self._toggle_settings).grid(
             row=1, column=0, sticky="w", pady=(0, 6),
@@ -133,7 +138,11 @@ class AgentDesktop:
         raw_port = self.fields["device_port"].get().strip()
         if not (raw_port.isascii() and raw_port.isdecimal() and 1 <= len(raw_port) <= 5):
             raise ValueError("ADB 端口请输入 1 到 65535 的整数。")
-        return DesktopSettings(device_port=int(raw_port), **values)
+        quiet = values.pop("dialogue_reply_quiet_sec").strip()
+        if not quiet.isascii() or not quiet.isdecimal() or int(quiet) < 1:
+            raise ValueError("主对话追问等待秒数必须是正整数")
+        return DesktopSettings(device_port=int(raw_port), dialogue_reply_quiet_sec=int(quiet),
+                               dialogue_case_video=self.video_enabled.get(), **values)
 
     def save(self) -> None:
         if self.controller.running:

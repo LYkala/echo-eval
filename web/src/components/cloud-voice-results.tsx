@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readDisplayMetrics, voiceAttempt, voiceReports } from "@/lib/cloud-voice-reports";
+import { readDisplayMetrics, voiceAttempt, voiceCaseDir, voiceReports } from "@/lib/cloud-voice-reports";
 import { readVoiceCase, turnMetricNames } from "@/lib/cloud-voice-turns";
 import type { JobMeta } from "@/lib/jobs";
 
@@ -40,19 +40,37 @@ export function CloudVoiceResults({job}: {job: JobMeta}) {
   </section>;
 }
 
+function videoWarning(directory: string): string | undefined {
+  const file = path.join(directory, "capture-status.json");
+  try {
+    if (fs.statSync(file).size > 256 * 1024) return undefined;
+    const status = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (status.status === "screen_failed") return "录屏失败：" + (typeof status.error === "string" ? status.error : "请查看 Agent 日志");
+    if (status.size_bytes > 256 * 1024 * 1024) return "录屏超过单文件 256 MiB 上限，已保存在 Agent 本机。";
+    if (status.status === "partial") return "部分轮次缺少可对齐的录音。";
+  } catch { /* Older attempts have no video status. */ }
+}
+
 export function CloudVoiceCaseResults({job, caseId}: {job: JobMeta; caseId: string}) {
   const attempts = attemptsFor(job).flatMap(({attempt, dir, base}) => {
     if (!dir) return [];
     const {turns, mos} = readVoiceCase(dir, caseId);
-    return turns.length ? [{attempt, base, turns, mos}] : [];
+    const directory = voiceCaseDir(dir, caseId);
+    const hasVideo = fs.existsSync(path.join(directory, "capture.mp4"));
+    const warning = videoWarning(directory);
+    return turns.length || hasVideo || warning ? [{attempt, base, turns, mos, hasVideo, warning}] : [];
   });
   if (!attempts.length) return <p>暂无已回传的逐轮结果。</p>;
-  return <div className="space-y-6">{attempts.map(({attempt, base, turns, mos}) =>
+  return <div className="space-y-6">{attempts.map(({attempt, base, turns, mos, hasVideo, warning}) =>
     <section key={attempt} className="space-y-3">
       <header className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-lg font-semibold">第 {attempt} 次执行</h2>
         <p>端到端 MOS（整场，5 分制） <strong>{mos || "—"}</strong></p>
       </header>
+      {warning && <p className="text-sm text-muted-foreground">{warning}</p>}
+      {hasVideo && <div className="space-y-1"><h3 className="font-semibold">用例录屏</h3>
+        <video className="w-full max-w-3xl" controls preload="metadata" aria-label="用例录屏"
+          src={base + "capture.mp4?" + new URLSearchParams({case:caseId})}/></div>}
       {turns.map(turn => <article key={turn.n} className="space-y-4 rounded border p-4">
         <header className="flex flex-wrap items-baseline gap-3"><h3 className="font-semibold">第 {turn.n} 轮</h3>
           {turn.status && <span className="text-sm text-muted-foreground">{turn.status}</span>}

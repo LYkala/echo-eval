@@ -67,6 +67,7 @@ def test_encrypt_and_load_settings_without_overwriting_original_config(tmp_path)
     inherited = load_desktop_settings(tmp_path)
     assert (inherited.device_host, inherited.device_port) == ("192.0.2.5", 12345)
     settings = replace(SAMPLE, device_port=" 5556 ", adb_path=inherited.adb_path,
+                       dialogue_case_video=False, dialogue_reply_quiet_sec=8,
                        ffmpeg_path=inherited.ffmpeg_path, scrcpy_path=inherited.scrcpy_path)
     normalized = save_desktop_settings(tmp_path, settings)
     assert normalized.cloud_address == "ws://s50-cloud.example:8744"
@@ -80,6 +81,7 @@ def test_encrypt_and_load_settings_without_overwriting_original_config(tmp_path)
     derived_path = desktop_device_config(tmp_path)
     assert TOKEN not in derived_path.read_text(encoding="utf-8")
     derived = load_config(derived_path)
+    assert (derived.capture.dialogue_case_video, derived.capture.dialogue_reply_quiet_sec) == (False, 8)
     assert derived.adb.serial is None
     assert derived.adb.resolved_serial == "192.0.2.10:5556"
     assert derived.adb.adb_path == "adb-lab.exe"

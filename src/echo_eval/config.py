@@ -172,6 +172,8 @@ class CaptureConfig:
     ffmpeg_path: str
     # screenrecord = adb 无声录屏；scrcpy = 本机录屏+内录音频
     backend: str = "scrcpy"
+    dialogue_case_video: bool = True
+    dialogue_reply_quiet_sec: int = 5
     scrcpy_path: str = ""
     # Huawei Android 12: default opus fails; AAC works in puncture
     scrcpy_audio_codec: str = "aac"
@@ -382,6 +384,18 @@ def merge_device_settings(
     }}
 
 
+def dialogue_video_enabled(value: object) -> bool:
+    if type(value) is not bool:
+        raise ValueError("主对话录屏开关必须是 true 或 false")
+    return value
+
+
+def dialogue_quiet_seconds(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("主对话追问等待秒数必须是正整数")
+    return value
+
+
 def load_config(path: Path | str | None = None) -> AppConfig:
     cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
     if not cfg_path.is_file():
@@ -416,6 +430,8 @@ def load_config(path: Path | str | None = None) -> AppConfig:
     elif isinstance(extra_raw, str) and extra_raw.strip():
         extra_args = [extra_raw.strip()]
     capture = CaptureConfig(
+        dialogue_case_video=dialogue_video_enabled(cap_raw.get("dialogue_case_video", True)),
+        dialogue_reply_quiet_sec=dialogue_quiet_seconds(cap_raw.get("dialogue_reply_quiet_sec", 5)),
         duration_sec=int(cap_raw.get("duration_sec") or 15),
         remote_dir=str(cap_raw.get("remote_dir") or "/sdcard/echo_eval"),
         remote_filename=str(cap_raw.get("remote_filename") or "capture.mp4"),
@@ -742,6 +758,10 @@ def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) ->
         cfg.precondition.max_retries = max(1, int(overrides["max_retries"]))
     if overrides.get("step_settle_sec") is not None:
         cfg.precondition.step_settle_sec = max(0.0, float(overrides["step_settle_sec"]))
+    if "dialogue_case_video" in overrides:
+        cfg.capture.dialogue_case_video = dialogue_video_enabled(overrides["dialogue_case_video"])
+    if "dialogue_reply_quiet_sec" in overrides:
+        cfg.capture.dialogue_reply_quiet_sec = dialogue_quiet_seconds(overrides["dialogue_reply_quiet_sec"])
     if overrides.get("asr_enabled") is not None:
         cfg.asr.enabled = bool(overrides["asr_enabled"])
     if overrides.get("asr_window_sec") is not None:
@@ -823,6 +843,8 @@ def export_config_dict(cfg: AppConfig) -> dict[str, Any]:
             "fps": cfg.capture.fps,
             "ffmpeg_path": cfg.capture.ffmpeg_path,
             "backend": cfg.capture.backend,
+            "dialogue_case_video": cfg.capture.dialogue_case_video,
+            "dialogue_reply_quiet_sec": cfg.capture.dialogue_reply_quiet_sec,
             "scrcpy_path": cfg.capture.scrcpy_path,
             "scrcpy_audio_codec": cfg.capture.scrcpy_audio_codec,
             "scrcpy_audio_encoder": cfg.capture.scrcpy_audio_encoder,

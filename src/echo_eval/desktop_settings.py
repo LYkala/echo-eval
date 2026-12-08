@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from echo_eval.cloud_transport import agent_origin
-from echo_eval.config import AppConfig, export_config_dict, load_config
+from echo_eval.config import dialogue_quiet_seconds, dialogue_video_enabled, AppConfig, export_config_dict, load_config
 
 
 @dataclass
@@ -28,6 +28,8 @@ class DesktopSettings:
     adb_path: str = ""
     ffmpeg_path: str = ""
     scrcpy_path: str = ""
+    dialogue_case_video: bool = True
+    dialogue_reply_quiet_sec: int = 5
 
 
 class _DataBlob(ctypes.Structure):
@@ -109,6 +111,8 @@ def _device_host(value: str) -> str:
 
 
 def _validate(settings: DesktopSettings) -> DesktopSettings:
+    dialogue_quiet_seconds(settings.dialogue_reply_quiet_sec)
+    dialogue_video_enabled(settings.dialogue_case_video)
     cloud_address = _cloud_address(settings.cloud_address)
     agent_id = settings.agent_id.strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent_id):
@@ -153,7 +157,9 @@ def _device_defaults(root: Path) -> DesktopSettings:
             except ValueError:
                 pass
     return DesktopSettings(device_host=host, device_port=port, adb_path=cfg.adb.adb_path,
-                           ffmpeg_path=cfg.capture.ffmpeg_path, scrcpy_path=cfg.capture.scrcpy_path)
+                           ffmpeg_path=cfg.capture.ffmpeg_path, scrcpy_path=cfg.capture.scrcpy_path,
+                           dialogue_case_video=cfg.capture.dialogue_case_video,
+                           dialogue_reply_quiet_sec=cfg.capture.dialogue_reply_quiet_sec)
 
 
 def _legacy_connection(file: Path, settings: DesktopSettings) -> DesktopSettings:
@@ -188,6 +194,10 @@ def load_desktop_settings(root: Path) -> DesktopSettings:
         if not isinstance(fields, dict) or fields.pop("version", None) != 1 or "token" in fields:
             raise ValueError
         protected = base64.b64decode(fields.pop("encrypted_token"), validate=True)
+        if "dialogue_case_video" not in fields or "dialogue_reply_quiet_sec" not in fields:
+            defaults = _device_defaults(root)
+            fields.setdefault("dialogue_case_video", defaults.dialogue_case_video)
+            fields.setdefault("dialogue_reply_quiet_sec", defaults.dialogue_reply_quiet_sec)
         settings = DesktopSettings(**fields)
     except (OSError, KeyError, TypeError, ValueError):
         raise ValueError("无法读取现场端配置，请重新保存连接参数。") from None
@@ -236,6 +246,8 @@ def desktop_device_config(root: Path) -> Path:
     cfg.adb.adb_path = settings.adb_path
     cfg.capture.ffmpeg_path = settings.ffmpeg_path
     cfg.capture.scrcpy_path = settings.scrcpy_path
+    cfg.capture.dialogue_case_video = settings.dialogue_case_video
+    cfg.capture.dialogue_reply_quiet_sec = settings.dialogue_reply_quiet_sec
     target = root / ".runtime" / "desktop-device.json"
     _write_json(target, export_config_dict(cfg))
     return target

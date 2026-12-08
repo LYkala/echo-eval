@@ -19,6 +19,9 @@ def main():
     args = parser.parse_args()
     cfg = load_config(args.config)
     args.serial, args.adb = cfg.adb.resolved_serial, cfg.adb.adb_path
+    args.case_video = cfg.capture.dialogue_case_video
+    args.reply_quiet_seconds = cfg.capture.dialogue_reply_quiet_sec
+    print(f"主对话：用例录屏={args.case_video}，追问静候={args.reply_quiet_seconds} 秒", flush=True)
     args.audio_dir = args.excel.parent / "audio"
     args.wake = Path(getattr(sys, "_MEIPASS", REPO_ROOT)) / "assets/wake.wav"
     args.wake_timeout, args.observe = 10, 35

@@ -916,6 +916,11 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
             mic_before = time.monotonic_ns() // 1_000_000
             mic = recorder.enter_context(WindowsMicrophone(media / "microphone.wav"))
             mic_after = time.monotonic_ns() // 1_000_000
+            if getattr(args, "case_video", False) and getattr(mic, "start_bounds_ms", None):
+                try:
+                    write_json(media / "microphone-clock.json", list(mic.start_bounds_ms))
+                except OSError as exc:
+                    print(f"录屏缺少本轮音轨位置：{exc}", flush=True)
             if before_files is not None:
                 device = result["device_window_start_ms"]
                 result["mic_start_device_bounds_ms"] = [
@@ -1160,7 +1165,8 @@ REPLY_QUIET_SECONDS = 5
 class ReplyQuietWindow:
     """Measure consecutive quiet time for one drained, identified output."""
 
-    def __init__(self):
+    def __init__(self, seconds=REPLY_QUIET_SECONDS):
+        self.seconds = seconds
         self.reset()
 
     def reset(self):
@@ -1173,7 +1179,7 @@ class ReplyQuietWindow:
         if activity != self.activity:
             self.activity, self.since = activity, now
         self.elapsed = now - self.since
-        return self.elapsed >= REPLY_QUIET_SECONDS
+        return self.elapsed >= self.seconds
 
 
 def body_playback_decision(events, wake, excluded, question_ms, fields, state_ms, signals, quiet=None,
@@ -1188,7 +1194,7 @@ def body_playback_decision(events, wake, excluded, question_ms, fields, state_ms
         if activity is None:
             quiet.reset()
         elif quiet.observe((activity, last_busy_ms)):
-            return True, f"推定播完：{reason}；连续 {REPLY_QUIET_SECONDS} 秒未收到新回复"
+            return True, f"推定播完：{reason}；连续 {quiet.seconds} 秒未收到新回复"
     return ready, reason
 
 
@@ -1419,7 +1425,7 @@ def listening_without_reply(fields):
 
 
 def next_question_wait_ms(fields, state_ms, now_ms, wake, question_ms, events, signals, last_busy_ms,
-                           interactions=(), capture_finished=False):
+                           interactions=(), capture_finished=False, quiet_seconds=REPLY_QUIET_SECONDS):
     """Schedule a stimulus from local input/output state, independently of metric ownership."""
     if (not now_ms or state_ms < question_ms or last_busy_ms > state_ms
             or fields.get("generation") != str(wake.get("generation"))
@@ -1459,7 +1465,7 @@ def next_question_wait_ms(fields, state_ms, now_ms, wake, question_ms, events, s
             return None
         last_activity = max(last_activity, ms)
     if (saw_output or capture_finished) and now_ms >= last_activity:
-        return max(0, REPLY_QUIET_SECONDS * 1000 - (now_ms - last_activity))
+        return max(0, quiet_seconds * 1000 - (now_ms - last_activity))
     return None
 
 
@@ -1632,9 +1638,10 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
     empty_track_sample = None
     previous_turn_keys = set()
     captured_events = ()
-    quiet = ReplyQuietWindow()
-    interrupt_quiet = ReplyQuietWindow()
-    handoff_quiet = ReplyQuietWindow()
+    quiet_seconds = getattr(args, "reply_quiet_seconds", REPLY_QUIET_SECONDS)
+    quiet = ReplyQuietWindow(quiet_seconds)
+    interrupt_quiet = ReplyQuietWindow(quiet_seconds)
+    handoff_quiet = ReplyQuietWindow(quiet_seconds)
     file_interactions = {}
     handoff_reference = None
 
@@ -1755,7 +1762,7 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
                 now_ms = (int(lines[0]) if lines and lines[0].isdigit() else
                           device_question_ms + round((time.monotonic() - question_clock) * 1000))
                 schedule_wait = next_question_wait_ms(fields, latest_interaction_ms, now_ms, wake, device_question_ms,
-                                                       body_events, signals, last_busy_ms, interactions, capture_finished)
+                                                       body_events, signals, last_busy_ms, interactions, capture_finished, quiet_seconds)
             if schedule_wait is not None:
                 last_device_state["next_question_wait_ms"] = schedule_wait
             empty_ms = listening_after_interrupted_reply(body_events, wake, previous_turn_keys, device_question_ms,
@@ -1766,7 +1773,7 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
                     return "等待追问窗口"
                 if idle is not None:
                     idle["reply_interrupted"] = True
-                basis = "设备确认停止播放，随后收到空终稿；原会话持续监听且连续 5 秒无新的识别或回复"
+                basis = f"设备确认停止播放，随后收到空终稿；原会话持续监听且连续 {quiet_seconds} 秒无新的识别或回复"
                 return "可追问"
             interrupt_quiet.reset()
             if (unanswered and rounds and stalled_first_audio(fields,rounds[-1],recent)
@@ -1790,7 +1797,7 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
                 if not ready and schedule_wait == 0:
                     ready = True
                     association = {"handoff_only": True}
-                    basis = "同会话输入就绪、播放空闲且连续 5 秒无新活动，仅放行下一问"
+                    basis = f"同会话输入就绪、播放空闲且连续 {quiet_seconds} 秒无新活动，仅放行下一问"
                 if idle is not None:
                     idle.pop("output_association", None)
                     idle["handoff_only"] = ready and association.get("handoff_only", False)
@@ -1803,13 +1810,13 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
                     last_device_state["playback_estimated"] = ready
                     # Both stamps are from the S50 wall clock.
                     last_device_state["recent_drain"] = bool(lines and lines[0].isdigit()
-                        and 0 <= int(lines[0])-latest_interaction_ms <= (TURN_WAIT_SECONDS-REPLY_QUIET_SECONDS-1)*1000)
+                        and 0 <= int(lines[0])-latest_interaction_ms <= max(1, TURN_WAIT_SECONDS-quiet_seconds-1)*1000)
                 return "可追问" if ready else current
             if schedule_wait == 0 and not confirmed_empty:
                 if idle is not None:
                     idle["handoff_only"] = True
                     idle.pop("output_association", None)
-                basis = "同会话输入就绪、播放空闲且连续 5 秒无新活动，仅放行下一问"
+                basis = f"同会话输入就绪、播放空闲且连续 {quiet_seconds} 秒无新活动，仅放行下一问"
                 return "可追问"
             if (fields.get("semantic") in ("THINKING", "SPEAKING") or fields.get("playback") == "PLAYING"
                     or fields.get("cloudBotVoice") == "true"):
@@ -1898,9 +1905,9 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
                               and request_scope(e, wake) == "本次请求"), default=0)
                 signature = tuple(state.get(k) for k in ("generation","epoch","flush","acceptedMedia","observedMedia","playedFrames"))
                 settled = handoff_quiet.observe((device_question_ms, signature, newest))
-                state["next_question_wait_ms"] = max(0, round((REPLY_QUIET_SECONDS - handoff_quiet.elapsed) * 1000))
+                state["next_question_wait_ms"] = max(0, round((quiet_seconds - handoff_quiet.elapsed) * 1000))
                 if settled:
-                    basis = "原会话仍拾音，播放器持续空闲 5 秒，仅放行下一问"
+                    basis = f"原会话仍拾音，播放器持续空闲 {quiet_seconds} 秒，仅放行下一问"
                     return "可追问"
                 basis = "原会话仍拾音，观察播放器空闲时间"
                 return "等待追问窗口"
@@ -1927,8 +1934,8 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
         # cleanup. Allow the quiet check to finish only for a recent drain.
         if status == "等待追问窗口" and quiet.since is not None:
             elapsed = time.monotonic() - quiet.since
-            if 0 <= elapsed < REPLY_QUIET_SECONDS and last_device_state.get("recent_drain"):
-                status = wait_followup(monitor, handoff, REPLY_QUIET_SECONDS - elapsed + 1)
+            if 0 <= elapsed < quiet_seconds and last_device_state.get("recent_drain"):
+                status = wait_followup(monitor, handoff, quiet_seconds - elapsed + 1)
         if status == "等待追问窗口" and last_device_state.get("next_question_wait_ms") is not None:
             remaining = last_device_state["next_question_wait_ms"] / 1000
             status = wait_followup(monitor, handoff, remaining + 1)
@@ -2335,13 +2342,18 @@ def run(args):
                         stopped = "未确认上一轮已退出并恢复待唤醒：" + proof["status"]
                         break
                 print(f"[{i}/{len(cases)}] {case.case_id}  {case.rounds[0].input_text}", flush=True)
-                if len(case.rounds) > 1:
-                    result = capture_multi(args, case, i, batch / str(i), seen_wakes, monitor, before_wake,
-                                           on_checkpoint=save_checkpoint)
-                else:
-                    result = capture_case(args, case, i, batch / str(i), seen_wakes, monitor is not None,
-                                          before_wake if monitor is not None else None,
-                                          wait_after_missing_asr=monitor is None)
+                video = nullcontext()
+                if getattr(args, "case_video", False):
+                    from echo_eval.runner.case_video import record_case
+                    video = record_case(args, batch / str(i))
+                with video:
+                    if len(case.rounds) > 1:
+                        result = capture_multi(args, case, i, batch / str(i), seen_wakes, monitor, before_wake,
+                                               on_checkpoint=save_checkpoint)
+                    else:
+                        result = capture_case(args, case, i, batch / str(i), seen_wakes, monitor is not None,
+                                              before_wake if monitor is not None else None,
+                                              wait_after_missing_asr=monitor is None)
                 if result["outcome"] == "boundary_unconfirmed":
                     stopped = result.get("error") or result.get("note") or "未确认用例开始边界"
                     break
@@ -2407,6 +2419,7 @@ def main():
     parser.add_argument("--config")
     parser.add_argument("--quality-model-config", type=Path, help="后台语音指标评测使用的 model.yaml")
     parser.add_argument("--no-quality", action="store_true", help="仅采集，之后可独立启动指标评测")
+    parser.add_argument("--case-video", action="store_true", help="每个用例额外录制带现场声音的回看视频")
     parser.add_argument("--serial")
     parser.add_argument("--adb")
     parser.add_argument("--wake", type=Path)
