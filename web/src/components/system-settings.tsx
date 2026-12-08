@@ -11,7 +11,11 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
-type ModelSettings = { path: string; models: Record<string, Record<string, unknown>> };
+type CheckState = "untested" | "unconfigured" | "available" | "unavailable";
+type ModelSettings = {
+  path: string; models: Record<string, Record<string, unknown>>;
+  checks?: Record<string, { state: CheckState; detail?: string; checkedAt?: string }>;
+};
 
 const fields = [
   { key: "api_format", label: "API 格式" },
@@ -30,18 +34,43 @@ function ModelSettingsForm() {
   const [values, setValues] = useState<Record<string, string>>({});
   const [extra, setExtra] = useState("{}");
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const busy = saving || testing;
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
   function select(settings: ModelSettings, name: string) {
     const entry = settings.models[name] || {};
     setProfile(name);
+    setDirty(false);
     setValues(Object.fromEntries(fields.map(({ key }) => [key, key === "api_key" ? "" : String(entry[key] ?? "")])));
     setExtra(JSON.stringify(Object.fromEntries(
       Object.entries(entry).filter(([key]) => !fields.some((field) => field.key === key))
     ), null, 2));
   }
 
+  async function testModel() {
+    setTesting(true);
+    setError("");
+    setMessage("");
+    try {
+      const response = await fetch("/api/config/models", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ profile }),
+      });
+      const settings = await response.json();
+      if (!response.ok) throw new Error(settings.error || "模型测试未完成");
+      setData(settings);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "模型测试未完成");
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  const check = data?.checks?.[profile];
+  const state = dirty ? "dirty" : testing ? "testing" : check?.state ?? "untested";
+  const labels = {dirty: "待保存", testing: "测试中", untested: "未测试", unconfigured: "待配置", available: "可用", unavailable: "不可用"};
   useEffect(() => {
     async function load() {
       try {
@@ -99,10 +128,11 @@ function ModelSettingsForm() {
         type={kind || "text"}
         step={kind === "number" ? "any" : undefined}
         value={values[key] ?? ""}
-        disabled={saving}
+        disabled={busy}
+        readOnly={profile === "audio_mos" && key === "api_format"}
         autoComplete={kind === "password" ? "new-password" : "off"}
         placeholder={kind === "password" && data?.models[profile]?.api_key ? "已配置，留空保留" : undefined}
-        onChange={(event) => setValues((old) => ({ ...old, [key]: event.target.value }))}
+        onChange={(event) => { setDirty(true); setValues((old) => ({ ...old, [key]: event.target.value })); }}
       />
     </label>
   );
@@ -118,21 +148,33 @@ function ModelSettingsForm() {
             <Card>
               <div className="border-b px-5 py-4">
                 <h2 className="flex items-center gap-2 text-base font-semibold"><Cable aria-hidden="true" className="size-4 text-primary" />模型与接口</h2>
-                <p className="mt-1 text-sm text-muted-foreground">评测流程使用 <code className="rounded bg-secondary px-1.5 py-0.5 text-xs text-foreground">vl_eval</code>。</p>
+                <p className="mt-1 text-sm text-muted-foreground">{profile === "audio_mos"
+                  ? "TTS 播报 MOS 和端到端 MOS 共用此模型。API 地址填写 DashScope 原生多模态生成接口的完整地址。"
+                  : "vl_eval 用于秒控视觉评判和主对话文本回复质量评分。"}</p>
               </div>
               <CardContent className="space-y-4 pt-5">
                 <label className="block max-w-sm space-y-1.5 text-sm">
                   <span className="font-medium">模型配置</span>
-                  <select className={`${controlClass} h-10`} value={profile} disabled={saving} onChange={(event) => {
+                  <select className={`${controlClass} h-10`} value={profile} disabled={busy} onChange={(event) => {
                     setMessage("");
                     setError("");
                     select(data, event.target.value);
                   }}>
                     {[...new Set(["vl_eval", ...Object.keys(data.models)])].map((name) => (
-                      <option key={name} value={name}>{name}</option>
+                      <option key={name} value={name}>{name === "audio_mos" ? "音频评分（audio_mos）" : name}</option>
                     ))}
                   </select>
                 </label>
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span role="status" className={`rounded-full px-2.5 py-1 text-xs font-semibold ${state === "available" ? "bg-emerald-50 text-emerald-800" : state === "unavailable" ? "bg-rose-50 text-rose-800" : "bg-secondary text-secondary-foreground"}`}>{labels[state]}</span>
+                    <Button type="button" variant="outline" size="sm" disabled={busy || dirty || state === "unconfigured"} onClick={testModel}>
+                      {testing ? "正在测试…" : "测试可用性"}
+                    </Button>
+                  </div>
+                  {dirty ? <p className="text-xs text-muted-foreground">保存修改后可测试。</p>
+                    : !testing && check?.checkedAt && <p className="text-xs text-muted-foreground">上次测试 {new Date(check.checkedAt).toLocaleString()} · {check.detail}</p>}
+                </div>
                 <div className="grid gap-4 sm:grid-cols-2">
                   {fields.filter(({ kind }) => kind !== "number").map(renderField)}
                 </div>
@@ -144,13 +186,13 @@ function ModelSettingsForm() {
               </div>
               <CardContent className="space-y-5 pt-5">
                 <div className="grid gap-4 sm:grid-cols-2">
-                  {fields.filter(({ kind }) => kind === "number").map(renderField)}
+                  {fields.filter(({ kind, key }) => kind === "number" && (profile !== "audio_mos" || key === "timeout")).map(renderField)}
                 </div>
-                <label className="block space-y-1.5 border-t pt-4 text-sm">
+                {profile !== "audio_mos" && <label className="block space-y-1.5 border-t pt-4 text-sm">
                   <span className="flex items-center gap-2 font-medium"><Braces aria-hidden="true" className="size-4 text-muted-foreground" />其他参数（JSON）</span>
-                  <textarea className={`${controlClass} min-h-28 resize-y font-mono`} value={extra} disabled={saving} spellCheck={false}
-                    onChange={(event) => setExtra(event.target.value)} />
-                </label>
+                  <textarea className={`${controlClass} min-h-28 resize-y font-mono`} value={extra} disabled={busy} spellCheck={false}
+                    onChange={(event) => { setDirty(true); setExtra(event.target.value); }} />
+                </label>}
               </CardContent>
             </Card>
           </div>
@@ -159,7 +201,7 @@ function ModelSettingsForm() {
               <p className="flex items-center gap-2 text-sm font-medium"><FileCog aria-hidden="true" className="size-4 text-muted-foreground" />配置文件</p>
               <p className="break-all font-mono text-xs text-muted-foreground">{data.path}</p>
             </div>
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" disabled={busy}>
               <Save aria-hidden="true" className="size-4" />{saving ? "保存中…" : "保存配置"}
             </Button>
           </Card>

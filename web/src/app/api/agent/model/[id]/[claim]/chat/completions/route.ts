@@ -37,7 +37,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string; cl
     chunks.push(next.value);
   }
   let messages: unknown;
-  try { messages = JSON.parse(Buffer.concat(chunks).toString("utf8")).messages; } catch { /* error below */ }
+  let profile = "vl_eval";
+  try {
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    messages = body.messages;
+    if (body.profile === "audio_mos") profile = "audio_mos";
+  } catch { /* error below */ }
+  if (profile === "audio_mos" && job.taskType !== "dialogue-voice")
+    return NextResponse.json({error:"音频评分需要主对话任务"}, {status:400});
   if (!Array.isArray(messages) || !messages.length) {
     return NextResponse.json({ error: "模型输入格式无效" }, { status: 400 });
   }
@@ -68,6 +75,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string; cl
       }
       resolve(NextResponse.json({ error: "云端模型评判失败，请核对系统模型配置" }, { status: 502 }));
     });
-    child.stdin.end(JSON.stringify({ messages }));
+    child.stdin.end(JSON.stringify({ messages, profile }));
   });
 }

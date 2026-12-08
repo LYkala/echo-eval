@@ -14,7 +14,7 @@ export type AgentState = {
   connectionId?: string;
 };
 
-type StoredAgentState = AgentState & { disconnected?: boolean };
+type StoredAgentState = AgentState & { disconnected?: boolean; disconnectedAt?: string };
 type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
   Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "s50Ip" | "detail">>;
 const statePath = () => path.join(webDataRoot(), "agent.json");
@@ -87,8 +87,19 @@ export function disconnectAgentState(agentId: string, connectionId: string) {
   const states = readStates();
   const current = states.get(agentId);
   if (current?.connectionId !== connectionId || current.disconnected) return;
-  states.set(agentId, { ...current, s50Ip: null, envCheckSupported: false, disconnected: true });
+  states.set(agentId, { ...current, s50Ip: null, envCheckSupported: false, disconnected: true, disconnectedAt: new Date().toISOString() });
   writeStates(states);
+}
+
+export function agentOfflineSince(agentId: string, claimedAt: string): number | null {
+  const state = readStates().get(agentId);
+  const claimed = Date.parse(claimedAt);
+  if (!state) return claimed;
+  if (state.disconnected) return Math.max(claimed, Date.parse(state.disconnectedAt || state.onlineAt));
+  const lastSeen = Date.parse(state.onlineAt);
+  const serverId = process.env.ECHO_EVAL_AGENT_SERVER_ID;
+  if (serverId && !state.connectionId?.startsWith(serverId + ":")) return Math.max(claimed, lastSeen);
+  return Date.now() - lastSeen >= heartbeatTimeoutMs ? Math.max(claimed, lastSeen + heartbeatTimeoutMs) : null;
 }
 
 function registeredState(agent: CloudAgentRegistration, state?: StoredAgentState): StoredAgentState | undefined {

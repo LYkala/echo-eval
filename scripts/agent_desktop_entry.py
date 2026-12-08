@@ -44,7 +44,7 @@ def main() -> int:
 
         signal_windows_capture(int(sys.argv[2]))
         return 0
-    if mode in {"--internal-agent", "--internal-worker"}:
+    if mode in {"--internal-agent", "--internal-worker", "--internal-voice", "--internal-voice-quality"}:
         with open(sys.argv[2], "a", encoding="utf-8", buffering=1) as log:
             sys.stdout = sys.stderr = log
             sys.argv[1:3] = []
@@ -54,6 +54,12 @@ def main() -> int:
 
                     agent_main()
                     return 0
+                if mode == "--internal-voice":
+                    from echo_eval.runner.cloud_voice import main as voice_main
+                    return voice_main()
+                if mode == "--internal-voice-quality":
+                    from echo_eval.judge.dialogue_quality import main as quality_main
+                    return quality_main()
                 from echo_eval.cli import main as worker_main
 
                 return worker_main()

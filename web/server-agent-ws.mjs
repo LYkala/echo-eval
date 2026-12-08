@@ -331,7 +331,12 @@ export function attachAgentGateway(server, { origin, bridgeKey, serverId = rando
     }).catch(() => rejectUpgrade(socket, 503, "Unavailable"));
   });
 
-  const stateTimer = setInterval(scheduleState, 8000);
+  const stateTimer = setInterval(() => {
+    scheduleState();
+    // An offline agent cannot supply heartbeats. Sweep even with no clients.
+    void control({ "x-echo-agent-bridge-key": bridgeKey }, "sweep-offline")
+      .then(response => response.body?.cancel()).catch(() => {});
+  }, 8000);
   const pingTimer = setInterval(() => {
     for (const session of sessions.values()) {
       if (Date.now() - session.lastPong > 35_000) session.ws.terminate();

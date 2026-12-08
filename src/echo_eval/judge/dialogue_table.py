@@ -1,0 +1,131 @@
+"""Render turn metrics and one MOS per dialogue session."""
+import csv
+from html import escape
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+
+from echo_eval.judge.dialogue_evidence import units
+from echo_eval.judge.dialogue_wer import edit_distance
+
+
+METRICS = ("ASR 字符准确率", "端到端首音时延（ms）", "文本回复质量（百分制）",
+           "端到端 MOS（每场一次，5 分制）", "TTS 播报 MOS（5 分制）", "ASR 首字时延（ms）")
+HEADERS = ("用例 ID", "轮次", *METRICS, "ASR 评分原文", "备注")
+
+
+def character_counts(record):
+    asr = record["asr"]
+    if asr["status"] != "scored":
+        return 0, 0
+    if asr["metric"] == "CER":
+        return asr["errors"], asr["reference_units"]
+    # The original English / Arabic scorer compares words. Use its normalized
+    # transcript, then compare characters for this cross-language display.
+    lang = asr["language"]
+    reference = "".join(units(record["question"], lang))
+    hypothesis = "".join(units(asr["text"], lang))
+    return edit_distance(reference, hypothesis), len(reference)
+
+
+def note_for(record):
+    asr, mos, text, timing = (record[name] for name in ("asr", "mos", "text", "timing"))
+    notes = []
+    if asr.get("note") or asr.get("reason"):
+        notes.append(asr.get("note") or asr["reason"])
+    if needs_cer_review(asr):
+        notes.append("CER 超过 100%，保留实测值，见 ASR待复核.csv")
+    if mos.get("status") == "unsupported_audio":
+        notes.append("MOS 待补评（模型不支持音频）")
+    elif mos.get("status") != "scored":
+        notes.append("MOS " + {
+            "configuration_error": "缺模型配置", "error": "评分失败",
+        }.get(mos.get("status"), mos.get("reason") or "待评"))
+    if text.get("status") != "scored":
+        if mos.get("status") == "skipped" and "字幕" in (mos.get("reason") or "") and "完整回复" in (text.get("reason") or ""):
+            notes[-1] = "MOS、文本缺本轮最终回复"
+        else:
+            reason = {"configuration_error":"缺模型配置", "error":"评分失败"}.get(text.get("status"))
+            notes.append("文本 " + (reason or text.get("reason") or "待评"))
+    if timing.get("asr_event") == "ASR_FINAL":
+        notes.append("ASR 首文本取最早可见终稿")
+    pickup_failed = (asr.get("note") or "").startswith("拾音失败")
+    if timing.get("first_audio_ms") is None and not pickup_failed:
+        notes.append("首音缺有效配对")
+    if timing.get("asr_first_ms") is None and not pickup_failed:
+        notes.append("首文本缺事件或校时")
+    session = record.get("e2e_mos")
+    if session and session.get("status") != "scored":
+        notes.append("端到端 MOS " + (session.get("reason") or "待评"))
+    elif session and session.get("early_end"):
+        notes.append(f"会话提前结束，实际 {session['actual_rounds']}/{session['planned_rounds']} 轮，{session['stop_reason']}")
+    return "；".join(notes)
+
+
+def cells(record, counts):
+    timing = record["timing"]
+    errors, size = counts
+    return [record["case_id"], record["turn"], f"{1-errors/size:.2%}" if size else None,
+            timing.get("first_audio_ms"), record["text"].get("score"), record.get("e2e_mos", {}).get("score"),
+            record["mos"].get("score"), timing.get("asr_first_ms"), record["asr"].get("text"), note_for(record)]
+
+
+def needs_cer_review(asr):
+    return asr.get("metric") == "CER" and (asr.get("error_rate") or 0) > 1
+
+
+def write_asr_review(out, records):
+    with NamedTemporaryFile("w", dir=out, delete=False, encoding="utf-8-sig", newline="") as tmp:
+        writer = csv.writer(tmp)
+        writer.writerow(["用例ID","轮次","参考问句","采集原ASR原文","ASR评分原文","参与统计","中文CER","原因","设备记录序号"])
+        for record in records:
+            asr = record["asr"]
+            ownership = asr.get("ownership", {})
+            held = ownership.get("status") == "review"
+            if held or needs_cer_review(asr):
+                writer.writerow([record["case_id"], record["turn"], record.get("question"), ownership.get("original_text", asr.get("text")),
+                                 asr.get("text"), "否" if held else "是", asr.get("error_rate"),
+                                 ownership["basis"] if held else "CER 超过 100%，核对插入字符和录音",
+                                 ownership.get("evidence", {}).get("record_seq")])
+    Path(tmp.name).replace(out / "ASR待复核.csv")
+
+
+def write_table(out, records, summary):
+    write_asr_review(out, records)
+    counts = [character_counts(record) for record in records]
+    rows = [cells(record, pair) for record, pair in zip(records, counts)]
+    with NamedTemporaryFile("w", dir=out, delete=False, encoding="utf-8-sig", newline="") as tmp:
+        writer = csv.writer(tmp)
+        writer.writerow([*HEADERS, "参考问句", "已归属回复原文"])
+        for row, record in zip(rows, records):
+            writer.writerow([*row, record.get("question"), record.get("reply")])
+    Path(tmp.name).replace(out/"turns.csv")
+
+    def html_row(values, tag="td", row_id=None):
+        anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
+        return f"<tr{anchor}>"+"".join(f"<{tag}>{escape(str(v)) if v not in (None, '') else '—'}</{tag}>" for v in values)+"</tr>"
+
+    def average(name, digits=2):
+        value = summary[name+"_mean"]
+        n = summary[name+"_count"] if name in ("first_audio_ms","asr_first_ms") else summary[name+"_status"].get("scored", 0)
+        unit = "场" if name == "e2e_mos" else "轮"
+        return (f"{value:.{digits}f}" if value is not None else "—") + f"（{n} {unit}）"
+
+    reference_chars = sum(size for _, size in counts)
+    accuracy = f"{1-sum(n for n, _ in counts)/reference_chars:.2%}" if reference_chars else "—"
+    values = [f"{accuracy}（{sum(size > 0 for _, size in counts)} 轮）", average("first_audio_ms",1),
+              average("text"), average("e2e_mos"), average("mos"), average("asr_first_ms",1)]
+    footer = html_row(["批次汇总", f'{len(rows)}/{summary["planned_rounds"]}', *values, "",
+                       f'ASR 首字时延含 {summary["asr_final_proxy_count"]} 轮取最早可见终稿'])
+    page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>S50 主对话逐轮评测</title><style>body{font:15px/1.55 system-ui,'Microsoft YaHei',sans-serif;color:#20313b;margin:2rem 3vw}section{overflow:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{padding:.65em;border-bottom:1px solid #d5dfe3;text-align:left}
+th,tfoot{background:#eef4f5}td:first-child{overflow-wrap:anywhere;max-width:17em}td:last-child{min-width:11em}th{min-width:5em}h1{font-size:1.5rem}</style>
+<h1>S50 主对话逐轮评测</h1><p>端到端首音时延从录音中的问句尾字算到回复首音。ASR 首字时延从问句首字算到首个可见正文 ASR 文本。</p>
+<p><a href="ASR待复核.csv">下载 ASR 待复核清单</a></p><section><table><thead>""" + html_row(HEADERS, "th") + "</thead><tbody>" + "".join(
+        html_row(row, row_id=f"case-{row[0]}" if i == 0 or rows[i-1][0] != row[0] else None)
+        for i, row in enumerate(rows)) + "</tbody><tfoot>"+footer+"</tfoot></table></section></html>"
+    with NamedTemporaryFile("w", dir=out, delete=False, encoding="utf-8") as tmp:
+        tmp.write(page)
+    Path(tmp.name).replace(out/"turns.html")
+    return dict(zip(METRICS, values))

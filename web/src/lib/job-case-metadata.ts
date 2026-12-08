@@ -31,7 +31,7 @@ export async function loadJobPathLabels(job: JobMeta): Promise<Map<string, strin
     if (row.path_labels === undefined) missing.add(row.case_id);
     else captured.add(row.case_id);
   }
-  if (job.demo || !Array.from(missing).some((id) => !captured.has(id))) return new Map();
+  if (job.taskType === "dialogue-voice" || job.demo || !Array.from(missing).some((id) => !captured.has(id))) return new Map();
 
   // Jobs created before path labels were recorded can still read the original sheet.
   try {

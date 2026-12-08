@@ -11,8 +11,15 @@ from urllib.parse import urlsplit
 
 from echo_eval.config import _load_config_text
 from echo_eval.judge.model_config import DEFAULT_MODEL_PATH, WEB_MODEL_PATH, find_model_config_path
+from echo_eval.judge.model_config import ModelConfigError, resolve_model_entry
+from echo_eval.judge.model_probe import last_result, result_path, run_probe
 
 MASK = "********"
+AUDIO_DEFAULTS = {
+    "api_format": "dashscope", "model_id": "qwen3.5-omni-plus",
+    "base_url": "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+    "timeout": 90,
+}
 _SECRET = re.compile(
     r"(?:api[_-]?key|authorization|password|secret|secret[_-]?key|access[_-]?token|bearer[_-]?token|^token)$",
     re.I,
@@ -75,7 +82,27 @@ def _load_document() -> tuple[Path, dict]:
 
 def public_model_settings() -> dict:
     path, document = _load_document()
-    return {"path": str(path), "models": _hide_secrets(document["models"])}
+    models = _hide_secrets(document["models"])
+    models.setdefault("audio_mos", AUDIO_DEFAULTS.copy())
+    checks = {}
+    for profile in models:
+        try:
+            entry = resolve_model_entry(document["models"], profile, path)
+        except ModelConfigError:
+            checks[profile] = {"state": "unconfigured"}
+        else:
+            checks[profile] = last_result(result_path(WEB_MODEL_PATH.parent/"model-checks", profile, entry))
+    return {"path": str(path), "models": models, "checks": checks}
+
+
+def check_saved_profile(profile):
+    path, document = _load_document()
+    try:
+        entry = resolve_model_entry(document["models"], profile, path)
+    except ModelConfigError:
+        raise ModelSettingsValidationError("请先填写并保存模型 ID、接口地址和密钥") from None
+    run_probe(profile, entry, result_path(WEB_MODEL_PATH.parent/"model-checks", profile, entry))
+    return public_model_settings()
 
 
 def save_model_settings(profile: str, values: dict) -> dict:
@@ -84,6 +111,15 @@ def save_model_settings(profile: str, values: dict) -> dict:
     path, document = _load_document()
     previous = document["models"].get(profile, {})
     entry = _restore_secrets(values, previous)
+    if profile == "audio_mos":
+        if entry.get("api_format") != "dashscope":
+            raise ModelSettingsValidationError("音频评分使用 DashScope 原生多模态接口")
+        if not all(isinstance(entry.get(k), str) and entry[k].strip()
+                   for k in ("model_id", "base_url", "api_key")):
+            raise ModelSettingsValidationError("请填写音频模型 ID、完整 API 地址和 API 密钥")
+        timeout = entry.get("timeout", 90)
+        if type(timeout) not in (int, float) or not 1 <= timeout <= 120:
+            raise ModelSettingsValidationError("音频评分超时应在 1–120 秒之间")
     for key in ("api_format", "api_key", "base_url", "model_id"):
         if key in entry and not isinstance(entry[key], str):
             raise ModelSettingsValidationError(f"{key} 必须是文本")
@@ -129,6 +165,8 @@ if __name__ == "__main__":
         if sys.argv[1:2] == ["save"]:
             request = json.load(sys.stdin)
             result = save_model_settings(request["profile"], request["values"])
+        elif sys.argv[1:2] == ["test"]:
+            result = check_saved_profile(json.load(sys.stdin)["profile"])
         else:
             result = public_model_settings()
     except ModelSettingsValidationError as error:

@@ -24,12 +24,13 @@ type RunCaseRowData = {
   executionError: boolean;
 };
 
-export function RunCaseRow({ jobId, row, detailSearch, canRerun, statusLabel }: {
+export function RunCaseRow({ jobId, row, detailSearch, canRerun, statusLabel, voice = false }: {
   jobId: string;
   row: RunCaseRowData;
   detailSearch: string;
   canRerun: boolean;
   statusLabel: string;
+  voice?: boolean;
 }) {
   const title = (
     <span className="block font-semibold [overflow-wrap:anywhere]">{row.case_id}</span>
@@ -38,13 +39,13 @@ export function RunCaseRow({ jobId, row, detailSearch, canRerun, statusLabel }: 
     : row.status === "failed" || row.status === "error" ? "fail"
     : row.status === "running" ? "running" : "secondary";
   const badgeLabel = row.manualVerdict ? `手工${statusLabel}`
-    : row.status === "passed" ? "GUI PASS" : row.status === "failed" ? "GUI FAIL" : statusLabel;
+    : voice ? statusLabel : row.status === "passed" ? "GUI PASS" : row.status === "failed" ? "GUI FAIL" : statusLabel;
 
   return (
     <li className="min-w-0 px-4 py-4 transition-colors hover:bg-muted/40 sm:px-5">
       <div className="grid min-w-0 items-start gap-x-5 gap-y-3 text-sm sm:grid-cols-2 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)_minmax(0,1fr)_auto]">
         <div className="min-w-0 space-y-1.5">
-          {row.run_dir ? (
+          {voice || row.run_dir ? (
             <Link
               href={`/runs/${encodeURIComponent(jobId)}/cases/${encodeURIComponent(row.case_id)}${detailSearch}`}
               prefetch={false}
@@ -67,10 +68,10 @@ export function RunCaseRow({ jobId, row, detailSearch, canRerun, statusLabel }: 
           <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs" aria-label="设备与评判进度">
             <dt className="text-muted-foreground">设备</dt>
             <dd className="[overflow-wrap:anywhere]">{row.device_label || "—"}</dd>
-            <dt className="text-muted-foreground">GUI</dt>
+            <dt className="text-muted-foreground">{voice ? "评测" : "GUI"}</dt>
             <dd className="[overflow-wrap:anywhere]">{row.judge_label || "—"}</dd>
           </dl>
-          {row.metrics ? <div className="mt-1.5"><MetricsChips metrics={row.metrics} /></div> : null}
+          {!voice && row.metrics ? <div className="mt-1.5"><MetricsChips metrics={row.metrics} /></div> : null}
         </div>
 
         <CaseExecutionTimes startedAt={row.started_at} finishedAt={row.finished_at} />

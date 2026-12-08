@@ -27,7 +27,10 @@ type EnvResult = {
   checkedAt: string;
   error?: string;
 };
+import { uploadVoice } from "@/lib/upload-voice";
+
 type Dataset = {
+  kind?: string;
   id: string;
   name: string;
   size: number;
@@ -98,6 +101,8 @@ type CaseMetrics = {
 };
 
 type Job = {
+  taskType?: string;
+  voiceMetrics?: [string, string][];
   id: string;
   datasetName: string;
   status: string;
@@ -492,7 +497,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const libraryVoices = ttsLibrary?.voices || [];
   const asrActive = params.asr_enabled && !params.use_text_interface;
   const wakeActive = params.wake_enabled && !params.use_text_interface;
-  const needsAudioLibrary = !params.use_text_interface && !libraryVoices.length;
+  const voiceSelected = datasets.find(d => d.id === datasetId)?.kind === "dialogue-voice";
+  const needsAudioLibrary = !voiceSelected && !params.use_text_interface && !libraryVoices.length;
 
   function selectLibraryVoiceForRun(profile: string) {
     const hit = libraryVoices.find((v) => v.profile === profile);
@@ -1001,6 +1007,13 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
     setBusy(true);
     setMsg("");
     try {
+      if (/\.zip$/i.test(file.name)) {
+        const data = await uploadVoice(file);
+        await refreshDatasets();
+        setDatasetId(data.id);
+        setMsg("主对话语音数据集已导入，" + data.caseCount + " 个用例，" + data.roundCount + " 轮");
+        return;
+      }
       const fd = new FormData();
       fd.append("file", file);
       const res = await fetch("/api/datasets", { method: "POST", body: fd });
@@ -1082,7 +1095,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       >
         {datasets.map((d) => (
           <option key={d.id} value={d.id}>
-            {d.name}
+            {d.kind === "dialogue-voice" ? "主对话语音 · " : ""}{d.name}
             {d.builtin ? "（内置）" : ""}
           </option>
         ))}
@@ -1226,7 +1239,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
             : {
                 datasetId,
                 caseId: caseId || null,
-                backend: modelJudgeEnabled ? "vl" : "mock",
+                backend: voiceSelected || modelJudgeEnabled ? "vl" : "mock",
                 ...(cloud ? { agentId: selectedAgentId } : {}),
                 params: {
                   ...changedRunParams(),
@@ -1388,7 +1401,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               <input
                 ref={datasetFileInput}
                 type="file"
-                accept=".csv,.xlsx,.xlsm"
+                accept=".csv,.xlsx,.xlsm,.zip"
                 hidden
                 disabled={busy}
                 onChange={({ currentTarget }) => {
@@ -1871,7 +1884,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   placeholder="留空跑全部；也可填单个编号"
                 />
               </div>
-              <div className="space-y-1.5 self-end rounded-lg border border-primary/15 bg-accent/40 px-3 py-2.5">
+              {voiceSelected ? <p className="text-sm">主对话语音批测使用数据集原声。现场 Agent 录音并评分，数据按轮回传。</p> : <div className="space-y-1.5 self-end rounded-lg border border-primary/15 bg-accent/40 px-3 py-2.5">
                 <label className="flex items-center gap-2 text-sm font-medium">
                   <input
                     type="checkbox"
@@ -1886,10 +1899,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                     ? "使用「系统配置」中的 vl_eval 模型评判。"
                     : "有截图且预期结果非空时，判定 GUI 通过。"}
                 </p>
-              </div>
+              </div>}
             </div>
 
-            <div className="space-y-1 rounded-lg border bg-muted/40 px-4 py-3">
+            {!voiceSelected && <><div className="space-y-1 rounded-lg border bg-muted/40 px-4 py-3">
               <label className="flex items-center gap-2 text-sm font-medium">
                 <input
                   type="checkbox"
@@ -2191,7 +2204,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               </div>}
 
 
-            {coverageWarn ? (
+            </>}
+            {!voiceSelected && coverageWarn ? (
               <p className="rounded-md border border-amber-200/80 bg-amber-50 px-3 py-2 text-sm text-amber-950">
                 {coverageWarn}
               </p>
@@ -2312,6 +2326,15 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   </div>
                 </div>
                 {(() => {
+                  if (active.taskType === "dialogue-voice") {
+                    if (!active.voiceMetrics?.length) return <p className="text-sm text-muted-foreground">等待主对话评分结果</p>;
+                    return <dl className="grid gap-2 sm:grid-cols-3">
+                      {active.voiceMetrics.map(([label, value]) => <div className="rounded-md border p-2" key={label}>
+                        <dt className="text-xs text-muted-foreground">{label}</dt>
+                        <dd className="font-semibold tabular-nums">{value}</dd>
+                      </div>)}
+                    </dl>;
+                  }
                   const agg = aggregateJobMetrics(active.results || []);
                   if (!agg.asr_n && !agg.latency_n && !agg.mos_n) return null;
                   return (

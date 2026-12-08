@@ -78,8 +78,18 @@ function Initialize-AgentPython {
     }
     & $python -c "import importlib.util, importlib.metadata, sys; packages = ('echo_eval', 'edge_tts', 'yaml', 'openpyxl', 'websockets'); available = all(importlib.util.find_spec(name) for name in packages); version = importlib.metadata.version('websockets') if available else ''; sys.exit(not version.startswith('15.') or version in ('15.0', '15.0.0'))"
     if ($LASTEXITCODE -ne 0) {
-        Write-Host 'Installing Agent dependencies...'
-        & $python -m pip install -e '.[yaml]' openpyxl | Out-Host
+        $wheelTag = & $python -c "import sys, sysconfig; print('cp%d%d-%s' % (*sys.version_info[:2], sysconfig.get_platform().replace('-', '_')))"
+        $wheelDir = Join-Path $settingsDirectory "wheels-$wheelTag"
+        if (Test-Path -LiteralPath $wheelDir -PathType Container) {
+            Write-Host "Installing Agent dependencies offline from $wheelDir ..."
+            $localInstall = @('-m', 'pip', '--disable-pip-version-check', 'install', '--no-index', '--find-links', $wheelDir)
+            & $python @localInstall --upgrade 'setuptools>=64' wheel | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'Could not install offline build dependencies.' }
+            & $python @localInstall --no-build-isolation -e '.[yaml]' openpyxl | Out-Host
+        } else {
+            Write-Host 'Installing Agent dependencies...'
+            & $python -m pip install -e '.[yaml]' openpyxl | Out-Host
+        }
         if ($LASTEXITCODE -ne 0) { throw 'Could not install the Agent dependencies.' }
     }
     return $python

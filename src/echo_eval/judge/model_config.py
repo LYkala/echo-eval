@@ -43,7 +43,7 @@ def find_model_config_path() -> Path | None:
     return None
 
 
-def load_vl_eval_config(path: Path | str | None = None) -> dict[str, Any]:
+def load_vl_eval_config(path: Path | str | None = None, *, profile: str = "vl_eval") -> dict[str, Any]:
     if path:
         cfg_path = Path(path)
     else:
@@ -63,15 +63,21 @@ def load_vl_eval_config(path: Path | str | None = None) -> dict[str, Any]:
     models = raw.get("models") if isinstance(raw, dict) else None
     if not isinstance(models, dict):
         raise ModelConfigError(f"{cfg_path} 缺少 models")
-    entry = models.get("vl_eval")
+    return resolve_model_entry(models, profile, cfg_path)
+
+
+def resolve_model_entry(models: dict, profile: str, cfg_path: Path) -> dict[str, Any]:
+    entry = models.get(profile)
     if not isinstance(entry, dict):
-        raise ModelConfigError(f"{cfg_path} 缺少 models.vl_eval")
+        raise ModelConfigError(f"{cfg_path} 缺少 models.{profile}")
     entry = dict(entry)
     # Fallback: if anchors/merge failed or vl_eval only has overrides, fill from default/local
-    if not str(entry.get("api_key") or "").strip():
+    if profile != "audio_mos" and not str(entry.get("api_key") or "").strip():
         for fallback_name in ("default", "local"):
             fb = models.get(fallback_name)
             if isinstance(fb, dict) and str(fb.get("api_key") or "").strip():
+                if profile != "vl_eval" and entry.get("base_url") and entry["base_url"] != fb.get("base_url"):
+                    continue
                 merged = dict(fb)
                 merged.update({k: v for k, v in entry.items() if v not in (None, "")})
                 entry = merged
@@ -80,7 +86,7 @@ def load_vl_eval_config(path: Path | str | None = None) -> dict[str, Any]:
         val = str(entry.get(key) or "").strip()
         if not val or val.upper().startswith("YOUR_"):
             raise ModelConfigError(
-                f"{cfg_path} 的 models.vl_eval.{key} 为空或仍是占位符。"
+                f"{cfg_path} 的 models.{profile}.{key} 为空或仍是占位符。"
                 "若使用 TestApp 的 &anchor / <<: *alias 语法，请 git pull 后重试"
                 "（简易解析器已支持锚点合并）。"
             )

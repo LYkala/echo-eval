@@ -35,7 +35,8 @@ def local_model_proxy(client, job: dict):
                 pass
 
         def do_POST(self):
-            if self.path != "/v1/chat/completions":
+            audio = self.path == "/v1/audio-mos" and bool(job.get("audioMosModel"))
+            if not audio and self.path != "/v1/chat/completions":
                 self.reply(404, {"error": "模型转发路径无效"})
                 return
             provided = self.headers.get("Authorization", "").encode("latin-1")
@@ -51,6 +52,8 @@ def local_model_proxy(client, job: dict):
                 body = json.loads(self.rfile.read(length))
                 if not isinstance(body, dict):
                     raise ValueError("expected JSON object")
+                if audio:
+                    body = {"profile": "audio_mos", "messages": body.get("input", {}).get("messages")}
             except (ValueError, TimeoutError):
                 self.reply(400, {"error": "模型请求格式无效"})
                 return

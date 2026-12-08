@@ -35,13 +35,13 @@ class AgentDesktop:
                 "adb_path", "ffmpeg_path", "scrcpy_path",
             )
         }
-        self.show_tools = tk.BooleanVar(window, value=bool(settings.adb_path or settings.ffmpeg_path or settings.scrcpy_path))
+        self.show_settings = tk.BooleanVar(window, value=not all((settings.cloud_address, settings.agent_id, settings.token)))
         self.summary = tk.StringVar(window, value="Agent 未启动")
         self.detail = tk.StringVar(window, value=load_error)
         self.editors: list[ttk.Entry | ttk.Button] = []
 
         window.title("Echo Eval 现场 Agent")
-        window.geometry("700x650")
+        window.geometry("650x640" if self.show_settings.get() else "650x480")
         window.minsize(580, 480)
         window.columnconfigure(0, weight=1)
         window.rowconfigure(0, weight=1)
@@ -52,8 +52,8 @@ class AgentDesktop:
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(6, weight=1)
 
-        cloud = ttk.LabelFrame(panel, text="云端连接", padding=(12, 7))
-        cloud.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        cloud = self.cloud = ttk.LabelFrame(panel, text="云端连接", padding=(12, 7))
+        cloud.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         cloud.columnconfigure(1, weight=1)
         self._entry(cloud, "cloud_address", "云端地址", 0)
         self._entry(cloud, "agent_id", "Agent ID", 1)
@@ -61,24 +61,24 @@ class AgentDesktop:
         ttk.Label(cloud, text="例如 服务器IP:8780 或 wss://云端域名").grid(row=3, column=1, sticky="w", padx=(8, 0))
 
         device = ttk.LabelFrame(panel, text="S50 设备连接", padding=(12, 7))
-        device.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        device.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         device.columnconfigure(1, weight=1)
         self._entry(device, "device_host", "S50 IP", 0)
         self._entry(device, "device_port", "ADB 端口", 1)
 
-        ttk.Checkbutton(panel, text="显示工具路径", variable=self.show_tools, command=self._toggle_tools).grid(
-            row=2, column=0, sticky="w", pady=(0, 6),
+        ttk.Checkbutton(panel, text="云端连接与工具路径", variable=self.show_settings, command=self._toggle_settings).grid(
+            row=1, column=0, sticky="w", pady=(0, 6),
         )
         self.tools = ttk.LabelFrame(panel, text="工具路径（留空使用 PATH）", padding=(12, 7))
         self.tools.grid(row=3, column=0, sticky="ew", pady=(0, 8))
         self.tools.columnconfigure(1, weight=1)
         for row, (key, label) in enumerate((("adb_path", "ADB"), ("ffmpeg_path", "FFmpeg"), ("scrcpy_path", "scrcpy"))):
             self._entry(self.tools, key, label, row, browse=True)
-        self._toggle_tools()
+        self._toggle_settings()
 
         actions = ttk.Frame(panel)
         actions.grid(row=4, column=0, sticky="ew", pady=(2, 8))
-        self.start_button = ttk.Button(actions, text="启动 Agent", command=self.start)
+        self.start_button = ttk.Button(actions, text="保存并启动 Agent", command=self.start)
         self.start_button.pack(side="left", padx=(0, 8))
         self.stop_button = ttk.Button(actions, text="停止", command=self.stop, state="disabled")
         self.stop_button.pack(side="left", padx=(0, 8))
@@ -119,11 +119,14 @@ class AgentDesktop:
         if filename:
             self.fields[key].set(filename)
 
-    def _toggle_tools(self) -> None:
-        if self.show_tools.get():
-            self.tools.grid()
-        else:
-            self.tools.grid_remove()
+    def _toggle_settings(self) -> None:
+        expanded = self.show_settings.get()
+        for group in (self.cloud, self.tools):
+            if expanded:
+                group.grid()
+            else:
+                group.grid_remove()
+        self.window.minsize(580, 620 if expanded else 440)
 
     def _read_inputs(self) -> DesktopSettings:
         values = {key: field.get() for key, field in self.fields.items() if key != "device_port"}

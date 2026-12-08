@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, Camera, ClipboardCheck, FileText, ListChecks, Target } from "lucide-react";
-import { getCaseDetail } from "@/lib/jobs";
+import { getCaseDetail, readJob } from "@/lib/jobs";
 import { loadJobPathLabels } from "@/lib/job-case-metadata";
 import { getJobCaseStatus, getManualCaseVerdict } from "@/lib/job-case-status";
 import { caseListHref, parseCaseListQuery, type CaseListQuery } from "@/lib/run-case-list-query";
@@ -9,6 +9,8 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { CaseExecutionError, CaseExecutionTimes, CasePathLabels } from "@/components/case-execution-details";
 import { CaseMedia } from "@/components/case-media";
+import { CloudVoiceCaseResults } from "@/components/cloud-voice-results";
+import { VoiceCaseRefresh } from "@/components/voice-case-refresh";
 import { CaseMetricsPanels } from "@/components/case-metrics";
 import { CaseVerdictControl } from "@/components/case-verdict-control";
 import { PageHeading } from "@/components/page-heading";
@@ -23,9 +25,19 @@ export default async function CaseDetailPage({
   searchParams: Promise<CaseListQuery>;
 }) {
   const [{ id, caseId }, query] = await Promise.all([params, searchParams]);
-  const detail = getCaseDetail(id, decodeURIComponent(caseId));
-  if (!detail) notFound();
+  const job = readJob(id);
+  if (!job) notFound();
   const returnHref = `${caseListHref(id, parseCaseListQuery(query))}#case-results`;
+  if (job.taskType === "dialogue-voice") {
+    if (!job.results.some(r => r.case_id === caseId) && !job.progress?.cases?.some(r => r.case_id === caseId)) notFound();
+    return <div className="space-y-6"><Link href={returnHref}>返回用例列表</Link>
+      <h1 className="text-xl font-semibold">用例 {caseId}</h1>
+      {["queued", "running"].includes(job.status) && <VoiceCaseRefresh/>}
+      <CloudVoiceCaseResults job={job} caseId={caseId} />
+    </div>;
+  }
+  const detail = getCaseDetail(id, caseId, job);
+  if (!detail) notFound();
   const progress = detail.job.progress?.cases.find((row) => row.case_id === detail.result.case_id);
   const automaticStatus = getJobCaseStatus(detail.result, progress, detail.job.status);
   const manualVerdict = getManualCaseVerdict(detail.job, detail.result.case_id);

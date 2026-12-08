@@ -9,8 +9,9 @@ import { connectAgentState, disconnectAgentState, getAgentState, reportedS50Ip, 
 import { isAgentBridgeRequest } from "@/lib/agent-bridge";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
 import type { EnvCheckItem } from "@/lib/env-check";
-import { agentHasActiveJob, jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
+import { agentHasActiveJob, jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, reconcileOfflineAgentJobs, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
 import { repoRoot, webDataRoot } from "@/lib/paths";
+import { runPythonSettings } from "@/lib/python-settings";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -65,7 +66,7 @@ function evidenceDir(job: JobMeta, caseId: string) {
 
 function remapCase(job: JobMeta, caseId: string): string {
   const dir = evidenceDir(job, caseId);
-  return fs.existsSync(path.join(dir, "case.json")) ? dir : "";
+  return fs.existsSync(path.join(dir, job.taskType === "dialogue-voice" ? "voice.json" : "case.json")) ? dir : "";
 }
 
 function listFiles(root: string, rel = ""): string[] {
@@ -97,15 +98,20 @@ function syncProgress(job: JobMeta, incoming: JobProgress) {
 
 export async function POST(req: Request) {
   if (!isAgentBridgeRequest(req)) return json({ error: "请通过 /ws/agent 连接" }, 426);
+  const body = await req.json().catch(() => null);
+  if (body?.action === "sweep-offline" && !req.headers.has("x-echo-agent")) {
+    reconcileOfflineAgentJobs();
+    return json({ ok: true });
+  }
   const agentId = agentFor(req);
   if (!agentId) return json({ error: "Agent 认证失败" }, 401);
-  const body = await req.json().catch(() => null);
   if (!body || typeof body.action !== "string") return json({ error: "无效消息" }, 400);
   const connectionId = req.headers.get("x-echo-agent-connection");
   if (!connectionId) return json({ error: "缺少连接信息" }, 400);
   const onlineAt = new Date().toISOString();
   if (body.action === "socket-auth") return json({ ok: true });
   if (body.action === "socket-connect") {
+    reconcileOfflineAgentJobs();
     connectAgentState({ agentId, connectionId, onlineAt, deviceOk: false, detail: "等待 S50 状态上报" });
     return json({ ok: true });
   }
@@ -165,7 +171,7 @@ export async function POST(req: Request) {
     const active = jobs.find((job) => job.status === "running");
     if (active) return json({ job: null, blocked: active.id });
     if (body.deviceOk !== true) return json({ job: null });
-    const job = jobs.filter((entry) => queuedForAgent(entry, agentId))
+    const job = jobs.filter((entry) => queuedForAgent(entry, agentId) && (entry.taskType !== "dialogue-voice" || body.voiceBatch === true))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
     if (!job?.remote) return json({ job: null });
     // Claim and write occur synchronously in the single control-plane process.
@@ -175,8 +181,15 @@ export async function POST(req: Request) {
     job.note = undefined;
     writeJob(job);
     console.info("[cloud-job] claimed", { at: job.startedAt, jobId: job.id, agentId, attempt: job.remote.attempt });
+    let audioMosModel: string | undefined;
+    if (job.taskType === "dialogue-voice" && job.backend !== "mock") {
+      const settings = await runPythonSettings("echo_eval.judge.model_settings", "模型配置");
+      const audio = (settings.data as { models?: { audio_mos?: { api_key?: string; model_id?: string } } })?.models?.audio_mos;
+      if (audio?.api_key) audioMosModel = audio.model_id;
+    }
     return json({ job: {
-      id: job.id, caseId: job.caseId, caseIds: job.remote.caseIds, params: job.params,
+      audioMosModel,
+      id: job.id, taskType: job.taskType, datasetSha256: job.datasetSha256, caseId: job.caseId, caseIds: job.remote.caseIds, params: job.params,
       backend: job.backend === "mock" ? "mock" : "vl", attempt: job.remote.attempt,
       claimId: job.remote.claimId, extension: path.extname(resolveJobDataset(job)),
     } });
@@ -311,11 +324,14 @@ export async function PUT(req: Request) {
   const caseId = q.get("case") || "", name = q.get("name") || "";
   const sha = req.headers.get("x-content-sha256") || "";
   const empty = req.headers.get("content-length") === "0";
-  if (!caseId || caseId.length > 250 || !evidenceNames.test(name) || name.includes("..") ||
+  const voice = job.taskType === "dialogue-voice";
+  const batchFile = voice && /^batch\/(?:summary\.json|turn_results\.csv|batch_results\.csv|quality\/(?:turns\.csv|turns\.html|ASR待复核\.csv|summary\.json))$/.test(name);
+  const permitted = voice ? batchFile || /^(?:turn-\d+\/)?(?:voice\.json|timeline\.json|steps\/microphone\.wav)$/.test(name) : evidenceNames.test(name);
+  if (!caseId || caseId.length > 250 || !permitted || name.includes("..") ||
       (!req.body && !empty) || !/^[a-f0-9]{64}$/.test(sha)) {
     return json({ error: "无效证据路径或校验值" }, 400);
   }
-  const target = path.join(evidenceDir(job, caseId), name);
+  const target = batchFile ? path.join(jobDir(job.id),"attempts",String(job.remote?.attempt),name) : path.join(evidenceDir(job, caseId), name);
   const tmp = `${target}.${randomUUID()}.tmp`;
   fs.mkdirSync(path.dirname(target), { recursive: true });
   let bytes = 0;

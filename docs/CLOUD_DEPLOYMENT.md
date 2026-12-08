@@ -167,7 +167,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-agent-exe.ps
 | 大录屏上传 `409` 或 `413` | 对照 Next 日志是否有 `Request body exceeded`，确认实际运行版本、代理请求体限制和应用文件上限。大于 256 MiB 的单件证据保留在现场，详情会标记。 |
 | 模型 `400`、`413`、`502` 或 `504` | 查请求体限制、Base URL、模型是否支持图片、密钥、云主机出网和代理超时。模型代理应用侧约 125 秒截止，并限制单次请求为 24 MiB。 |
 | 界面显示的等待或唤醒设置未生效 | 检查当前用例在现场工作目录下的 `device.json` 与现场 `configs/device.yaml`。使用开测页显式覆盖需要验证的参数。 |
-| Agent 退出后任务仍运行 | 确认旧 Agent 和评测子进程都已退出。正常结束后只差上传，按原命令重启即可续传。若进程在执行阶段异常退出，在同一项目目录运行 `.\start-agent.cmd -RecoverInterrupted`，回传已完成用例可恢复的证据，并将任务标记为已停止。 |
+| Agent 离线或异常退出 | 网站确认 Agent 连续离线 60 秒后自动停止已领取的任务。仍运行的 Agent 连续 60 秒无法确认任务时也会停止现场执行。重新启动新版 Windows Agent 后，在任务详情选择重跑范围；旧执行凭据不能覆盖新结果。旧版未绑定子进程的 Agent，先确认残留进程退出，再执行 `.\start-agent.cmd -RecoverInterrupted` 清理旧任务。 |
 
 现场每次运行的工作目录默认为 `artifacts/agent/<任务ID>/<尝试次数>/`，其中 `run.log` 可用于排查。删除云端历史任务会清理云端证据，现场副本按现场的数据保留周期管理。
 

@@ -1,0 +1,213 @@
+"""Read completed S50 evidence; never accesses ADB or opens an audio device."""
+from __future__ import annotations
+
+from collections import defaultdict
+import io
+import json
+from pathlib import Path
+import re
+import unicodedata
+import wave
+
+from echo_eval.judge.dialogue_wer import edit_distance
+from echo_eval.judge.voice_first_sound import align_question, quantile, read_levels, speech_bounds
+from echo_eval.runner.dialogue_voice import joined_parts, record_window_asr, same_reply
+from echo_eval.runner.voice_capture import timing_event
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def turn_directories(case):
+    turns = sorted((p for p in case.glob("turn-*") if p.name[5:].isdigit()),
+                   key=lambda p: int(p.name[5:]))
+    return turns or [case]
+
+
+def units(text, language):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    if language not in ("en", "ar"):
+        return "".join(c for c in text if c.isalnum())
+    if language == "ar":
+        text = "".join(c for c in text if c != "ـ" and unicodedata.category(c) != "Mn")
+    return [w.replace("'", "") for w in re.findall(r"[^\W_]+(?:'[^\W_]+)*", text.replace("’", "'"))]
+
+
+def asr_score(meta, events):
+    language = str(meta.get("language") or "zh").lower().split("-")[0]
+    unit = "WER" if language in ("en", "ar") else "CER"
+    info = dict(language=language, metric=unit)
+    ref = meta.get("expected_text") or ""
+    ownership = meta.get("asr_ownership") or {}
+    if ownership:
+        info["ownership"] = ownership
+        if ownership["status"] != "corrected":
+            return dict(info,status="skipped",reason="ASR 文本归属待复核："+ownership["basis"])
+    review = meta.get("attribution") or {}
+    if review.get("status") in ("uncertain", "empty_in_window"):
+        return dict(info,status="skipped",reason=meta.get("wer_note") or meta.get("note") or "ASR 归属待确认")
+    if not meta.get("question_playback_completed") or not units(ref, language) or not meta.get("transcript_reliable", True):
+        return dict(info, status="skipped", reason="未完整播放或无可靠参考转写")
+    idx = meta.get("question_event_index")
+    # Replay the current attribution rules for recordings made before split-final support.
+    if not ownership and not review and type(idx) is int and 0 <= idx <= len(events) and events:
+        record_window_asr(meta, events, idx, ref, language)
+    hypothesis = ownership["text"] if ownership else meta.get("asr_text")
+    empty = meta.get("missing_asr_kind") == "empty_final" and not hypothesis
+    if hypothesis is None and not empty:
+        return dict(info, status="skipped", reason="无可归属的完整 ASR 终稿")
+    reference = units(ref, language)
+    hypothesis = hypothesis or ""
+    errors = edit_distance(reference, units(hypothesis, language))
+    return dict(info, status="scored", text=hypothesis, errors=errors, reference_units=len(reference),
+                error_rate=errors/len(reference), accuracy=1-errors/len(reference),
+                sentence_match=reference == units(hypothesis, language),
+                note=ownership.get("basis") or ("拾音失败，按全删除计" if empty else meta.get("wer_note") or ""))
+
+
+def caption_key(e):
+    return tuple(e.get(k) for k in ("run","request_id","generation","session_id","utterance","turn"))
+
+
+def caption_index(timelines, directories=()):
+    index = defaultdict(lambda: defaultdict(list))
+    def add(e):
+        if e and e.get("event") == "TTS_TEXT" and e.get("complete") is True and not e.get("suppressed"):
+            index[caption_key(e)][(str(e.get("revision") or 0), e.get("text_id"))].append(e)
+    for events in timelines:
+        for event in events:
+            add(event)
+    for directory in directories:
+        path = directory/"aisf-timing.log"
+        if path.is_file():
+            with path.open(encoding="utf-8-sig", errors="replace") as stream:
+                for line in stream:
+                    if "TTS_TEXT" in line:
+                        add(timing_event(line))
+    return index
+
+
+def final_reply(meta, events, index):
+    if not meta.get("tts_first_output"):
+        return ""
+    review = meta.get("attribution") or {}
+    outputs = review.get("outputs") or []
+    if outputs:
+        from echo_eval.judge.dialogue_links import device_hash
+        wake = meta.get("wake_event") or {}
+        proof = meta.get("tts_output_association") or {}
+        keys = []
+        for output in outputs:
+            h = output.get("response_hash")
+            if not h and output.get("record_seq") is not None and output["record_seq"]==proof.get("output_record_seq"):
+                h = proof.get("response_hash")
+            found = [key for key in index if h and key[5] and key[:4] == (
+                wake.get("run"),wake.get("request_id"),wake.get("generation"),output.get("session_id"))
+                and device_hash(key[5])==h]
+            if len(found)!=1:
+                break
+            if found[0] not in keys:
+                keys.append(found[0])
+        else:
+            segments = []
+            for key in keys:
+                latest = max(index[key].values(),key=lambda rows:max(e.get("record_seq",-1) for e in rows))
+                segments.append(joined_parts(latest))
+            if all(segments):
+                return "".join(segments)
+    if review.get("reply_reassigned") or review.get("reply_source_turns"):
+        return meta.get("reply_text") or ""
+    start = meta.get("question_event_index")
+    if type(start) is not int or not 0 <= start < len(events):
+        return meta.get("reply_text") or ""
+    question_events = events[start:]
+    owners = [e for e in question_events if e.get("event") == "ASR_FINAL" and e.get("turn")
+              and e["turn"] == meta.get("asr_turn") and e.get("session_id") and e.get("text")]
+    # Late finals must match a bot caption identity seen for this turn.
+    keys = dict.fromkeys(caption_key(e) for e in question_events if e.get("event") == "TTS_TEXT"
+                         and e.get("session_id") and e.get("turn") and any(same_reply(o, e) for o in owners))
+    parts = []
+    for key in keys:
+        revisions = index.get(key, {})
+        if not revisions:
+            return ""
+        latest = max(revisions, key=lambda rev: max(e.get("record_seq", -1) for e in revisions[rev]))
+        text = joined_parts(revisions[latest])
+        if not text:
+            return ""
+        parts.append(text)
+    return "".join(parts) if keys else meta.get("reply_text") or ""
+
+
+def reply_clip(directory: Path, meta):
+    estimated = False
+    if meta.get("match_status")=="matched" and not meta.get("playback_end_confirmed"):
+        outputs=(meta.get("attribution") or {}).get("outputs") or []
+        state=meta.get("followup_device_state") or {}
+        idx=meta.get("question_event_index")
+        if outputs and type(idx) is int and (directory/"timeline.json").is_file():
+            events=read_json(directory/"timeline.json")[idx:]
+            tokens={(o.get("session_id"),o.get("record_seq"),o.get("output_epoch")) for o in outputs
+                    if o.get("source_turn")==meta.get("turn")}
+            observed={(e.get("session_id"),e.get("record_seq"),e.get("output_epoch")) for e in events
+                      if e.get("event")=="TTS_FIRST_OUTPUT"}
+            estimated=(bool(observed) and observed==tokens and len(tokens)==len(outputs)
+                       and state.get("playback_estimated") and state.get("playback")=="IDLE"
+                       and state.get("epoch")==str(outputs[-1].get("output_epoch"))
+                       and state.get("reply_quiet_seconds",0)>=5)
+    if any(o.get("source_turn", meta.get("turn")) != meta.get("turn")
+           for o in (meta.get("attribution") or {}).get("outputs", [])):
+        raise ValueError("正文输出跨采集窗口，当前录音无法独立评判")
+    if (meta.get("tts_first_output") and meta.get("match_status") == "matched"
+            and not (meta.get("playback_end_confirmed") or estimated)):
+        from echo_eval.judge.dialogue_reply_tail import acoustic_reply_clip
+        return acoustic_reply_clip(directory, meta)
+    if not (meta.get("tts_first_output") and (meta.get("playback_end_confirmed") or estimated)):
+        raise ValueError("本轮正文播报或播放结束未确认")
+    media = directory/"steps" if (directory/"steps"/"microphone.wav").is_file() else directory
+    mic_path = media/"microphone.wav"
+    mic, _ = read_levels(mic_path)
+    question, duration = read_levels(media/"question.wav")
+    origin, _ = align_question(question, mic, *speech_bounds(question))
+    # A quiet gap separates independent questions and replies in this capture mode.
+    question_end = int((origin + duration + 9) // 10)
+    actions = meta.get("actions", [])
+    begin = next((a for a in actions if a["action"] in ("已确认唤醒，播放问句","同一会话播放追问")), None)
+    guide = next((a for a in actions if a["action"].startswith(("已匹配正文首个播报输出","原会话已收到音频"))), None)
+    if not begin or not guide:
+        raise ValueError("缺少本轮播报定位事件")
+    key = "pc_monotonic_ms" if "pc_monotonic_ms" in begin and "pc_monotonic_ms" in guide else "pc_wall_ms"
+    hint = origin + guide[key] - begin[key]
+    gate = max(18., quantile(mic, .15) * 4)
+    if len(mic) <= question_end or max(mic[question_end:question_end+15], default=gate) >= gate:
+        raise ValueError("问句与后续声音无法分离")
+    upper = len(mic)
+    if isinstance(meta.get("reply_wait_seconds"), (int, float)):
+        upper = min(upper, question_end + round(100*meta["reply_wait_seconds"]) + 50)
+    # Require a sustained phrase, rejecting isolated clicks. Keep pauses inside the clip.
+    active = [i for i in range(question_end, upper) if mic[i] >= gate]
+    groups = []
+    for i in active:
+        if not groups or i-groups[-1][-1] > 8:
+            groups.append([])
+        groups[-1].append(i)
+    speech = [g for g in groups if len(g) >= 12]
+    if not speech or abs(speech[0][0]*10-hint) > 5000:
+        raise ValueError("无法将麦克风中的首段持续语音与本轮播报匹配")
+    start = speech[0][0]
+    end = speech[-1][-1]+1
+    if upper-end < 10:
+        raise ValueError("录音末尾缺少可辨认的回复尾界")
+    with wave.open(str(mic_path), "rb") as source:
+        if source.getnchannels()!=1 or source.getsampwidth()!=2:
+            raise ValueError("需要单声道 PCM16 录音")
+        rate = source.getframerate()
+        source.setpos(start*rate//100)
+        raw = source.readframes((end-start)*rate//100)
+    buf = io.BytesIO()
+    with wave.open(buf,"wb") as dest:
+        dest.setparams((1,2,rate,0,"NONE",""))
+        dest.writeframes(raw)
+    return buf.getvalue(), dict(start_ms=start*10, end_ms=end*10, source="microphone.wav",
+                                end_basis="本轮排空与录音静音" if estimated else "端侧播放结束")

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { runPythonSettings } from "@/lib/python-settings";
+import { runPythonModule, runPythonSettings } from "@/lib/python-settings";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,6 +14,17 @@ export async function GET() {
 }
 
 let saveQueue = Promise.resolve();
+export async function POST(request: Request) {
+  const body = await request.json().catch(() => null);
+  if (typeof body?.profile !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(body.profile)) {
+    return NextResponse.json({ error: "请选择要测试的模型" }, { status: 400 });
+  }
+  const { data, status } = await runPythonModule("echo_eval.judge.model_settings", "模型测试", {
+    args: ["test"], body: {profile: body.profile}, timeoutMs: 135_000,
+  });
+  return NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
+}
+
 export async function PUT(request: Request) {
   const body = await request.json().catch(() => null);
   if (!body || typeof body.profile !== "string" || !body.values || typeof body.values !== "object") {

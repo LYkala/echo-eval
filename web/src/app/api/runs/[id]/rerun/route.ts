@@ -18,7 +18,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     return NextResponse.json({ error: "无效的重跑请求" }, { status: 400 });
   }
   const { mode = "non_success", caseId } = body;
-  if (mode !== "case" && mode !== "non_success" && mode !== "failed" && mode !== "error") {
+  if (mode !== "case" && mode !== "non_success" && mode !== "pending" && mode !== "failed" && mode !== "error") {
     return NextResponse.json({ error: "不支持的重跑范围" }, { status: 400 });
   }
   try {

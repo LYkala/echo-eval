@@ -8,6 +8,10 @@ export const BUILTIN_V012_ID = "__builtin_v012__";
 export const BUILTIN_V011_ID = BUILTIN_V012_ID;
 
 export type DatasetMeta = {
+  kind?: "dialogue-voice";
+  sha256?: string;
+  caseCount?: number;
+  roundCount?: number;
   id: string;
   name: string;
   filename: string;

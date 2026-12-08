@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import { randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
-import { selectReadyCloudAgent } from "./agent-state";
+import { agentOfflineSince, selectReadyCloudAgent } from "./agent-state";
 import { getCloudAgent } from "./cloud-agent-config";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
 import { resolveDownload } from "./datasets";
@@ -20,7 +20,7 @@ export { aggregateJobMetrics } from "./metrics-aggregate";
 
 export type JobStatus = "queued" | "running" | "passed" | "failed" | "error" | "cancelled";
 export type JobPauseState = "pausing" | "paused" | "resuming";
-export type JobRerunMode = "case" | "non_success" | "failed" | "error";
+export type JobRerunMode = "case" | "non_success" | "pending" | "failed" | "error";
 
 /** Parallel metrics (ASR / latency / MOS) brief for list views. */
 export type CaseMetricsBrief = {
@@ -90,6 +90,8 @@ export type JobProgress = {
 };
 
 export type JobMeta = {
+  taskType?: "sec-control" | "dialogue-voice";
+  datasetSha256?: string;
   id: string;
   datasetId: string;
   datasetName: string;
@@ -195,7 +197,21 @@ export function markProgressInterrupted(
  * failed kill, lost live handle), reclaim it so rerun is not blocked forever.
  */
 function reconcileStaleRunningJob(job: JobMeta): void {
-  if (job.remote || (job.status !== "running" && job.status !== "queued")) return;
+  if (job.remote) {
+    if (job.status !== "running" || !job.remote.agentId || !job.remote.claimId) return;
+    const since = agentOfflineSince(job.remote.agentId, job.startedAt || job.createdAt);
+    if (since === null || Date.now() - since < 60_000) return;
+    job.status = "cancelled";
+    job.completed = false;
+    job.finishedAt = new Date().toISOString();
+    job.note = "现场 Agent 离线超过 60 秒，任务已停止，可选择用例重跑";
+    delete job.pauseState;
+    job.progress = markProgressInterrupted(readProgress(job.id) || job.progress, job.note);
+    if (job.progress) writeProgress(job.id, job.progress);
+    writeJob(job);
+    return;
+  }
+  if (job.status !== "running" && job.status !== "queued") return;
   const child = live.get(job.id);
   if (child && child.exitCode === null && !child.killed && isPidAlive(child.pid)) return;
   if (!child && isPidAlive(job.pid)) return;
@@ -212,13 +228,19 @@ function reconcileStaleRunningJob(job: JobMeta): void {
   writeJob(job);
 }
 
+export function reconcileOfflineAgentJobs() {
+  for (const job of storedRunJobs()) {
+    if (job.remote && job.status === "running") reconcileStaleRunningJob(job);
+  }
+}
+
 export function jobDir(id: string): string {
   return path.join(jobsRoot(), safeId(id));
 }
 
 export function resolveJobDataset(job: JobMeta): string {
   const ext = path.extname(job.datasetSourcePath ?? "").toLowerCase();
-  if ([".xlsx", ".xlsm", ".csv", ".txt"].includes(ext)) {
+  if ([".xlsx", ".xlsm", ".csv", ".txt", ".zip"].includes(ext)) {
     const snapshot = path.join(jobDir(job.id), `dataset${ext}`);
     if (fs.existsSync(snapshot)) return snapshot;
   }
@@ -956,6 +978,7 @@ export function createAndStartJob(opts: {
 
   const { meta: ds, absolutePath: datasetPath } = resolveDownload(opts.datasetId);
 
+  if (ds.kind === "dialogue-voice" && !targetAgentId) throw Error("主对话云端任务需要 Windows Agent");
   const id = newJobId();
   const dir = jobDir(id);
   ensureDir(dir);
@@ -967,6 +990,8 @@ export function createAndStartJob(opts: {
   const job: JobMeta = {
     id,
     datasetId: ds.id,
+    taskType: ds.kind || "sec-control",
+    datasetSha256: ds.sha256,
     datasetName: ds.name,
     datasetSourcePath,
     caseId: opts.caseId || null,
@@ -1149,7 +1174,11 @@ export function rerunJobOverwrite(
     // Any case id is allowed (pass / fail / error / never finished).
     caseIds = [cid];
   } else {
-    const readScope = [
+    const readScope = job.taskType === "dialogue-voice" ? [
+      "import json, sys",
+      "from echo_eval.cases.cloud_voice_dataset import case_ids",
+      "print(json.dumps(case_ids(sys.argv[1], sys.argv[2])))",
+    ].join("\n") : [
       "import json, sys",
       "from echo_eval.cases.excel_cases import load_cases",
       "print(json.dumps([case.case_id for case in load_cases(sys.argv[1], case_id=sys.argv[2] or None)]))",
@@ -1166,11 +1195,17 @@ export function rerunJobOverwrite(
     const resultById = new Map(results.map((row) => [row.case_id, row]));
     const progressById = new Map((previousProgress?.cases ?? []).map((row) => [row.case_id, row]));
     caseIds = originalIds.filter((id) => {
-      const status = getJobCaseStatus(resultById.get(id), progressById.get(id), job.status, getManualCaseVerdict(job, id));
+      const result = resultById.get(id);
+      const progress = progressById.get(id);
+      const status = getJobCaseStatus(result, progress, job.status, getManualCaseVerdict(job, id));
+      if (mode === "pending") {
+        return status === "pending" && !progress?.started_at && !progress?.run_dir && !result?.started_at && !result?.run_dir;
+      }
       return mode === "non_success" ? status !== "passed" : status === mode;
     });
     if (!caseIds.length) {
       const messages = {
+        pending: "任务范围内没有未执行用例",
         non_success: "任务范围内的用例已全部成功",
         failed: "任务范围内没有失败用例",
         error: "任务范围内没有错误用例",
@@ -1602,8 +1637,7 @@ export function setJobPaused(id: string, paused: boolean): JobMeta | null {
   return readJob(id);
 }
 
-export function getCaseDetail(jobId: string, caseId: string) {
-  const job = readJob(jobId);
+export function getCaseDetail(jobId: string, caseId: string, job = readJob(jobId)) {
   if (!job) return null;
   let row = job.results.find((r) => r.case_id === caseId);
   let runDir = (row?.run_dir || "").trim();

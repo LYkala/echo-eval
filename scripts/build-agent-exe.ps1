@@ -42,6 +42,8 @@ $buildArgs = @(
     '--distpath', $dist,
     '--workpath', (Join-Path $buildRoot 'work'),
     '--specpath', $buildRoot,
+    '--add-data', ((Join-Path $repoRoot 'assets/wake.wav') + ':assets'),
+    '--hidden-import', 'echo_eval.runner.cloud_voice',
     '--hidden-import', 'echo_eval.cli',
     '--hidden-import', 'echo_eval.cloud_agent',
     '--add-data', ((Join-Path $repoRoot 'configs/device.yaml.example') + ':configs'),

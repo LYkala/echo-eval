@@ -32,7 +32,7 @@ def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
     cloud_agent.main()
 
     assert claims == [(action, {"deviceOk": True, "detail": "device ready", "s50Ip": "192.0.2.42",
-                                "envCheckSupported": True})
+                                "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt"})
                       for action in ("heartbeat", "claim")]
 
 
@@ -110,8 +110,8 @@ def test_startup_adb_failure_recovers_in_same_session(tmp_path, monkeypatch):
     cloud_agent.main()
 
     assert reports == [
-        {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, "envCheckSupported": True},
-        {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True},
+        {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt"},
+        {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt"},
     ]
 
 
@@ -148,7 +148,7 @@ def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkey
     job = {"id": "job_test", "claimId": "test"}
 
     assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is False
-    assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, "envCheckSupported": True}]
+    assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt"}]
 
 
 def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):

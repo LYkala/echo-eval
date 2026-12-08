@@ -23,12 +23,17 @@ from echo_eval.cloud_transport import WebSocketRpc, agent_origin
 from echo_eval.config import REPO_ROOT, apply_runtime_overrides, export_config_dict, load_config
 from echo_eval.desktop_session import SESSION_ENV, check_stop, publish_status, wait_for_change
 from echo_eval.device.adb import AdbClient, AdbError
+from echo_eval.cloud_voice_assets import dataset_dir, upload_reports, TURN_FILE
 from echo_eval.device.app_cleanup import cleanup_interrupted_job
 from echo_eval.windows_paths import extend_windows_tool_path
+from echo_eval.worker_lifetime import bind_windows_children
+
+_worker_job_handle = None
 
 TERMINAL = {"passed", "failed", "error", "skipped"}
 MAX_EVIDENCE_BYTES = 256 * 1024 * 1024
 HEARTBEAT_INTERVAL = 20
+OFFLINE_GRACE_SECONDS = 60
 TOP_FILES = {"capture.mp4", "case.json", "precondition.json", "timeline.json", "run_meta.json",
              "evaluation.json", "report.md", "asr_summary.json", "latency_summary.json", "mos_summary.json"}
 MEDIA_DIRS = {"frames", "steps", "asr_frames", "latency_frames", "mos_audio", "wake_check", "post_speech_frames"}
@@ -182,11 +187,12 @@ def worker_error(log: Path) -> str | None:
     return next((detail.strip() for heading, detail in zip(lines, lines[1:]) if heading == "run: FAIL"), None)
 
 
-def case_rows(client: CloudClient, job: dict, folder: Path, progress: dict, done: set[str]) -> list[dict]:
+def case_rows(client: CloudClient, job: dict, folder: Path, progress: dict, done: set[str], *, final: bool = False) -> list[dict]:
     results = []
     for row in progress.get("cases", []):
         case_id = row["case_id"]
-        if case_id in done or row.get("status") not in TERMINAL:
+        interrupted_voice = final and job.get("taskType") == "dialogue-voice" and row.get("run_dir")
+        if case_id in done or (row.get("status") not in TERMINAL and not interrupted_voice):
             continue
         result = {key: row[key] for key in ("case_id", "name", "error", "started_at", "finished_at", "path_labels") if key in row}
         oversized = []
@@ -196,9 +202,11 @@ def case_rows(client: CloudClient, job: dict, folder: Path, progress: dict, done
                 if not file.is_file() or file.is_symlink():
                     continue
                 rel = file.relative_to(run_dir)
-                if rel.as_posix() in TOP_FILES or (
+                legacy = rel.as_posix() in TOP_FILES or (
                     len(rel.parts) == 2 and rel.parts[0] in MEDIA_DIRS and file.suffix.lower() in {".jpg", ".jpeg", ".png", ".wav"}
-                ):
+                )
+                allowed = TURN_FILE.fullmatch(rel.as_posix()) if job.get("taskType") == "dialogue-voice" else legacy
+                if allowed:
                     if file.stat().st_size > MAX_EVIDENCE_BYTES:
                         oversized.append(rel.as_posix())
                     else:
@@ -223,16 +231,20 @@ def terminal_cloud_error(error: Exception) -> bool:
 def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path, marker: Path,
                  relay: tuple[str, str] | None = None) -> subprocess.Popen:
     extension = job["extension"]
-    if extension not in (".csv", ".xlsx", ".xlsm", ".txt"):
+    voice = job.get("taskType") == "dialogue-voice"
+    if not voice and extension not in (".csv", ".xlsx", ".xlsm", ".txt"):
         raise ValueError("评测集格式无效")
     dataset = folder / f"dataset{extension}"
     agent_log(f"任务 {job['id']}：正在下载评测集。")
-    client.download(job, "dataset", dataset)
+    if voice:
+        dataset = dataset_dir(client, job, folder) / "dataset.csv"
+    else:
+        client.download(job, "dataset", dataset)
     agent_log(f"任务 {job['id']}：已下载评测集。")
     cfg = apply_runtime_overrides(load_config(config_path), job.get("params") or {})
     cfg.capture.local_dir = str(folder / "captures")
     cfg.precondition.cache_dir = str(REPO_ROOT / "artifacts" / "precondition_cache")
-    if not cfg.run.use_text_interface:
+    if not voice and not cfg.run.use_text_interface:
         agent_log(f"任务 {job['id']}：正在同步预合成语音。")
         count = sync_assets(client, job, "tts", folder / "tts")
         agent_log(f"任务 {job['id']}：已同步预合成语音文件 {count} 份。")
@@ -252,9 +264,14 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
             raise RuntimeError("现场模型转发未启动")
         endpoint, token = relay
         model = folder / "relay-model.json"
-        write_json(model, {"models": {"vl_eval": {
+        profiles = {"vl_eval": {
             "base_url": endpoint, "api_key": token, "model_id": "vl_eval", "timeout": 180, "max_retries": 1,
-        }}})
+        }}
+        if voice and job.get("audioMosModel"):
+            profiles["audio_mos"] = dict(base_url=endpoint + "/audio-mos", api_key=token, api_format="dashscope",
+                                         model_id=job["audioMosModel"], timeout=145)
+            env["ECHO_EVAL_AUDIO_PROFILE"] = "audio_mos"
+        write_json(model, {"models": profiles})
         env["VL_EVAL_CONFIG"] = str(model)
         no_proxy = ",".join(filter(None, (env.get("no_proxy"), env.get("NO_PROXY"), "localhost", "127.0.0.1")))
         env["no_proxy"] = env["NO_PROXY"] = no_proxy
@@ -262,11 +279,16 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
     args = [sys.executable, "--internal-worker", str(log_path)] if getattr(sys, "frozen", False) else [
         sys.executable, "-B", "-m", "echo_eval",
     ]
-    args.extend(["run", "--config", str(device), "--excel", str(dataset), "--backend", job["backend"]])
+    if voice:
+        args = ([sys.executable, "--internal-voice", str(log_path)] if getattr(sys, "frozen", False)
+                else [sys.executable, "-B", "-m", "echo_eval.runner.cloud_voice"])
+        args.extend(["--data", str(dataset), "--config", str(device), "--output", str(folder / "captures")])
+    else:
+        args.extend(["run", "--config", str(device), "--excel", str(dataset), "--backend", job["backend"]])
     if case_ids := job.get("caseIds"):
         selection = folder / "case-ids.json"
         selection.write_text(json.dumps(case_ids, ensure_ascii=False), encoding="utf-8")
-        args.extend(["--case-ids-file", str(selection)])
+        args.extend(["--case-id", ",".join(case_ids)] if voice else ["--case-ids-file", str(selection)])
     elif job.get("caseId"):
         args.extend(["--case-id", job["caseId"]])
     command = notify(client, "progress", job).get("command")
@@ -275,7 +297,7 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
     if command == "pause":
         (folder / "pause").touch()
     check_stop()
-    write_json(marker, {"job": job, "state": "executing"})
+    write_json(marker, {"job": job, "state": "executing", "parentBound": bool(_worker_job_handle)})
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     if os.name == "nt" and os.environ.get(SESSION_ENV):
         flags |= subprocess.CREATE_NO_WINDOW
@@ -287,8 +309,10 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
     return worker
 
 
-def upload_results(client: CloudClient, job: dict, folder: Path, progress: dict, uploaded: set[str]) -> set[str]:
-    rows = case_rows(client, job, folder, progress, uploaded)
+def upload_results(client: CloudClient, job: dict, folder: Path, progress: dict, uploaded: set[str], *, final=False, live_versions=None) -> set[str]:
+    if live_versions is not None:
+        upload_reports(client, job, folder, live_versions=live_versions)
+    rows = case_rows(client, job, folder, progress, uploaded, final=final)
     if rows:
         notify(client, "progress", job, results=rows)
         agent_log(f"任务 {job['id']}：云端已接收 {len(rows)} 条用例结果及其可上传证据。")
@@ -327,7 +351,9 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
     pause_file = folder / "pause"
     last_progress = float("-inf")
     next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
+    last_claim_ack = time.monotonic()
     pending_upload = None
+    live_versions = {} if job.get("taskType") == "dialogue-voice" else None
     stopped = False
     paused = False
     sync_error = None
@@ -347,6 +373,7 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
                         progress = read_json(folder / "progress.json")
                         log_case_errors(job, folder, progress, logged_errors)
                         response = notify(client, "progress", job, progress=progress)
+                        last_claim_ack = time.monotonic()
                         # Use the newest server state when a control event arrived during the RPC.
                         latest_revision, latest = client.state()
                         command = (latest.get("command") if latest_revision != revision and
@@ -355,11 +382,12 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
                         if pending_upload is not None and pending_upload.done():
                             finished_upload, pending_upload = pending_upload, None
                             uploaded.update(finished_upload.result())
-                        if command != "stop" and pending_upload is None and any(
+                        if command != "stop" and pending_upload is None and (live_versions is not None or any(
                             row.get("status") in TERMINAL and row["case_id"] not in uploaded
                             for row in progress.get("cases", [])
-                        ):
-                            pending_upload = uploads.submit(upload_results, client, job, folder, progress, uploaded.copy())
+                        )):
+                            pending_upload = uploads.submit(upload_results, client, job, folder, progress, uploaded.copy(),
+                                                            live_versions=live_versions)
                         if sync_error:
                             agent_log(f"任务 {job['id']}：已恢复云端进度上报。")
                             sync_error = None
@@ -390,6 +418,12 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
                     if sync_error != detail:
                         agent_log(f"任务 {job['id']}：进度或证据上传中断，正在重试（{detail}）。", level="WARN")
                         sync_error = detail
+                    if time.monotonic() - last_claim_ack >= OFFLINE_GRACE_SECONDS:
+                        print("连续 60 秒无法向网站确认当前任务，停止现场执行并保留本地证据。", flush=True)
+                        stopped_process(worker)
+                        cleanup_case_apps(folder)
+                        stopped = True
+                        break
                 wait_for_change(client, revision, max(0.0, last_progress + 2 - time.monotonic()))
         except BaseException:
             stopped_process(worker)
@@ -411,7 +445,7 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
     folder.mkdir(parents=True, exist_ok=True)
     already_finished = assignment["state"] == "finished"
     if assignment["state"] == "executing":
-        if not recover:
+        if not recover and not assignment.get("parentBound"):
             raise RuntimeError("上次现场执行中断。确认原执行器和子进程已退出后，使用 --recover-interrupted 上报中断结果。")
         agent_log(f"任务 {job['id']}：恢复上次中断的执行，保留已完成用例。", level="WARN")
         cleanup_case_apps(folder)
@@ -459,11 +493,13 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
         progress = read_json(folder / "progress.json")
         if not already_finished:
             log_case_errors(job, folder, progress, logged_errors)
-        last_uploaded = upload_results(client, job, folder, progress, uploaded)
+        last_uploaded = upload_results(client, job, folder, progress, uploaded, final=True)
         if last_uploaded:
             uploaded.update(last_uploaded)
             assignment["uploadedCases"] = sorted(uploaded)
             write_json(marker, assignment)
+        if job.get("taskType") == "dialogue-voice":
+            upload_reports(client, job, folder)
         notify(client, "finish", job, progress=progress, exitCode=assignment.get("exitCode", 2),
                stopped=assignment.get("stopped", False), error=assignment.get("error"))
         marker.unlink(missing_ok=True)
@@ -520,7 +556,7 @@ def check_device(config: Path) -> tuple[bool, str]:
 
 
 def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
-    return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None, envCheckSupported=True)
+    return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None, envCheckSupported=True, voiceBatch=os.name == "nt")
 
 
 def run_environment_check(client: CloudClient, config: Path, check_id: str) -> tuple[bool, str] | None:
@@ -584,6 +620,11 @@ def main() -> None:
         agent_log(f"启动现场 Agent {agent_id}。云端 {origin}，配置 {args.config.resolve()}，工作目录 {work}。")
         agent_log("正在检查 S50 ADB，并连接云端 WebSocket。")
         publish_status("connecting", "正在检查 S50 并连接云端。")
+        global _worker_job_handle
+        try:
+            _worker_job_handle = bind_windows_children()
+        except OSError as error:
+            print(f"当前系统未允许绑定子进程，异常退出后需手动确认旧进程已退出：{error}", flush=True)
         recover_remote = args.recover_interrupted and not marker.exists()
         if recover_remote:
             agent_log("正在向云端查询上次未完成的任务。")
@@ -642,6 +683,20 @@ def main() -> None:
                 agent_log("现场 Agent 已停止。")
                 return
             except (URLError, TimeoutError) as error:
+                if isinstance(error, HTTPError) and error.code == 409 and terminal_cloud_error(error):
+                    previous = read_json(marker).get("job")
+                    if previous:
+                        try:
+                            current = client.post("recover").get("job")
+                        except (URLError, TimeoutError) as check_error:
+                            if terminal_cloud_error(check_error):
+                                raise
+                            time.sleep(3)
+                            continue
+                        if not current or current.get("claimId") != previous.get("claimId"):
+                            print("旧任务领用已结束，保留本地证据，等待领取新任务。", flush=True)
+                            marker.unlink(missing_ok=True)
+                            continue
                 if terminal_cloud_error(error):
                     message = f"云端拒绝请求（{error.code}），请核对认证或任务领用状态"
                     agent_log(message, level="WARN")

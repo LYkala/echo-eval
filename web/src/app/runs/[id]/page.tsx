@@ -1,3 +1,4 @@
+import { CloudVoiceResults } from "@/components/cloud-voice-results";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AlertTriangle, ArrowLeft, AudioLines, CircleCheck, CircleX, ClipboardList, ListFilter, Timer, Waves, type LucideIcon } from "lucide-react";
@@ -179,12 +180,13 @@ export default async function RunDetailPage({ params, searchParams }: {
             <RunRerunControls jobId={job.id} mode="failed" disabled={!resultCounts.get("failed")} />
             <RunRerunControls jobId={job.id} mode="error" disabled={!resultCounts.get("error")} />
             <RunRerunControls jobId={job.id} />
-            <RunExportButton jobId={job.id} />
+            {job.taskType === "dialogue-voice" && <RunRerunControls jobId={job.id} mode="pending" />}
+            {job.taskType !== "dialogue-voice" && <RunExportButton jobId={job.id} />}
           </div>
         ) : null}
       </Card>
 
-      <div className={hasMetrics ? "grid grid-cols-3 gap-2 sm:gap-3 xl:grid-cols-6" : "grid grid-cols-3 gap-2 sm:gap-3"}>
+      {job.taskType === "dialogue-voice" ? <CloudVoiceResults job={job} /> : <div className={hasMetrics ? "grid grid-cols-3 gap-2 sm:gap-3 xl:grid-cols-6" : "grid grid-cols-3 gap-2 sm:gap-3"}>
         <MetricTile label="GUI 通过" value={resultCounts.get("passed") ?? 0} Icon={CircleCheck} color="bg-emerald-50 text-emerald-700" />
         <MetricTile label="GUI 失败" value={resultCounts.get("failed") ?? 0} Icon={CircleX} color="bg-rose-50 text-rose-700" />
         <MetricTile label="错误" value={resultCounts.get("error") ?? 0} Icon={AlertTriangle} color="bg-amber-50 text-amber-800" />
@@ -195,7 +197,7 @@ export default async function RunDetailPage({ params, searchParams }: {
             <MetricTile label="平均 MOS" value={agg.mos_mean != null ? agg.mos_mean.toFixed(1) : "—"} count={agg.mos_n} Icon={Waves} color="bg-cyan-50 text-cyan-800" />
           </>
         ) : null}
-      </div>
+      </div>}
 
       {job.remote && job.note ? <p role="status" className="text-sm text-muted-foreground">{job.note}</p> : null}
       {!job.completed && job.error ? <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 [overflow-wrap:anywhere]">{job.error}</p> : null}
@@ -270,6 +272,7 @@ export default async function RunDetailPage({ params, searchParams }: {
                   jobId={job.id}
                   row={row}
                   detailSearch={detailSearch}
+                  voice={job.taskType === "dialogue-voice"}
                   canRerun={canRerunJob}
                   statusLabel={resultLabels.get(row.status) || row.status}
                 />
