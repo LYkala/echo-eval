@@ -15,7 +15,9 @@ import { PageHeading } from "@/components/page-heading";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import type { RemoteRun } from "@/lib/cloud-mode";
+import { evaluationLabels, isEvaluationLabel, type EvaluationLabel } from "@/lib/evaluation-label";
 import type { JobPauseState } from "@/lib/jobs";
+import { uploadVoice } from "@/lib/upload-voice";
 import { cn } from "@/lib/utils";
 
 type EnvItem = { key: string; label: string; ok: boolean; detail: string; required: boolean };
@@ -27,10 +29,9 @@ type EnvResult = {
   checkedAt: string;
   error?: string;
 };
-import { uploadVoice } from "@/lib/upload-voice";
-
 type Dataset = {
   kind?: string;
+  label?: EvaluationLabel;
   id: string;
   name: string;
   size: number;
@@ -292,6 +293,9 @@ function blankSteps(): StepRow[] {
 export type ConsoleSection = "env" | "datasets" | "tts" | "calibrate" | "run";
 
 const DATASET_ID_KEY = "echo_eval_dataset_id";
+const DATASET_SELECT_CLASS = "h-9 rounded-md border border-input bg-card px-2.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30";
+
+type DatasetLabelFilter = "all" | "unlabeled" | EvaluationLabel;
 
 export function ConsoleClient({ section, cloud = false }: { section: ConsoleSection; cloud?: boolean }) {
   const router = useRouter();
@@ -306,6 +310,9 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const [envProgress, setEnvProgress] = useState("点击开始检查，逐项确认运行环境");
   const [envError, setEnvError] = useState("");
   const [datasets, setDatasets] = useState<Dataset[]>([]);
+  const [datasetLabelFilter, setDatasetLabelFilter] = useState<DatasetLabelFilter>("all");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadLabel, setUploadLabel] = useState<EvaluationLabel>("sec-control");
   const [datasetId, setDatasetId] = useState(() => {
     if (typeof window === "undefined") return "__builtin_v012__";
     return sessionStorage.getItem(DATASET_ID_KEY) || "__builtin_v012__";
@@ -1005,26 +1012,51 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
     return () => clearInterval(t);
   }, [calJob, section]);
 
-  async function onUpload(file: File | null) {
-    if (!file) return;
+  async function onUpload() {
+    if (!uploadFile || busy) return;
     setBusy(true);
     setMsg("");
     try {
-      if (/\.zip$/i.test(file.name)) {
-        const data = await uploadVoice(file);
-        await refreshDatasets();
+      if (/\.zip$/i.test(uploadFile.name)) {
+        const data = await uploadVoice(uploadFile, uploadLabel);
         setDatasetId(data.id);
-        setMsg("主对话语音数据集已导入，" + data.caseCount + " 个用例，" + data.roundCount + " 轮");
-        return;
+        setMsg(`已导入 ${data.name}（${evaluationLabels[uploadLabel]}），${data.caseCount} 个用例，${data.roundCount} 轮。`);
+      } else {
+        const fd = new FormData();
+        fd.append("file", uploadFile);
+        fd.append("label", uploadLabel);
+        const res = await fetch("/api/datasets", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "上传失败");
+        setDatasetId(data.id);
+        setMsg(`已上传 ${data.name}（${evaluationLabels[uploadLabel]}）。`);
       }
-      const fd = new FormData();
-      fd.append("file", file);
-      const res = await fetch("/api/datasets", { method: "POST", body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "上传失败");
-      setMsg(`已上传：${data.name}`);
+      setUploadFile(null);
       await refreshDatasets();
-      setDatasetId(data.id);
+    } catch (e) {
+      setMsg(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function labelDataset(d: Dataset, label: EvaluationLabel) {
+    if (busy || d.label || d.builtin) return;
+    setBusy(true);
+    setMsg("");
+    try {
+      const res = await fetch(`/api/datasets/${encodeURIComponent(d.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (res.status === 404 || res.status === 409) await refreshDatasets();
+        throw new Error(data.error || "保存标签失败");
+      }
+      setDatasets((items) => items.map((item) => item.id === d.id ? { ...item, label: data.label } : item));
+      setMsg(`已为 ${d.name} 补标为${evaluationLabels[label]}。`);
     } catch (e) {
       setMsg(String(e));
     } finally {
@@ -1080,6 +1112,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const activeAgentId = active?.remote?.targetAgentId ?? active?.remote?.agentId;
   const activeAgentName = agents?.find(({ agentId }) => agentId === activeAgentId)?.name;
   const needsTestDevice = cloud && !selectedAgentId;
+  const visibleDatasets = datasets.filter(({ label }) => {
+    if (datasetLabelFilter === "all") return true;
+    return datasetLabelFilter === "unlabeled" ? !label : label === datasetLabelFilter;
+  });
   const deviceHelp = agentLoadError ? "无法读取设备状态，正在重试。"
     : !agents ? "正在读取设备…"
       : !readyAgents.length ? "暂无在线且已连接 S50 的设备。"
@@ -1404,43 +1440,75 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   <Upload className="size-5" />
                 </span>
                 <div className="min-w-0">
-                  <CardTitle>上传数据集</CardTitle>
-                  <CardDescription id="dataset-file-formats" className="mt-1">支持 XLSX、XLSM、CSV，选中文件后自动上传。</CardDescription>
+                  <CardTitle>上传评测集</CardTitle>
+                  <CardDescription id="dataset-file-formats" className="mt-1">支持 XLSX、XLSM、CSV 和 ZIP。选择文件后确认标签再上传。</CardDescription>
                 </div>
               </div>
-              <input
-                ref={datasetFileInput}
-                type="file"
-                accept=".csv,.xlsx,.xlsm,.zip"
-                hidden
-                disabled={busy}
-                onChange={({ currentTarget }) => {
-                  const file = currentTarget.files?.[0] ?? null;
-                  currentTarget.value = "";
-                  void onUpload(file);
+              <form
+                className="flex flex-wrap items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void onUpload();
                 }}
-              />
-              <Button type="button" aria-describedby="dataset-file-formats" disabled={busy} onClick={() => datasetFileInput.current?.click()}>
-                <Upload className="size-4" aria-hidden="true" />选择文件
-              </Button>
+              >
+                <input
+                  ref={datasetFileInput}
+                  type="file"
+                  accept=".csv,.xlsx,.xlsm,.zip"
+                  hidden
+                  disabled={busy}
+                  onChange={({ currentTarget }) => {
+                    const file = currentTarget.files?.[0];
+                    currentTarget.value = "";
+                    if (!file) return;
+                    setUploadFile(file);
+                    setUploadLabel(/\.zip$/i.test(file.name) ? "dialogue-voice" : "sec-control");
+                    setMsg("");
+                  }}
+                />
+                <Button type="button" variant="outline" aria-describedby="dataset-file-formats" disabled={busy} onClick={() => datasetFileInput.current?.click()}>
+                  选择文件
+                </Button>
+                <Label htmlFor="upload-dataset-label">标签</Label>
+                <select id="upload-dataset-label" className={DATASET_SELECT_CLASS} value={uploadLabel} disabled={busy || !uploadFile}
+                  onChange={(e) => { if (isEvaluationLabel(e.target.value)) setUploadLabel(e.target.value); }}>
+                  {Object.entries(evaluationLabels).map(([label, name]) => <option key={label} value={label}>{name}</option>)}
+                </select>
+                <Button type="submit" disabled={busy || !uploadFile}>
+                  <Upload className="size-4" aria-hidden="true" />上传
+                </Button>
+                {uploadFile ? <p className="w-full truncate text-xs text-muted-foreground" title={uploadFile.name}>{uploadFile.name}</p> : null}
+              </form>
             </div>
             {msg ? <p role="status" className="border-t border-primary/15 px-5 py-3 text-sm text-muted-foreground [overflow-wrap:anywhere]">{msg}</p> : null}
           </Card>
           <Card className="flex flex-1 flex-col overflow-hidden">
             <CardHeader className="flex-row flex-wrap items-start justify-between gap-2">
               <div>
-                <CardTitle>数据集列表</CardTitle>
+                <CardTitle>评测集列表</CardTitle>
                 <CardDescription className="mt-1">选中的数据集供预合成、校准和开测使用。</CardDescription>
               </div>
-              <Badge variant="secondary">{datasets.length} 个数据集</Badge>
+              <div className="flex flex-wrap items-center gap-2">
+                <Label htmlFor="dataset-label-filter">标签筛选</Label>
+                <select id="dataset-label-filter" className={DATASET_SELECT_CLASS} value={datasetLabelFilter}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    if (value === "all" || value === "unlabeled" || isEvaluationLabel(value)) setDatasetLabelFilter(value);
+                  }}>
+                  <option value="all">全部</option>
+                  {Object.entries(evaluationLabels).map(([label, name]) => <option key={label} value={label}>{name}</option>)}
+                  <option value="unlabeled">未标注</option>
+                </select>
+                <Badge variant="secondary">{visibleDatasets.length} 个评测集</Badge>
+              </div>
             </CardHeader>
-            {datasets.length ? (
+            {visibleDatasets.length ? (
               <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1fr)_9.5rem_5rem_9rem] gap-4 border-y bg-muted/55 px-5 py-2.5 text-xs font-semibold text-muted-foreground lg:grid">
                 <span>名称</span><span>上传时间</span><span>大小</span><span className="text-right">操作</span>
               </div>
             ) : null}
-            <ul className="flex-1 divide-y divide-border/75" aria-label="数据集列表">
-              {datasets.length ? datasets.map((d) => {
+            <ul className="flex-1 divide-y divide-border/75" aria-label="评测集列表">
+              {visibleDatasets.length ? visibleDatasets.map((d) => {
                 const selected = datasetId === d.id;
                 return (
                   <li key={d.id} className={cn(
@@ -1455,6 +1523,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                       <span className="min-w-0">
                         <span className="block truncate text-sm font-semibold" title={d.name}>{d.name}</span>
                         <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                          <span className={cn("rounded-full border px-2 py-0.5 font-medium", d.label ? "border-primary/20 bg-primary/10 text-primary" : "border-border")}>{d.label ? evaluationLabels[d.label] : "未标注"}</span>
                           {selected ? <span className="inline-flex items-center gap-1 font-medium text-primary"><CircleCheck className="size-3.5" aria-hidden="true" />已选用</span> : null}
                           {d.builtin ? <span>内置</span> : null}
                           <span className="tabular-nums lg:hidden">{formatUploadAt(d.uploadedAt)}{d.size ? ` · ${formatSize(d.size)}` : ""}</span>
@@ -1474,10 +1543,25 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                         <Trash2 className="size-3.5" aria-hidden="true" /><span className="hidden sm:inline">删除</span>
                       </Button>
                     </div>
+                    {!d.label && !d.builtin ? (
+                      <form className="col-span-full flex flex-wrap items-center gap-2 sm:pl-12" onSubmit={(e) => {
+                        e.preventDefault();
+                        const label = new FormData(e.currentTarget).get("label");
+                        if (isEvaluationLabel(label)) void labelDataset(d, label);
+                      }}>
+                        <select name="label" aria-label={`${d.name} 的标签`} required defaultValue="" disabled={busy} className={DATASET_SELECT_CLASS}>
+                          <option value="" disabled>选择标签</option>
+                          {Object.entries(evaluationLabels).map(([label, name]) => <option key={label} value={label}>{name}</option>)}
+                        </select>
+                        <Button type="submit" variant="outline" size="sm" disabled={busy}>补标</Button>
+                      </form>
+                    ) : null}
                   </li>
                 );
               }) : (
-                <li className="grid min-h-40 place-items-center border-t px-5 py-6 text-sm text-muted-foreground">暂无数据集，请先上传。</li>
+                <li className="grid min-h-40 place-items-center border-t px-5 py-6 text-sm text-muted-foreground">
+                  {datasetLabelFilter === "all" ? "暂无评测集，请先上传。" : "没有符合当前筛选的评测集。"}
+                </li>
               )}
             </ul>
           </Card>

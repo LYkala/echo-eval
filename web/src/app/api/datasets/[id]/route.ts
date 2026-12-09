@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import fs from "fs";
 import path from "path";
-import { deleteDataset, resolveDownload } from "@/lib/datasets";
+import { deleteDataset, resolveDownload, setDatasetLabel } from "@/lib/datasets";
+import { isEvaluationLabel } from "@/lib/evaluation-label";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -35,6 +36,23 @@ export async function GET(_req: Request, ctx: Ctx) {
     });
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 404 });
+  }
+}
+
+export async function PATCH(req: Request, ctx: Ctx) {
+  const { id } = await ctx.params;
+  const body = await req.json().catch(() => null) as { label?: unknown } | null;
+  if (!isEvaluationLabel(body?.label)) {
+    return NextResponse.json({ error: "无效的评测集标签" }, { status: 400 });
+  }
+  try {
+    const result = setDatasetLabel(id, body.label);
+    if (result.status === "ok") return NextResponse.json(result.meta);
+    if (result.status === "missing") return NextResponse.json({ error: "数据集不存在" }, { status: 404 });
+    if (result.status === "builtin") return NextResponse.json({ error: "内置样例不可补标" }, { status: 400 });
+    return NextResponse.json({ error: "评测集已有标签，不能修改" }, { status: 409 });
+  } catch {
+    return NextResponse.json({ error: "无法保存评测集标签" }, { status: 500 });
   }
 }
 

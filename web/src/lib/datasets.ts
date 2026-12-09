@@ -1,5 +1,7 @@
 import fs from "fs";
 import path from "path";
+import { randomUUID } from "node:crypto";
+import type { EvaluationLabel } from "./evaluation-label";
 import { datasetsRoot, ensureDir, repoRoot, safeId } from "./paths";
 
 export const BUILTIN_DATASET_ID = "__builtin_sample__";
@@ -9,9 +11,11 @@ export const BUILTIN_V011_ID = BUILTIN_V012_ID;
 
 export type DatasetMeta = {
   kind?: "dialogue-voice";
+  label?: EvaluationLabel;
   sha256?: string;
   caseCount?: number;
   roundCount?: number;
+  audioCount?: number;
   id: string;
   name: string;
   filename: string;
@@ -40,6 +44,7 @@ function builtinFromFile(id: string, name: string, filePath: string): DatasetMet
     uploadedAt: st.mtime.toISOString(),
     size: st.size,
     builtin: true,
+    label: "sec-control",
   };
 }
 
@@ -131,7 +136,39 @@ export function resolveDownload(id: string): { meta: DatasetMeta; absolutePath: 
   return { meta, absolutePath };
 }
 
-export async function saveUpload(file: File): Promise<DatasetMeta> {
+export function writeDatasetMeta(dir: string, meta: DatasetMeta): void {
+  const temporary = path.join(dir, `.meta-${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(meta, null, 2), { flag: "wx" });
+    fs.renameSync(temporary, path.join(dir, "meta.json"));
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+type LabelUpdate =
+  | { status: "ok"; meta: DatasetMeta }
+  | { status: "missing" | "builtin" | "conflict" };
+
+export function setDatasetLabel(id: string, label: EvaluationLabel): LabelUpdate {
+  if (id === BUILTIN_DATASET_ID || id === BUILTIN_V012_ID || id === "__builtin_v011__") {
+    return { status: "builtin" };
+  }
+  if (safeId(id) !== id || id === "." || id === "..") return { status: "missing" };
+  const dir = path.join(datasetsRoot(), id);
+  const file = path.join(dir, "meta.json");
+  if (!fs.existsSync(file)) return { status: "missing" };
+  const meta = JSON.parse(fs.readFileSync(file, "utf8")) as DatasetMeta;
+  if (meta.builtin) return { status: "builtin" };
+  if (meta.label !== undefined && meta.label !== label) return { status: "conflict" };
+  if (meta.label === undefined) {
+    meta.label = label;
+    writeDatasetMeta(dir, meta);
+  }
+  return { status: "ok", meta };
+}
+
+export async function saveUpload(file: File, label: EvaluationLabel = "sec-control"): Promise<DatasetMeta> {
   const original = file.name || "dataset.csv";
   const ext = path.extname(original).toLowerCase();
   if (![".csv", ".xlsx", ".xlsm", ".txt"].includes(ext)) {
@@ -144,7 +181,7 @@ export async function saveUpload(file: File): Promise<DatasetMeta> {
   const storedName = `dataset${ext}`;
   const storedPath = path.join(dir, storedName);
   const buf = Buffer.from(await file.arrayBuffer());
-  fs.writeFileSync(storedPath, buf);
+  fs.writeFileSync(storedPath, buf, { flag: "wx" });
   const meta: DatasetMeta = {
     id,
     name: original,
@@ -152,7 +189,8 @@ export async function saveUpload(file: File): Promise<DatasetMeta> {
     storedPath,
     uploadedAt: new Date().toISOString(),
     size: buf.length,
+    label,
   };
-  fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta, null, 2));
+  writeDatasetMeta(dir, meta);
   return meta;
 }

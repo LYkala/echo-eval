@@ -4,9 +4,11 @@ import Link from "next/link";
 import { ArrowUpRight, Eraser } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { formatExecutionTime } from "@/components/case-execution-details";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { RunStatusBadge } from "@/components/run-task-controls";
+import { evaluationLabels, isEvaluationLabel, type EvaluationLabel } from "@/lib/evaluation-label";
 import type { JobPathLatency } from "@/lib/job-path-latency";
 import type { JobPathSuccess } from "@/lib/job-path-success";
 import type { JobSummary } from "@/lib/jobs";
@@ -45,6 +47,7 @@ function formatElapsedTime(startedAt?: string, finishedAt?: string) {
 
 export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
   const [jobs, setJobs] = useState(initialJobs);
+  const [labelFilter, setLabelFilter] = useState<EvaluationLabel | "">("");
   const [busyJob, setBusyJob] = useState<{ id: string; action: "purge" | "delete" } | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [msg, setMsg] = useState("");
@@ -56,6 +59,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
   const [mediaRefresh, setMediaRefresh] = useState(0);
   const operationsBusy = batchBusy || busyJob !== null;
   const hasJobs = jobs.length > 0;
+  const visibleJobs = labelFilter ? jobs.filter((job) => job.evaluationLabel === labelFilter) : jobs;
   const emptySuccess = pathSuccess.status === "loading" ? "…" : pathSuccess.status === "error" ? "待重试" : "—";
 
   const refresh = useCallback(async () => {
@@ -221,19 +225,37 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
     <Card>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-4 sm:px-6">
         <div>
-          <h2 className="text-base font-semibold">任务记录 <span className="ml-1 text-sm font-medium text-muted-foreground">{jobs.length}</span></h2>
+          <h2 className="text-base font-semibold">任务记录 <span className="ml-1 text-sm font-medium text-muted-foreground">{visibleJobs.length}</span></h2>
           <p className="mt-1 text-xs text-muted-foreground">清理媒体可释放磁盘空间，保留任务与评判结果。</p>
         </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={operationsBusy}
-          onClick={() => void purgeAll()}
-        >
-          <Eraser className="size-4" aria-hidden="true" />
-          {batchBusy ? "清理中…" : "清理全部历史媒体"}
-        </Button>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-sm">
+            评测标签
+            <select
+              className="h-9 rounded-md border border-input bg-background px-3 text-sm"
+              value={labelFilter}
+              onChange={(event) => {
+                const value = event.target.value;
+                setLabelFilter(isEvaluationLabel(value) ? value : "");
+              }}
+            >
+              <option value="">全部</option>
+              {Object.entries(evaluationLabels).map(([value, label]) => (
+                <option key={value} value={value}>{label}</option>
+              ))}
+            </select>
+          </label>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={operationsBusy}
+            onClick={() => void purgeAll()}
+          >
+            <Eraser className="size-4" aria-hidden="true" />
+            {batchBusy ? "清理中…" : "清理全部历史媒体"}
+          </Button>
+        </div>
       </div>
       {msg ? <p role="status" className="border-b bg-accent/50 px-4 py-3 text-sm text-muted-foreground [overflow-wrap:anywhere] sm:px-6">{msg}</p> : null}
       {hasJobs && pathLatency.status === "error" ? (
@@ -254,9 +276,13 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
           <Button type="button" size="sm" variant="outline" onClick={() => setMediaRefresh((revision) => revision + 1)}>重试</Button>
         </div>
       ) : null}
-      {jobs.length === 0 ? <p className="px-6 py-10 text-center text-sm text-muted-foreground">暂无任务记录</p> : null}
+      {visibleJobs.length === 0 ? (
+        <p className="px-6 py-10 text-center text-sm text-muted-foreground">
+          {hasJobs ? "暂无符合筛选条件的任务" : "暂无任务记录"}
+        </p>
+      ) : null}
       <ul className="divide-y">
-        {jobs.map((j) => {
+        {visibleJobs.map((j) => {
           const active = j.status === "running" || j.status === "queued";
           const deletable = !j.demo && ["passed", "failed", "error", "cancelled"].includes(j.status);
           const elapsedTime = formatElapsedTime(j.startedAt, j.finishedAt);
@@ -275,6 +301,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
                     <span className="min-w-0 [overflow-wrap:anywhere]">{j.datasetName}</span>
                     <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   </Link>
+                  <Badge variant="secondary">{evaluationLabels[j.evaluationLabel]}</Badge>
                   <RunStatusBadge status={j.status} completed={j.completed} pauseState={j.pauseState} />
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">

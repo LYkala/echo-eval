@@ -8,7 +8,8 @@ import { hasActiveAgentTask } from "./agent-tasks";
 import { agentOfflineSince, selectReadyCloudAgent } from "./agent-state";
 import { getCloudAgent } from "./cloud-agent-config";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
-import { resolveDownload } from "./datasets";
+import { getDataset, resolveDownload } from "./datasets";
+import { isEvaluationLabel, type EvaluationLabel } from "./evaluation-label";
 import { getJobCaseStatus, getManualCaseVerdict, type ManualCaseVerdict } from "./job-case-status";
 import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
 import { pythonChildEnv } from "./python-env";
@@ -93,6 +94,7 @@ export type JobProgress = {
 
 export type JobMeta = {
   taskType?: "sec-control" | "dialogue-voice" | "agent-task";
+  evaluationLabel?: EvaluationLabel;
   agentTask?: { task: string; events: AgentEvent[] };
   datasetSha256?: string;
   id: string;
@@ -774,20 +776,37 @@ function summarizeJobVerdicts(job: JobMeta) {
 }
 
 export function listJobSummaries() {
-  return listJobs({ includeMetrics: false }).map((job) => ({
-    id: job.id,
-    datasetName: job.datasetName,
-    backend: job.backend,
-    status: job.status,
-    completed: job.completed,
-    startedAt: job.startedAt,
-    finishedAt: job.finishedAt,
-    pauseState: job.pauseState,
-    demo: job.demo,
-    ...summarizeJobVerdicts(job),
-    mediaPurged: job.mediaPurged,
-    mediaBytesFreed: job.mediaBytesFreed,
-  }));
+  const datasetLabels = new Map<string, EvaluationLabel | undefined>();
+  return listJobs({ includeMetrics: false }).map((job) => {
+    let evaluationLabel = job.evaluationLabel;
+    if (!isEvaluationLabel(evaluationLabel)) {
+      if (job.datasetId && !datasetLabels.has(job.datasetId)) {
+        let label: unknown;
+        try {
+          label = getDataset(job.datasetId)?.label;
+        } catch {
+          // The saved task type is still available if dataset metadata is unreadable.
+        }
+        datasetLabels.set(job.datasetId, isEvaluationLabel(label) ? label : undefined);
+      }
+      evaluationLabel = datasetLabels.get(job.datasetId) ?? (job.taskType === "dialogue-voice" ? "dialogue-voice" : "sec-control");
+    }
+    return {
+      id: job.id,
+      datasetName: job.datasetName,
+      evaluationLabel,
+      backend: job.backend,
+      status: job.status,
+      completed: job.completed,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      pauseState: job.pauseState,
+      demo: job.demo,
+      ...summarizeJobVerdicts(job),
+      mediaPurged: job.mediaPurged,
+      mediaBytesFreed: job.mediaBytesFreed,
+    };
+  });
 }
 
 export type JobSummary = ReturnType<typeof listJobSummaries>[number];
@@ -1018,6 +1037,7 @@ export function createAndStartJob(opts: {
     id,
     datasetId: ds.id,
     taskType: ds.kind || "sec-control",
+    evaluationLabel: isEvaluationLabel(ds.label) ? ds.label : undefined,
     datasetSha256: ds.sha256,
     datasetName: ds.name,
     datasetSourcePath,
