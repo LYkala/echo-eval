@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +44,7 @@ from echo_eval.device.launch_ads import LAUNCH_AD_WINDOW_SEC, launch_app_name, s
 from echo_eval.device.secperf import summarize_secperf
 from echo_eval.device.system_controls import read_system_snapshot, set_media_volume, set_system_volume
 from echo_eval.judge.asr import judge_asr_utterance
+from echo_eval.judge.frame_selection import FrameFilterOptions
 from echo_eval.judge.mos import judge_mos_utterance
 from echo_eval.judge.service import JudgeError, judge_images
 from echo_eval.judge.wake_check import evaluate_wake_images, evaluate_wake_images_mock
@@ -1253,6 +1255,28 @@ def _capture_one_case(
     )
 
 
+def _judge_frame_anchors(timeline: dict[str, Any], fps: float, frame_count: int) -> tuple[int, ...]:
+    reference = None
+    try:
+        reference = datetime.fromisoformat(timeline["record_started_at"].replace("Z", "+00:00"))
+    except (KeyError, AttributeError, ValueError):
+        pass
+    anchors = set()
+    for step in timeline.get("steps", []):
+        offset = step.get("latency_start_offset_sec", step.get("play_end_offset_sec"))
+        action = (step.get("latency") or {}).get("action_started_at")
+        if reference is not None and isinstance(action, str):
+            try:
+                action_offset = (datetime.fromisoformat(action.replace("Z", "+00:00")) - reference).total_seconds()
+                if action_offset >= 0:
+                    offset = action_offset
+            except (TypeError, ValueError):
+                pass
+        if isinstance(offset, (int, float)) and math.isfinite(offset) and offset >= 0:
+            anchors.add(min(frame_count - 1, math.ceil(offset * fps)))
+    return tuple(sorted(anchors))
+
+
 def judge_one_capture(
     cap: _DeviceCapture,
     cfg: AppConfig,
@@ -1314,8 +1338,15 @@ def judge_one_capture(
                 for step in steps
             ],
         }
+        threshold = cfg.capture.judge_frame_change_threshold_pct
+        frame_filter = FrameFilterOptions(
+            threshold_pct=threshold,
+            protected_indices=_judge_frame_anchors(cap.timeline, cfg.capture.fps, len(frame_paths)),
+            ffmpeg_path=cfg.capture.ffmpeg_path,
+        ) if threshold > 0 and frame_paths else None
         evaluation = judge_images(
-            exceptions=expects, run_dir=cap.run_dir, backend=judge_backend, case_context=case_context
+            exceptions=expects, run_dir=cap.run_dir, backend=judge_backend, case_context=case_context,
+            frame_filter=frame_filter,
         )
         passed = evaluation.get("passed")
 

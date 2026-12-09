@@ -11,6 +11,20 @@ from echo_eval.precondition import deterministic
 from echo_eval.runner import excel_runner
 
 
+def test_judge_frame_anchors_use_device_action_and_utterance_offsets():
+    timeline = {
+        "record_started_at": "2026-12-09T00:00:00+00:00",
+        "steps": [
+            {"latency_start_offset_sec": 2.8, "latency": {"action_started_at": "2026-12-09T08:00:01.2+08:00"}},
+            {"play_end_offset_sec": 3.1},
+            {"play_end_offset_sec": 30},
+            {"play_end_offset_sec": None},
+        ],
+    }
+
+    assert excel_runner._judge_frame_anchors(timeline, 1, 8) == (2, 4, 7)
+
+
 def test_same_second_capture_retry_does_not_inherit_old_timing(tmp_path, monkeypatch):
     monkeypatch.setattr(excel_runner, "_run_id", lambda: "20261208_131954")
     root = tmp_path / "captures"

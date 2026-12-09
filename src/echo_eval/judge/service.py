@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
+from echo_eval.judge.frame_selection import FrameFilterOptions
 from echo_eval.judge.gui_poll import evaluate_gui_poll_images
 from echo_eval.judge.mock import evaluate_gui_poll_images_mock
 from echo_eval.judge.model_config import ModelConfigError, find_model_config_path, load_vl_eval_config
@@ -47,6 +48,8 @@ def collect_images(run_dir: Path | None = None, images: list[str] | None = None)
     found = sorted({p.resolve() for p in found if p.is_file() and p.stat().st_size > 0})
     frame_named = [p for p in found if p.name.startswith("frame_")]
     pool = frame_named or found
+    if frame_named and all(p.stem[6:].isdigit() for p in frame_named):
+        pool.sort(key=lambda p: int(p.stem[6:]))
     return [str(p) for p in pool]
 
 
@@ -67,6 +70,7 @@ def judge_images(
     backend: Backend = "auto",
     write: bool = True,
     case_context: dict[str, Any] | None = None,
+    frame_filter: FrameFilterOptions | None = None,
 ) -> dict[str, Any]:
     expects = normalize_exceptions(exceptions)
     paths = collect_images(Path(run_dir) if run_dir else None, images)
@@ -81,7 +85,9 @@ def judge_images(
         except ModelConfigError as e:
             raise JudgeError(str(e)) from e
         try:
-            result = evaluate_gui_poll_images(paths, expects, model_cfg=cfg, case_context=case_context)
+            result = evaluate_gui_poll_images(
+                paths, expects, model_cfg=cfg, case_context=case_context, frame_filter=frame_filter,
+            )
         except Exception as e:
             raise JudgeError(f"VL 评判失败: {e}") from e
         source = "vl_eval_e1"
@@ -100,6 +106,8 @@ def judge_images(
     }
     if case_context is not None:
         eval_data["case_context"] = case_context
+    if result.get("image_selection") is not None:
+        eval_data["image_selection"] = result["image_selection"]
     passed = parse_evaluation_passed(eval_data)
     if passed is not None:
         eval_data["passed"] = passed

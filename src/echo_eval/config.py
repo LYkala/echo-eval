@@ -176,6 +176,7 @@ class CaptureConfig:
     scrcpy_video_bit_rate: str = "8M"
     scrcpy_require_audio: bool = True
     scrcpy_extra_args: list[str] = field(default_factory=list)
+    judge_frame_change_threshold_pct: float = 5.0
 
     @property
     def remote_path(self) -> str:
@@ -411,6 +412,12 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         extra_args = [str(x).strip() for x in extra_raw if str(x).strip()]
     elif isinstance(extra_raw, str) and extra_raw.strip():
         extra_args = [extra_raw.strip()]
+    threshold_raw = cap_raw.get("judge_frame_change_threshold_pct")
+    frame_change_threshold_pct = float(
+        CaptureConfig.judge_frame_change_threshold_pct if threshold_raw is None else threshold_raw
+    )
+    if not 0.0 <= frame_change_threshold_pct <= 100.0:
+        raise ValueError("capture.judge_frame_change_threshold_pct 须在 0–100 之间")
     capture = CaptureConfig(
         duration_sec=int(cap_raw.get("duration_sec") or 15),
         remote_dir=str(cap_raw.get("remote_dir") or "/sdcard/echo_eval"),
@@ -434,6 +441,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
             else True
         ),
         scrcpy_extra_args=extra_args,
+        judge_frame_change_threshold_pct=frame_change_threshold_pct,
     )
     stimulus = StimulusConfig(
         enabled=bool(stim_raw.get("enabled", False)),
@@ -817,6 +825,7 @@ def export_config_dict(cfg: AppConfig) -> dict[str, Any]:
             "remote_filename": cfg.capture.remote_filename,
             "local_dir": cfg.capture.local_dir,
             "fps": cfg.capture.fps,
+            "judge_frame_change_threshold_pct": cfg.capture.judge_frame_change_threshold_pct,
             "ffmpeg_path": cfg.capture.ffmpeg_path,
             "backend": cfg.capture.backend,
             "scrcpy_path": cfg.capture.scrcpy_path,

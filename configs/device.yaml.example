@@ -13,6 +13,8 @@ capture:
   remote_filename: "capture.mp4"
   local_dir: "artifacts"
   fps: 1
+  # GUI 模型送图时比较局部画面的变化。范围 0–100，0 使用原有送模规则。
+  judge_frame_change_threshold_pct: 5
   ffmpeg_path: ""
   # scrcpy = 本机带声音录屏（推荐）；screenrecord = 旧 adb 无声录屏
   backend: scrcpy

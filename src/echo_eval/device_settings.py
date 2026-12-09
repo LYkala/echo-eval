@@ -55,6 +55,8 @@ def _validate_field(field: str, value: Any, current: Any) -> None:
             raise ValueError(f"{field} 须大于 0")
         if field == "adb.port" and not 1 <= value <= 65535:
             raise ValueError("adb.port 须在 1–65535 之间")
+        if field == "capture.judge_frame_change_threshold_pct" and value > 100:
+            raise ValueError(f"{field} 须在 0–100 之间")
         if field.endswith(".bottom_band_ratio") and not 0.05 <= value <= 0.5:
             raise ValueError(f"{field} 须在 0.05–0.5 之间")
         if field == "mos.sample_rate" and value < 8000:

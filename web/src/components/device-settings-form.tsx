@@ -23,6 +23,7 @@ const sections: { key: string; title: string; icon: LucideIcon; labels: Record<s
   } },
   { key: "capture", title: "录屏与抽帧", icon: Video, labels: {
     backend: "录屏方式", duration_sec: "单次录屏时长（秒）", fps: "抽帧帧率（帧/秒）",
+    judge_frame_change_threshold_pct: "送模画面变化阈值（%）",
     remote_dir: "设备端录屏目录", remote_filename: "设备端录屏文件名", local_dir: "本机产物目录",
     ffmpeg_path: "FFmpeg 路径", scrcpy_path: "scrcpy 路径", scrcpy_max_size: "scrcpy 视频最长边（像素）",
     scrcpy_video_bit_rate: "scrcpy 视频码率", scrcpy_audio_codec: "scrcpy 音频编码格式",
@@ -79,6 +80,7 @@ const hints: Record<string, string> = {
   "adb.serial": "选填。填写后优先使用序列号。",
   "adb.adb_path": "留空时从 PATH 查找。",
   "capture.fps": "设为 0 时关闭 GUI 抽帧。",
+  "capture.judge_frame_change_threshold_pct": "仅用于 GUI 模型选帧。按局部 RGB 平均变化率计算，范围 0–100，设为 0 时使用原有送模规则。",
   "precondition.step_settle_overrides": "使用步骤文案作为键，值为等待秒数。",
   "asr.ignore_texts": "留空时恢复默认提示文本。",
 };
