@@ -21,6 +21,8 @@ ASR 默认 `capture_mode: offline`：录屏结束后按同样时间轴从 `captu
 
 开启时延后，语音和文字模式每句至少等待 `latency.window_sec`（默认 12 秒）。关闭时延后仍读取日志识别实测路径。GUI 判分继续使用录屏。
 
+日志出现云端处理证据时，用例详情和任务式评测详情会逐句显示截图上传、业务报文、云侧回包和云控执行，批量结果导出也包含这四项。同一 `clientSessionId` 用于关联上传、`TaskAssignment` 和业务回包。报文的 `fileUUID` 与上传记录一致时标为带图发出，显式的 `fileUUID=-` 标为无图发出。云控状态使用可关联的 `cloud_*` 执行计划及其 `CONTROL END` 结果。
+
 证据保存在 `timeline.steps[].latency`、`latency_summary.json` 和 `report.md` 中。
 
 ## P3 TTS MOS

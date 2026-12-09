@@ -30,9 +30,14 @@ function agentFor(req: Request): string | null {
   return agentId === req.headers.get("x-echo-agent") ? agentId : null;
 }
 
-function queuedForAgent({ status, remote, taskType }: JobMeta, agentId: string, supportsAgentTask: boolean): boolean {
+function queuedForAgent(
+  { status, remote, taskType, agentTask }: JobMeta,
+  agentId: string,
+  supportsAgentTask: boolean,
+  supportsAgentTaskCoverage: boolean,
+): boolean {
   return status === "queued" && !!remote && !remote.command &&
-    (taskType !== "agent-task" || supportsAgentTask) &&
+    (taskType !== "agent-task" || (supportsAgentTask && (!agentTask?.selection || supportsAgentTaskCoverage))) &&
     (!remote.targetAgentId || remote.targetAgentId === agentId);
 }
 
@@ -133,7 +138,7 @@ export async function POST(req: Request) {
     const ownJob = active?.remote?.agentId === agentId ? active : undefined;
     const check = state.envCheckSupported ? pendingAgentEnvCheck(agentId, connectionId) : null;
     return json({
-      ready: !active && !check && state.deviceOk && jobs.some((job) => queuedForAgent(job, agentId, state.agentTask === true)),
+      ready: !active && !check && state.deviceOk && jobs.some((job) => queuedForAgent(job, agentId, state.agentTask === true, state.agentTaskCoverage === true)),
       jobId: ownJob?.id,
       command: ownJob?.remote?.command ?? null,
       envCheckId: !ownJob && check?.status === "queued" ? check.id : undefined,
@@ -163,10 +168,12 @@ export async function POST(req: Request) {
   if (body.action === "heartbeat" || body.action === "claim") {
     const deviceOk = body.deviceOk === true;
     const supportsAgentTask = body.agentTask === true;
+    const supportsAgentTaskCoverage = supportsAgentTask && body.agentTaskCoverage === true;
     const previousDeviceOk = getAgentState(agentId)?.deviceOk;
     const updated = updateAgentState({ agentId, connectionId, onlineAt, deviceOk,
       envCheckSupported: typeof body.envCheckSupported === "boolean" ? body.envCheckSupported : undefined,
       agentTask: supportsAgentTask,
+      agentTaskCoverage: supportsAgentTaskCoverage,
       s50Ip: reportedS50Ip(body.s50Ip),
       detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });
     if (!updated) return json({ error: "连接已失效" }, 409);
@@ -177,7 +184,7 @@ export async function POST(req: Request) {
     const active = jobs.find((job) => job.status === "running");
     if (active) return json({ job: null, blocked: active.id });
     if (body.deviceOk !== true) return json({ job: null });
-    const job = jobs.filter((entry) => queuedForAgent(entry, agentId, supportsAgentTask) && (entry.taskType !== "dialogue-voice" || body.voiceBatch === true))
+    const job = jobs.filter((entry) => queuedForAgent(entry, agentId, supportsAgentTask, supportsAgentTaskCoverage) && (entry.taskType !== "dialogue-voice" || body.voiceBatch === true))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
     if (!job?.remote) return json({ job: null });
     // Claim and write occur synchronously in the single control-plane process.
@@ -200,7 +207,7 @@ export async function POST(req: Request) {
       backend: job.backend === "mock" ? "mock" : "vl", attempt: job.remote.attempt,
       claimId: job.remote.claimId,
       ...(job.taskType === "agent-task"
-        ? { task: job.agentTask?.task }
+        ? { task: job.agentTask?.task, selection: job.agentTask?.selection }
         : { extension: path.extname(resolveJobDataset(job)) }),
     } });
   }
@@ -211,7 +218,7 @@ export async function POST(req: Request) {
     if (!active?.remote?.claimId) return json({ job: null });
     return json({ job: {
       id: active.id, claimId: active.remote.claimId, attempt: active.remote.attempt,
-      ...(active.taskType === "agent-task" ? { taskType: active.taskType, task: active.agentTask?.task } : {}),
+      ...(active.taskType === "agent-task" ? { taskType: active.taskType, task: active.agentTask?.task, selection: active.agentTask?.selection } : {}),
     } });
   }
 
@@ -233,7 +240,7 @@ export async function POST(req: Request) {
     if (body.action !== "progress" && body.action !== "finish") return json({ error: "未知操作" }, 400);
     const previous = job.agentTask.events;
     if (body.agentTaskEvents !== undefined) {
-      const events = mergeAgentTaskEvents(previous, body.agentTaskEvents);
+      const events = mergeAgentTaskEvents(previous, body.agentTaskEvents, Boolean(job.agentTask.selection));
       if (!events) return json({ error: "任务式评测事件无效或与已保存的记录不一致" }, 400);
       job.agentTask.events = events;
     }

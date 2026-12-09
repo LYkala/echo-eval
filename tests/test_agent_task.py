@@ -1,7 +1,13 @@
+import io
+import json
+import sys
+from types import SimpleNamespace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from echo_eval.runner import agent_task
 from echo_eval.runner.agent_task import AgentTaskError, run_task
 
 
@@ -103,3 +109,75 @@ def test_manual_stop_during_planning_prevents_dispatch(tmp_path):
     events, utterances, _ = run_scripted_task(tmp_path, answer)
     assert utterances == []
     assert events[-1]["outcome"] == "cancelled"
+
+
+def worker_input(monkeypatch, args, payload=None):
+    monkeypatch.setattr(sys, "argv", ["agent_task", *args])
+    output = io.BytesIO()
+    monkeypatch.setattr(agent_task, "sys", SimpleNamespace(
+        stdin=SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode("utf-8"))),
+        stdout=SimpleNamespace(buffer=output),
+    ))
+    return output
+
+
+def test_listing_apps_does_not_require_s50_or_model(monkeypatch):
+    output = worker_input(monkeypatch, ["--list-apps"])
+    monkeypatch.setattr(agent_task, "configured_agent_apps", lambda: ["爱奇艺", "芒果TV"])
+    load_model = Mock()
+    monkeypatch.setattr(agent_task, "load_vl_eval_config", load_model)
+
+    assert agent_task.main() == 0
+    assert json.loads(output.getvalue()) == ["爱奇艺", "芒果TV"]
+    load_model.assert_not_called()
+
+
+def test_worker_wires_scope_and_device_to_coverage(tmp_path, monkeypatch):
+    output = worker_input(monkeypatch, ["--run-dir", str(tmp_path)], {"scope": "app", "app": "芒果TV"})
+    adb = Mock()
+    adb.serial = "test-s50"
+    adb.device_state.return_value = SimpleNamespace(ok=True)
+    config = SimpleNamespace(resolved_serial="test-s50", adb_path="", connect_timeout_sec=5)
+    monkeypatch.setattr(agent_task, "load_config", lambda _path: SimpleNamespace(adb=config))
+    monkeypatch.setattr(agent_task, "load_vl_eval_config", lambda: {})
+    monkeypatch.setattr(agent_task, "AdbClient", Mock(return_value=adb))
+    resolve = Mock(return_value=SimpleNamespace(name="芒果TV", entry_utterance="打开芒果TV", package="com.mgtv.auto"))
+    monkeypatch.setattr(agent_task, "resolve_agent_scope", resolve)
+    foreground = Mock(side_effect=["com.mgtv.auto", "com.other"])
+    monkeypatch.setattr(agent_task, "foreground_package", foreground)
+
+    def run_coverage(name, entry, directory, **callbacks):
+        assert (name, entry, directory) == ("芒果TV", "打开芒果TV", tmp_path)
+        assert callbacks["follow_subpages"]
+        assert callbacks["device_time"] is adb.device_system_time
+        assert callbacks["read_secperf_log"] is adb.read_secperf_log
+        callbacks["send_text"](entry)
+        assert callbacks["in_scope"]()
+        assert not callbacks["in_scope"]()
+        callbacks["emit"]({"type": "result", "outcome": "succeeded"})
+
+    monkeypatch.setattr(agent_task, "run_coverage", run_coverage)
+    assert agent_task.main() == 0
+    resolve.assert_called_once_with(adb, {"scope": "app", "app": "芒果TV"})
+    adb.send_sec_control_text.assert_called_once_with("打开芒果TV")
+    assert json.loads(output.getvalue())["outcome"] == "succeeded"
+
+
+def test_coverage_error_is_persisted_as_worker_result(tmp_path, monkeypatch):
+    output = worker_input(monkeypatch, ["--run-dir", str(tmp_path)], {"scope": "home"})
+    adb = Mock()
+    adb.device_state.return_value = SimpleNamespace(ok=True)
+    monkeypatch.setattr(agent_task, "load_config", lambda _path: SimpleNamespace(
+        adb=SimpleNamespace(resolved_serial="test-s50", adb_path=""),
+    ))
+    monkeypatch.setattr(agent_task, "load_vl_eval_config", lambda: {})
+    monkeypatch.setattr(agent_task, "AdbClient", Mock(return_value=adb))
+    monkeypatch.setattr(agent_task, "resolve_agent_scope", Mock(return_value=SimpleNamespace(
+        name="S50 首页", entry_utterance="回到桌面", package="com.example.launcher",
+    )))
+    monkeypatch.setattr(agent_task, "run_coverage", Mock(side_effect=agent_task.CoverageError("候选列表格式无效")))
+
+    assert agent_task.main() == 1
+    result = json.loads(output.getvalue())
+    assert result["outcome"] == "error"
+    assert result["reason"] == "候选列表格式无效"

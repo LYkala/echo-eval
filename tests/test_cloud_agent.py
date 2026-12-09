@@ -34,7 +34,7 @@ def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
     cloud_agent.main()
 
     assert claims == [(action, {"deviceOk": True, "detail": "device ready", "s50Ip": "192.0.2.42",
-                                "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True})
+                                "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True})
                       for action in ("heartbeat", "claim")]
 
 
@@ -113,9 +113,9 @@ def test_startup_adb_failure_recovers_in_same_session(tmp_path, monkeypatch):
 
     assert reports == [
         {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, "envCheckSupported": True,
-         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True},
+         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True},
         {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True,
-         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True},
+         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True},
     ]
 
 
@@ -153,7 +153,7 @@ def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkey
 
     assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is False
     assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, "envCheckSupported": True,
-                         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True}]
+                         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True}]
 
 
 def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):
@@ -269,14 +269,21 @@ def test_stop_runs_site_app_cleanup_after_worker_exits(tmp_path, monkeypatch):
     assert events == ["stopped", "cleaned", "finished"]
 
 
-def test_agent_task_uses_laptop_config_and_uploads_images_before_final_events(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_agent_task_uses_laptop_config_and_uploads_images_before_final_events(tmp_path, monkeypatch, scoped):
     config = tmp_path / "field-device.yaml"
     config.touch()
     marker = tmp_path / "active.json"
     job = {"id": "job_task", "attempt": 1, "claimId": "test", "taskType": "agent-task", "backend": "vl",
            "task": "打开音乐"}
     folder = marker.parent / job["id"] / "1"
-    initial = {"type": "screenshot", "step": 0, "image": "initial.png"}
+    expected_input = {"task": job["task"]}
+    image = "initial.png"
+    if scoped:
+        expected_input = {"scope": "app", "app": "网易云音乐"}
+        job["selection"] = expected_input
+        image = "initial-01-01.png"
+    initial = {"type": "screenshot", "step": 0, "image": image}
     result = {"type": "result", "outcome": "succeeded", "reason": "已打开音乐"}
     observed = []
 
@@ -292,16 +299,16 @@ def test_agent_task_uses_laptop_config_and_uploads_images_before_final_events(tm
 
         def upload(self, _job, case_id, name, file):
             assert case_id == "agent-task"
-            assert name == "initial.png"
+            assert name == image
             assert file.read_bytes() == b"test-png"
             observed.append("uploaded")
 
     def spawn(args, **options):
         assert args[args.index("--config") + 1] == str(config.resolve())
-        assert json.loads(Path(args[args.index("--input-file") + 1]).read_text(encoding="utf-8")) == {"task": job["task"]}
+        assert json.loads(Path(args[args.index("--input-file") + 1]).read_text(encoding="utf-8")) == expected_input
         relay = Path(options["env"]["VL_EVAL_CONFIG"])
         assert json.loads(relay.read_text(encoding="utf-8"))["models"]["vl_eval"]["base_url"] == "http://127.0.0.1:1/v1"
-        (folder / "initial.png").write_bytes(b"test-png")
+        (folder / image).write_bytes(b"test-png")
         (folder / "events.jsonl").write_text(json.dumps(initial) + "\n" + json.dumps(result) + "\n", encoding="utf-8")
         return SimpleNamespace(returncode=0, poll=lambda: 0)
 

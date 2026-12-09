@@ -35,7 +35,8 @@ TERMINAL = {"passed", "failed", "error", "skipped"}
 MAX_EVIDENCE_BYTES = 256 * 1024 * 1024
 HEARTBEAT_INTERVAL = 20
 OFFLINE_GRACE_SECONDS = 60
-AGENT_TASK_IMAGE = re.compile(r"(?:initial|step-(?:0[1-9]|1[0-2])-attempt-0[1-4])\.png")
+AGENT_TASK_IMAGE = re.compile(r"(?:initial|(?:initial|restore)-[0-9]{2}-0[1-4]|before-[0-9]{2,3}|"
+                              r"step-(?:0[1-9]|1[0-9]|2[0-4])-attempt-0[1-4])\.png")
 TOP_FILES = {"capture.mp4", "case.json", "precondition.json", "timeline.json", "run_meta.json",
              "evaluation.json", "report.md", "asr_summary.json", "latency_summary.json", "mos_summary.json"}
 MEDIA_DIRS = {"frames", "steps", "asr_frames", "latency_frames", "mos_audio", "wake_check", "post_speech_frames"}
@@ -456,15 +457,18 @@ def start_agent_task_worker(
     client: CloudClient, job: dict, folder: Path, config: Path, marker: Path, relay: tuple[str, str],
 ) -> subprocess.Popen:
     task = job.get("task")
-    if not isinstance(task, str) or not task.strip() or len(task) > 1000:
+    selection = job.get("selection")
+    if selection is None and (not isinstance(task, str) or not task.strip() or len(task) > 1000):
         raise ValueError("无效的任务式评测目标")
+    if selection is not None and (not isinstance(selection, dict) or selection.get("scope") not in ("app", "home", "settings")):
+        raise ValueError("无效的任务式评测范围")
     if notify(client, "progress", job).get("command") == "stop":
         raise InterruptedError("开测前已请求停止")
     check_stop()
     input_file = folder / "task-input.json"
     events_file = folder / "events.jsonl"
     log_path = folder / "run.log"
-    write_json(input_file, {"task": task})
+    write_json(input_file, selection if selection is not None else {"task": task})
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"}
     configure_model_relay(job, folder, env, relay)
     args = ([sys.executable, "--internal-agent-task", str(log_path)] if getattr(sys, "frozen", False)
@@ -483,7 +487,7 @@ def start_agent_task_worker(
 
 
 def read_agent_task_events(folder: Path) -> list[dict]:
-    limit = 1024 * 1024
+    limit = 4 * 1024 * 1024
     try:
         with (folder / "events.jsonl").open("rb") as stream:
             payload = stream.read(limit + 1)
@@ -781,7 +785,7 @@ def check_device(config: Path) -> tuple[bool, str]:
 
 def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
     return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None,
-                       envCheckSupported=True, voiceBatch=os.name == "nt", agentTask=True)
+                       envCheckSupported=True, voiceBatch=os.name == "nt", agentTask=True, agentTaskCoverage=True)
 
 
 def run_environment_check(client: CloudClient, config: Path, check_id: str) -> tuple[bool, str] | None:

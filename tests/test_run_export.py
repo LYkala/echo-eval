@@ -84,14 +84,14 @@ def test_xlsx_export_preserves_template_and_matches_each_source_row(tmp_path):
         assert [cell.value for cell in data[1]] == [*SOURCE_HEADERS, *HEADERS]
         assert [cell.value for cell in data[2][6:]] == [
             "通过", "已经进入设置页", "2026-12-01T15:00:01.376+08:00", "2026-12-01T15:00:01.376+08:00", 0, None,
-        ]
+        ] + [None] * 4
         assert data["H3"].value == "=模型服务不可用"
         assert data["H3"].data_type == "s"
         assert [cell.value for cell in data[4][6:]] == [
             "失败", "未进入显示页", "2026-12-01T15:00:04.125+08:00\n2026-12-01T15:00:08.125+08:00",
             "—\n2026-12-01T15:00:08.625+08:00", "—\n0.5", None,
-        ]
-        assert [cell.value for cell in data[5][6:]] == ["未执行", None, None, None, None, None]
+        ] + [None] * 4
+        assert [cell.value for cell in data[5][6:]] == ["未执行"] + [None] * 9
     finally:
         result.close()
 
@@ -134,8 +134,52 @@ def test_csv_export_preserves_input_and_protects_generated_text(tmp_path):
     assert result[1][6:] == [
         "通过", "设置页正确\n显示页正确", "2026-12-01T15:00:02.000+08:00\n2026-12-01T15:00:04.100001+08:00",
         "2026-12-01T15:00:02.250+08:00\n2026-12-01T15:00:04.000+08:00", "0.25\n-0.100001", "—\n慢路径",
+    ] + [""] * 4
+    assert result[2][6:] == ["已停止", "'  =2+2"] + [""] * 8
+
+
+def test_cloud_stage_export_keeps_utterance_alignment_and_separate_outcomes(tmp_path):
+    source = tmp_path / "dataset.csv"
+    output = tmp_path / "result.csv"
+    with source.open("w", encoding="utf-8", newline="") as file:
+        csv.writer(file).writerows([
+            SOURCE_HEADERS,
+            ("UI-1", "多句用例", 1, "点搜索\n返回\n点历史", "操作完成", "慢路径"),
+            ("UI-1", "多句用例", 2, "点推荐", "显示推荐", "慢路径"),
+        ])
+    artifacts = tmp_path / "artifacts"
+    capture = artifacts / "capture"
+    capture.mkdir(parents=True)
+    _write_json(capture, "timeline.json", {"steps": [
+        {"index": 1, "source_row": 2, "latency": {"mode": "secperf", "cloud": {
+            "screenshot_status": "failed", "screenshot_reason": "UPLOAD_TRANSPORT_NETWORK",
+            "request_status": "sent_without_image", "reply_status": "received", "execution_status": "not_observed",
+        }}},
+        {"index": 2, "source_row": 2, "latency": {"mode": "secperf", "actual_path": "fast"}},
+    ]})
+    _write_json(capture, "latency_summary.json", {"utterances": [
+        {"index": 3, "mode": "secperf", "actual_path": "slow", "cloud": {
+            "screenshot_status": "uploaded", "request_status": "sent_with_image",
+            "reply_status": "received", "execution_status": "succeeded",
+        }},
+        {"index": 4, "mode": "secperf", "actual_path": "slow", "cloud": {
+            "session_status": "unconfirmed", "screenshot_status": "not_observed",
+            "reply_status": "not_observed", "execution_status": "failed",
+        }},
+    ]})
+
+    export_results(source, output, [{"case_id": "UI-1", "status": "passed", "run_dir": str(capture)}], artifacts)
+    with output.open(encoding="utf-8-sig", newline="") as file:
+        result = list(csv.reader(file))
+
+    assert result[0][-4:] == ["截图上传", "业务报文", "云侧回包", "云控执行"]
+    assert result[1][-4:] == [
+        "上传失败（UPLOAD_TRANSPORT_NETWORK）\n—\n上传成功",
+        "已发出（未带图）\n—\n已发出（带图）",
+        "已收到回包\n—\n已收到回包",
+        "未观察到云控执行\n—\n云控执行成功",
     ]
-    assert result[2][6:] == ["已停止", "'  =2+2", "", "", "", ""]
+    assert result[2][-4:] == ["云会话未确认", "", "未观察到回包", "云控执行失败"]
 
 
 @pytest.mark.parametrize(("verdict", "expected"), [("passed", "通过"), ("failed", "失败")])

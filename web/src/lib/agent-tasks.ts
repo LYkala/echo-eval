@@ -1,10 +1,11 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type {
   AgentEvent,
   AgentTaskHistoryPage,
+  AgentTaskSelection,
   AgentTaskStatus,
   AgentTaskSummary,
   AgentTaskView,
@@ -16,7 +17,41 @@ type AgentTaskRecord = AgentTaskSummary & { pid?: number };
 
 const taskIdPattern = /^agent_[a-z0-9_-]{1,80}$/i;
 const imageNamePattern = /^[a-z0-9_-][a-z0-9_.-]{0,79}\.png$/i;
-const eventTypes = new Set<AgentEvent["type"]>(["screenshot", "step", "dispatch", "verification", "result"]);
+const eventTypes = new Set<AgentEvent["type"]>(["entry", "discovery", "screenshot", "step", "dispatch", "verification", "secperf", "result"]);
+
+const appCatalog = new Map<string, { mtimeMs: number; apps: string[] }>();
+
+function pythonBin(): string {
+  return process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3");
+}
+
+export function listAgentApps(): string[] {
+  const root = repoRoot();
+  const config = fs.statSync(path.join(root, "configs", "packages.yaml"), { throwIfNoEntry: false });
+  if (!config) return [];
+  const cached = appCatalog.get(root);
+  if (cached?.mtimeMs === config.mtimeMs) return cached.apps;
+
+  const result = spawnSync(pythonBin(), ["-B", "-m", "echo_eval.runner.agent_task", "--list-apps"], {
+    cwd: root,
+    env: pythonChildEnv(),
+    windowsHide: true,
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  if (result.error || result.status !== 0) {
+    console.warn("无法读取任务式评测的 App 列表", result.error ?? result.status);
+    return [];
+  }
+  try {
+    const apps: unknown = JSON.parse(result.stdout);
+    if (!Array.isArray(apps) || !apps.every((app) => typeof app === "string")) return [];
+    appCatalog.set(root, { mtimeMs: config.mtimeMs, apps });
+    return apps;
+  } catch {
+    return [];
+  }
+}
 
 function agentTasksRoot(): string {
   return path.join(webDataRoot(), "agent-tasks");
@@ -132,8 +167,8 @@ export function hasActiveAgentTask(): boolean {
 }
 
 function taskSummary(record: AgentTaskRecord): AgentTaskSummary {
-  const { id, task, status, startedAt, finishedAt, reason } = record;
-  return { id, task, status, startedAt, finishedAt, reason };
+  const { id, task, selection, status, startedAt, finishedAt, reason } = record;
+  return { id, task, selection, status, startedAt, finishedAt, reason };
 }
 
 export function listAgentTaskHistory(requestedPage: number, pageSize = 20): AgentTaskHistoryPage {
@@ -168,14 +203,18 @@ export function readAgentTask(id?: string): AgentTaskView | null {
   };
 }
 
-export function startAgentTask(task: string): AgentTaskView {
+export function agentTaskName(selection: AgentTaskSelection): string {
+  return selection.scope === "app" ? selection.app : selection.scope === "home" ? "S50 首页" : "S50 设置";
+}
+
+export function startAgentTask(task: string, selection?: AgentTaskSelection): AgentTaskView {
   if (hasActiveAgentTask()) throw new Error("已有任务式评测在运行，请先等待或停止该任务。");
 
   const startedAt = new Date().toISOString();
   const id = `agent_${startedAt.replace(/[:.]/g, "-")}_${randomUUID()}`;
   const directory = taskDirectory(id);
   ensureDir(directory);
-  const record: AgentTaskRecord = { id, task, status: "running", startedAt };
+  const record: AgentTaskRecord = { id, task, selection, status: "running", startedAt };
   writeRecord(record);
 
   let stdout: number | undefined;
@@ -202,7 +241,7 @@ export function startAgentTask(task: string): AgentTaskView {
     child.stdin?.on("error", () => { /* The process can exit before reading its input. */ });
     record.pid = child.pid;
     writeRecord(record);
-    child.stdin?.end(JSON.stringify({ task }), "utf8");
+    child.stdin?.end(JSON.stringify(selection ?? { task }), "utf8");
   } catch (error) {
     child?.stdin?.end();
     finishTask(record, [], undefined, true);

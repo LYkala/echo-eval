@@ -55,14 +55,14 @@ export default async function CaseDetailPage({
   const steps = storedCase?.steps || [];
   const textMode = storedCase?.input_mode === "text";
   const expected = storedCase?.expected || storedCase?.exceptions?.join("\n");
-  const parsed =
-    (
-      detail.evaluation as {
-        result_parsed?: { expectation?: string; result?: string; reason?: string }[];
-        mode?: string;
-      } | null
-    )?.result_parsed || [];
-  const mode = (detail.evaluation as { mode?: string } | null)?.mode;
+  const evaluation = detail.evaluation as {
+    result_parsed?: { expectation?: string; result?: string; reason?: string }[];
+    mode?: string;
+    backend?: string;
+    images?: string[];
+  } | null;
+  const parsed = evaluation?.result_parsed || [];
+  const mode = evaluation?.mode;
   const badgeLabel = mode === "adb_system_settings" ? "ADB" : mode === "adb_and_gui" ? "ADB / GUI" : "GUI";
 
   return (
@@ -113,7 +113,8 @@ export default async function CaseDetailPage({
               已清理录屏、截帧和步骤音频。评判文字结果仍可查看。
             </p>
           ) : (
-            <CaseMedia audios={detail.audios} frames={detail.frames} video={detail.video} />
+            <CaseMedia audios={detail.audios} frames={detail.frames} video={detail.video}
+              modelFrames={evaluation?.backend === "vl" && Array.isArray(evaluation.images) ? evaluation.images : undefined} />
           )}
         </CardContent>
       </Card>

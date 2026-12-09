@@ -1,0 +1,116 @@
+import { Badge } from "@/components/ui/badge";
+import type { CloudSecperfEvidence } from "@/lib/secperf-cloud-types";
+
+const screenshotLabels = {
+  uploaded: "截图上传成功",
+  failed: "截图上传失败",
+  not_started: "未发起截图上传",
+  not_observed: "未见截图上传记录",
+} satisfies Record<CloudSecperfEvidence["screenshot_status"], string>;
+
+const requestLabels = {
+  sent_with_image: "业务报文已发出（带图）",
+  sent_without_image: "业务报文已发出（无图）",
+  sent_image_unverified: "业务报文已发出（图片关联待确认）",
+  not_observed: "未见业务报文发出",
+} satisfies Record<CloudSecperfEvidence["request_status"], string>;
+
+const executionLabels = {
+  succeeded: "云控执行成功",
+  failed: "云控执行失败",
+  started: "云控已开始执行（结果待确认）",
+  not_observed: "未见云控执行",
+} satisfies Record<CloudSecperfEvidence["execution_status"], string>;
+
+const sessionLabels = {
+  unavailable: "云会话不可用",
+  ambiguous: "云会话关联不唯一",
+  unconfirmed: "云会话 ID 未确认",
+} satisfies Record<Exclude<CloudSecperfEvidence["session_status"], "matched">, string>;
+
+const executionMatchLabels = {
+  trace: "设备跟踪链路",
+  session_id: "相同云会话 ID",
+  window: "当前语料窗口中的唯一回包与云控计划",
+} satisfies Record<NonNullable<CloudSecperfEvidence["execution_match"]>, string>;
+
+const timeFormat = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  fractionalSecondDigits: 3,
+  hourCycle: "h23",
+});
+
+export function SecPerfCloudStatus({ evidence }: { evidence: CloudSecperfEvidence }) {
+  const times = [
+    { label: "会话状态时间", timestamp: evidence.observed_at },
+    { label: "截图上传时间", timestamp: evidence.screenshot_at },
+    { label: "业务报文发送时间", timestamp: evidence.request_at },
+    { label: "云侧回包时间", timestamp: evidence.reply_at },
+    { label: "云控开始时间", timestamp: evidence.execution_started_at },
+    { label: "云控结束时间", timestamp: evidence.execution_finished_at },
+  ].filter((entry): entry is { label: string; timestamp: string } =>
+    typeof entry.timestamp === "string" && Number.isFinite(Date.parse(entry.timestamp)),
+  );
+  const fields = [
+    { label: "云会话 ID", value: evidence.client_session_id, wide: true },
+    { label: "截图上传原因", value: evidence.screenshot_reason },
+    { label: "截图文件 UUID", value: evidence.screenshot_file_uuid },
+    { label: "截图大小", value: evidence.screenshot_bytes != null ? `${evidence.screenshot_bytes} B` : null },
+    { label: "报文图片 UUID", value: evidence.request_file_uuid },
+    { label: "回包类型", value: evidence.reply_message_type },
+    { label: "回包任务 ID", value: evidence.reply_task_id },
+    { label: "云控计划", value: evidence.execution_plan },
+    { label: "云控动作", value: evidence.execution_actions?.join("、") },
+    { label: "云控关联依据", value: evidence.execution_match && executionMatchLabels[evidence.execution_match] },
+  ].filter(({ value }) => value);
+
+  return (
+    <div className="space-y-1.5" aria-label="SecPerf 云侧链路">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-xs font-medium text-muted-foreground">云侧链路</span>
+        {evidence.session_status !== "matched" && (
+          <Badge variant="secondary">{sessionLabels[evidence.session_status]}</Badge>
+        )}
+        <Badge variant={evidence.screenshot_status === "uploaded" ? "pass" : evidence.screenshot_status === "failed" ? "fail" : "secondary"}>
+          {screenshotLabels[evidence.screenshot_status]}
+        </Badge>
+        <Badge variant={evidence.request_status === "sent_with_image" ? "pass" : "secondary"}>
+          {requestLabels[evidence.request_status]}
+        </Badge>
+        <Badge variant={evidence.reply_status === "received" ? "pass" : "secondary"}>
+          {evidence.reply_status === "received" ? "已收到云侧业务回包" : "未见云侧业务回包"}
+        </Badge>
+        <Badge variant={evidence.execution_status === "succeeded" ? "pass" : evidence.execution_status === "failed" ? "fail" : "secondary"}>
+          {executionLabels[evidence.execution_status]}
+        </Badge>
+      </div>
+      {(fields.length > 0 || times.length > 0) && (
+        <details className="text-xs text-muted-foreground">
+          <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            查看日志证据{times.length > 0 && "（北京时间）"}
+          </summary>
+          <dl className="mt-2 grid gap-x-4 gap-y-2 rounded-md border bg-muted/30 p-2.5 sm:grid-cols-2">
+            {times.map(({ label, timestamp }) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd className="font-mono tabular-nums text-foreground"><time dateTime={timestamp}>{timeFormat.format(Date.parse(timestamp))}</time></dd>
+              </div>
+            ))}
+            {fields.map(({ label, value, wide }) => (
+              <div key={label} className={wide ? "sm:col-span-2" : undefined}>
+                <dt>{label}</dt>
+                <dd className="break-all font-mono text-foreground">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      )}
+    </div>
+  );
+}

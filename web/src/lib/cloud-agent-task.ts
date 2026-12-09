@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { AgentEvent, AgentTaskHistoryPage, AgentTaskStatus, AgentTaskSummary, AgentTaskView } from "./agent-task-types";
+import type { AgentCandidate, AgentCoverage, AgentEvent, AgentTaskHistoryPage, AgentTaskSelection, AgentTaskStatus, AgentTaskSummary, AgentTaskView } from "./agent-task-types";
+import type { CloudSecperfEvidence } from "./secperf-cloud-types";
 import { cloudMode } from "./cloud-mode";
 import { cancelJob, jobDir, listJobs, queueCloudAgentTask, readJob, type JobMeta } from "./jobs";
 
@@ -9,6 +10,7 @@ const maxSteps = 12;
 const maxAttempts = 4;
 const maxEvents = 2 + maxSteps * (2 + 2 * maxAttempts);
 const imageNamePattern = /^(?:initial|step-(?:0[1-9]|1[0-2])-attempt-0[1-4])\.png$/;
+const coverageImageNamePattern = /^(?:initial|restore)-[0-9]{2}-0[1-4]\.png$|^(?:before-[0-9]{2,3}|step-(?:0[1-9]|1[0-9]|2[0-4])-attempt-0[1-4])\.png$/;
 const statusByJob: Record<JobMeta["status"], AgentTaskStatus> = {
   queued: "queued", running: "running", passed: "succeeded",
   failed: "interrupted", error: "error", cancelled: "cancelled",
@@ -24,7 +26,8 @@ function eventText(value: unknown, max: number): value is string {
 }
 
 export function agentTaskImagePath(job: JobMeta, image: string): string | null {
-  if (job.taskType !== "agent-task" || !job.remote || !imageNamePattern.test(image)) return null;
+  if (job.taskType !== "agent-task" || !job.remote) return null;
+  if (!(job.agentTask?.selection ? coverageImageNamePattern : imageNamePattern).test(image)) return null;
   return path.join(jobDir(job.id), "attempts", String(job.remote.attempt), "agent-task", image);
 }
 
@@ -63,11 +66,120 @@ function parseEvent(value: unknown): AgentEvent | null {
   return null;
 }
 
-export function mergeAgentTaskEvents(previous: AgentEvent[], incoming: unknown): AgentEvent[] | null {
-  if (!Array.isArray(incoming) || incoming.length > maxEvents) return null;
+const coverageFields = ["discovered", "executed", "passed", "failed", "inconclusive", "skipped"] as const;
+const cloudStatuses = {
+  session_status: ["matched", "unavailable", "ambiguous", "unconfirmed"],
+  screenshot_status: ["uploaded", "failed", "not_started", "not_observed"],
+  request_status: ["sent_with_image", "sent_without_image", "sent_image_unverified", "not_observed"],
+  reply_status: ["received", "not_observed"],
+  execution_status: ["succeeded", "failed", "started", "not_observed"],
+} as const;
+const cloudTextFields = [
+  "client_session_id", "screenshot_reason", "screenshot_file_uuid", "request_file_uuid",
+  "reply_message_type", "reply_task_id", "execution_plan", "observed_at", "screenshot_at",
+  "request_at", "reply_at", "execution_started_at", "execution_finished_at",
+] as const;
+
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function parseCoverage(value: unknown): AgentCoverage | undefined {
+  const row = recordOf(value);
+  if (!row || !coverageFields.every((key) => integerInRange(row[key], 0, Number.MAX_SAFE_INTEGER))) return;
+  return Object.fromEntries(coverageFields.map((key) => [key, row[key]])) as AgentCoverage;
+}
+
+function parseCandidate(value: unknown): AgentCandidate | null {
+  const row = recordOf(value);
+  if (!row) return null;
+  const { target, action, utterance, expected, direction, blockedReason } = row;
+  if (!eventText(target, 120) || !eventText(utterance, 80) || !eventText(expected, 300)) return null;
+  if (action !== "click" && action !== "scroll") return null;
+  if (action === "scroll" && (typeof direction !== "string" || !["up", "down", "left", "right"].includes(direction))) return null;
+  return {
+    target, action, utterance, expected,
+    ...(typeof direction === "string" && direction ? { direction } : {}),
+    ...(eventText(blockedReason, 240) ? { blockedReason } : {}),
+  };
+}
+
+function parseCloudEvidence(value: unknown): CloudSecperfEvidence | undefined {
+  const row = recordOf(value);
+  if (!row) return;
+  const output: Record<string, unknown> = {};
+  for (const [key, allowed] of Object.entries(cloudStatuses)) {
+    const status = row[key];
+    if (typeof status !== "string" || !(allowed as readonly string[]).includes(status)) return;
+    output[key] = status;
+  }
+  for (const key of cloudTextFields) {
+    if (typeof row[key] === "string") output[key] = row[key].slice(0, 600);
+  }
+  if (integerInRange(row.screenshot_bytes, 0, Number.MAX_SAFE_INTEGER)) output.screenshot_bytes = row.screenshot_bytes;
+  if (typeof row.execution_match === "string" && ["trace", "session_id", "window"].includes(row.execution_match)) {
+    output.execution_match = row.execution_match;
+  }
+  if (Array.isArray(row.execution_actions)) {
+    output.execution_actions = row.execution_actions.filter((action): action is string => eventText(action, 240)).slice(0, 48);
+  }
+  return output as CloudSecperfEvidence;
+}
+
+function parseCoverageEvent(value: unknown): AgentEvent | null {
+  const row = recordOf(value);
+  if (!row) return null;
+  const { type, at, step, attempt, outcome, elapsedMs, utterance, expected, reason, target, page, phase } = row;
+  if (!eventText(at, 60) || !Number.isFinite(Date.parse(at))) return null;
+  if (elapsedMs !== undefined && !integerInRange(elapsedMs, 0, Number.MAX_SAFE_INTEGER)) return null;
+  const timing = { at, ...(typeof elapsedMs === "number" ? { elapsedMs } : {}) };
+  const rawImage = row.image;
+  const image = typeof rawImage === "string" && coverageImageNamePattern.test(rawImage) ? rawImage : undefined;
+  if (rawImage !== undefined && image === undefined) return null;
+  const coverage = parseCoverage(row.coverage);
+
+  if (type === "result") {
+    const result = parseEvent(value);
+    return result && (coverage ? { ...result, coverage } : result);
+  }
+  if (type === "entry" && (phase === "initial" || phase === "restore") && eventText(utterance, 80) &&
+      (outcome === undefined || outcome === "passed" || outcome === "failed")) {
+    return { type, ...timing, phase, utterance, outcome, image, ...(eventText(reason, 600) ? { reason } : {}) };
+  }
+  if (type === "discovery" && image && eventText(page, 120) && coverage &&
+      Array.isArray(row.candidates) && row.candidates.length <= 96) {
+    const candidates = row.candidates.map(parseCandidate);
+    if (!candidates.every((candidate): candidate is AgentCandidate => candidate !== null)) return null;
+    return { type, ...timing, image, page, candidates, coverage };
+  }
+  if (type === "screenshot" && image && (phase === "initial" || phase === "restore" || phase === "before")) {
+    return { type, ...timing, phase, image, ...(phase === "initial" ? { step: 0 } : {}) };
+  }
+  if (!integerInRange(step, 1, 24)) return null;
+  if (type === "step" && image && eventText(utterance, 80) && eventText(expected, 300) &&
+      eventText(target, 120) && eventText(page, 120)) {
+    return { type, ...timing, step, utterance, expected, target, page, image };
+  }
+  if (type === "dispatch") return { type, ...timing, step };
+  if (type === "secperf") {
+    const cloud = parseCloudEvidence(row.cloud);
+    if (cloud) return { type, ...timing, step, cloud };
+    return typeof row.error === "string" && row.error.trim() ? { type, ...timing, step, error: row.error.slice(0, 2000) } : null;
+  }
+  if (!integerInRange(attempt, 1, maxAttempts)) return null;
+  const expectedImage = "step-" + String(step).padStart(2, "0") + "-attempt-" + String(attempt).padStart(2, "0") + ".png";
+  if (image !== expectedImage) return null;
+  if (type === "screenshot") return { type, ...timing, step, attempt, image };
+  if (type === "verification" && (outcome === "passed" || outcome === "failed" || outcome === "inconclusive") &&
+      eventText(reason, 600)) return { type, ...timing, step, attempt, image, outcome, reason };
+  return null;
+}
+
+export function mergeAgentTaskEvents(previous: AgentEvent[], incoming: unknown, coverageTask = false): AgentEvent[] | null {
+  if (!Array.isArray(incoming) || incoming.length > (coverageTask ? 1024 : maxEvents)) return null;
   const next: AgentEvent[] = [];
   for (const [index, value] of incoming.entries()) {
-    const event = parseEvent(value);
+    const event = coverageTask ? parseCoverageEvent(value) : parseEvent(value);
     if (!event || (event.type === "result" && index !== incoming.length - 1)) return null;
     if (index < previous.length && JSON.stringify(previous[index]) !== JSON.stringify(event)) return null;
     next.push(event);
@@ -85,7 +197,7 @@ function toSummary(job: JobMeta): AgentTaskSummary | null {
   const status = statusByJob[job.status];
   const result = agentTaskResult(job.agentTask.events);
   return {
-    id: job.id, task: job.agentTask.task, status, startedAt: job.startedAt ?? job.createdAt,
+    id: job.id, task: job.agentTask.task, selection: job.agentTask.selection, status, startedAt: job.startedAt ?? job.createdAt,
     finishedAt: job.finishedAt,
     agentId: job.remote?.targetAgentId ?? job.remote?.agentId,
     reason: job.note || job.error || (result?.outcome === status ? result?.reason : undefined),
@@ -107,14 +219,14 @@ function findAgentTask(id: string): JobMeta | null {
   return job?.taskType === "agent-task" ? job : null;
 }
 
-export function startCloudAgentTask(task: string, agentId?: string): AgentTaskView {
+export function startCloudAgentTask(task: string, agentId?: string, selection?: AgentTaskSelection): AgentTaskView {
   if (!cloudMode()) throw new Error("任务式评测需要云端运行模式");
   if (!eventText(task, 1000)) throw new Error("请输入 1 到 1000 个字符的任务");
   const active = listJobs({ includeMetrics: false, includeAgentTasks: true }).find(
     (job) => job.taskType === "agent-task" && (job.status === "queued" || job.status === "running"),
   );
   if (active) throw new Error("已有任务式评测在运行，请先等待或停止该任务。");
-  return toView(queueCloudAgentTask(task, agentId))!;
+  return toView(queueCloudAgentTask(task, agentId, selection))!;
 }
 
 export function readCloudAgentTask(id?: string): AgentTaskView | null {

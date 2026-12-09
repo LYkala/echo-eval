@@ -11,10 +11,13 @@ from typing import Any, BinaryIO, Callable
 
 from echo_eval.config import load_config
 from echo_eval.device.adb import AdbClient, AdbError
+from echo_eval.device.launch_ads import foreground_package
 from echo_eval.judge.client import JudgeClientError, chat_vision
 from echo_eval.judge.gui_poll import encode_image
 from echo_eval.judge.model_config import ModelConfigError, load_vl_eval_config
 from echo_eval.judge.schema import parse_json_content
+from echo_eval.runner.agent_coverage import CoverageError, run_coverage
+from echo_eval.runner.agent_scope import configured_agent_apps, resolve_agent_scope
 
 
 MAX_STEPS = 12
@@ -207,7 +210,7 @@ def _ask_vision(config: dict[str, Any], prompt: str, context: dict[str, Any], im
     response = chat_vision(
         config,
         [{"role": "system", "content": prompt}, {"role": "user", "content": content}],
-        max_tokens=512,
+        max_tokens=4096 if prompt.startswith("[S50_COVERAGE_DISCOVER]") else 512,
         timeout_sec=timeout,
     )
     data = parse_json_content(response)
@@ -216,7 +219,7 @@ def _ask_vision(config: dict[str, Any], prompt: str, context: dict[str, Any], im
     return data
 
 
-def _print_event(event: Event, stream: BinaryIO) -> None:
+def _print_event(event: Event | list[str], stream: BinaryIO) -> None:
     stream.write(json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n")
     stream.flush()
 
@@ -227,24 +230,42 @@ def _execute(args: argparse.Namespace, emit: Emit) -> int:
         payload = json.loads(args.input_file.read_text(encoding="utf-8")) if args.input_file else json.load(sys.stdin.buffer)
         if not isinstance(payload, dict):
             raise AgentTaskError("任务输入须为 JSON 对象。")
-        task = _required_text(payload.get("task"), "用户任务", 2000)
         model_cfg = load_vl_eval_config()
         model_cfg["max_retries"] = min(1, int(model_cfg.get("max_retries") or 0))
         adb_cfg = load_config(args.config).adb
         adb = AdbClient(adb_cfg.resolved_serial, adb_cfg.adb_path)
         args.run_dir.mkdir(parents=True, exist_ok=True)
-        run_task(
-            task, args.run_dir, capture=lambda path: _capture_png(adb, path),
-            send_text=adb.send_sec_control_text,
-            ask=lambda prompt, context, images: _ask_vision(model_cfg, prompt, context, images), emit=emit,
-        )
+
+        def capture(path: Path) -> None:
+            _capture_png(adb, path)
+
+        def ask(prompt: str, context: dict[str, Any], images: list[Path]) -> dict[str, Any]:
+            return _ask_vision(model_cfg, prompt, context, images)
+
+        if "scope" in payload:
+            state = adb.device_state()
+            if not state or not state.ok:
+                if ":" not in adb.serial:
+                    raise AgentTaskError("S50 的 ADB 连接未就绪，请在环境检查中确认设备状态。")
+                adb.connect(timeout_sec=adb_cfg.connect_timeout_sec)
+            scope = resolve_agent_scope(adb, payload)
+            run_coverage(
+                scope.name, scope.entry_utterance, args.run_dir,
+                capture=capture, send_text=adb.send_sec_control_text, ask=ask, emit=emit,
+                in_scope=lambda: foreground_package(adb, timeout=3) == scope.package,
+                follow_subpages=payload.get("scope") != "home",
+                device_time=adb.device_system_time, read_secperf_log=adb.read_secperf_log,
+            )
+        else:
+            task = _required_text(payload.get("task"), "用户任务", 2000)
+            run_task(task, args.run_dir, capture=capture, send_text=adb.send_sec_control_text, ask=ask, emit=emit)
     except JudgeClientError:
         _event(
             emit, "result", outcome="error", elapsedMs=_elapsed_ms(started),
             reason="视觉模型请求失败。请检查系统配置中的模型地址、鉴权和模型服务状态。",
         )
         return 1
-    except (AdbError, AgentTaskError, ModelConfigError, OSError, ValueError) as exc:
+    except (AdbError, AgentTaskError, CoverageError, ModelConfigError, OSError, ValueError) as exc:
         _event(emit, "result", outcome="error", elapsedMs=_elapsed_ms(started), reason=str(exc))
         return 1
     return 0
@@ -252,11 +273,16 @@ def _execute(args: argparse.Namespace, emit: Emit) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-dir", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--run-dir", type=Path)
+    mode.add_argument("--list-apps", action="store_true")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--input-file", type=Path)
     parser.add_argument("--events-file", type=Path)
     args = parser.parse_args()
+    if args.list_apps:
+        _print_event(configured_agent_apps(), sys.stdout.buffer)
+        return 0
     if args.events_file is None:
         return _execute(args, lambda event: _print_event(event, sys.stdout.buffer))
     with args.events_file.open("ab") as stream:

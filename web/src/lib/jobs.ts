@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import { randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
-import type { AgentEvent } from "./agent-task-types";
+import type { AgentEvent, AgentTaskSelection } from "./agent-task-types";
 import { hasActiveAgentTask } from "./agent-tasks";
 import { agentOfflineSince, selectReadyCloudAgent } from "./agent-state";
 import { getCloudAgent } from "./cloud-agent-config";
@@ -15,6 +15,7 @@ import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
 import { pythonChildEnv } from "./python-env";
 import {
   materializeJobConfig,
+  readRunParamDefaults,
   sanitizeOverrides,
   type RunParamOverrides,
 } from "./run-params";
@@ -95,7 +96,7 @@ export type JobProgress = {
 export type JobMeta = {
   taskType?: "sec-control" | "dialogue-voice" | "agent-task";
   evaluationLabel?: EvaluationLabel;
-  agentTask?: { task: string; events: AgentEvent[] };
+  agentTask?: { task: string; selection?: AgentTaskSelection; events: AgentEvent[] };
   datasetSha256?: string;
   id: string;
   datasetId: string;
@@ -837,10 +838,10 @@ function newJobId(): string {
   return `job_${stamp}${cloudMode() ? `-${randomUUID().slice(0, 8)}` : ""}`;
 }
 
-export function queueCloudAgentTask(task: string, agentId?: string): JobMeta {
-  const targetAgentId = selectReadyCloudAgent(agentId, { agentTask: true });
+export function queueCloudAgentTask(task: string, agentId?: string, selection?: AgentTaskSelection): JobMeta {
+  const targetAgentId = selectReadyCloudAgent(agentId, { agentTask: true, agentTaskCoverage: Boolean(selection) });
   const job: JobMeta = {
-    id: newJobId(), taskType: "agent-task", agentTask: { task, events: [] },
+    id: newJobId(), taskType: "agent-task", agentTask: { task, selection, events: [] },
     datasetId: "", datasetName: "任务式评测", caseId: null, backend: "vl",
     status: "queued", createdAt: new Date().toISOString(), results: [],
     remote: { attempt: 1, targetAgentId }, note: "已加入队列，等待指定现场 Agent 领取",
@@ -1032,6 +1033,9 @@ export function createAndStartJob(opts: {
   const logPath = path.join(dir, "run.log");
   const params = sanitizeOverrides(opts.params);
   if (ds.kind === "dialogue-voice") params.dialogue_adb_wake ??= true;
+  else if (targetAgentId) {
+    params.judge_frame_change_threshold_pct ??= readRunParamDefaults().judge_frame_change_threshold_pct;
+  }
 
   const job: JobMeta = {
     id,

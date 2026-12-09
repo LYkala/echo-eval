@@ -3,6 +3,8 @@
 import { Badge } from "@/components/ui/badge";
 import { AudioLines, Timer, Waves } from "lucide-react";
 import { CaseActualPaths } from "@/components/case-execution-details";
+import { SecPerfCloudStatus } from "@/components/secperf-cloud-status";
+import type { CloudSecperfEvidence } from "@/lib/secperf-cloud-types";
 
 type AsrUtterance = {
   index?: number;
@@ -22,6 +24,7 @@ type LatencyUtterance = {
   start_at?: string;
   action_started_at?: string;
   error?: string;
+  cloud?: CloudSecperfEvidence | null;
 };
 
 type MosUtterance = {
@@ -223,6 +226,7 @@ export function CaseMetricsPanels({
                     {u.error ? <span className="break-all">{u.error}</span> : null}
                   </div>
                 ) : null}
+                {u.cloud && <div className="mt-2"><SecPerfCloudStatus evidence={u.cloud} /></div>}
                 {u.action_frame ? (
                   <div className="mt-0.5 text-xs text-muted-foreground">首变帧：{u.action_frame}</div>
                 ) : null}

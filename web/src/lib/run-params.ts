@@ -12,6 +12,7 @@ export type RunParamOverrides = {
   head_delay_sec?: number;
   tail_sec?: number;
   fps?: number;
+  judge_frame_change_threshold_pct?: number;
   max_retries?: number;
   step_settle_sec?: number;
   asr_enabled?: boolean;
@@ -41,6 +42,7 @@ export type RunParamDefaults = {
   head_delay_sec: number;
   tail_sec: number;
   fps: number;
+  judge_frame_change_threshold_pct: number;
   max_retries: number;
   step_settle_sec: number;
   asr_enabled: boolean;
@@ -70,6 +72,7 @@ const FALLBACK_DEFAULTS: RunParamDefaults = {
   head_delay_sec: 1,
   tail_sec: 0,
   fps: 1,
+  judge_frame_change_threshold_pct: 5,
   max_retries: 3,
   step_settle_sec: 1,
   asr_enabled: true,
@@ -127,6 +130,7 @@ export function readRunParamDefaults(): RunParamDefaults {
       head_delay_sec: Number(raw.head_delay_sec ?? FALLBACK_DEFAULTS.head_delay_sec),
       tail_sec: Number(raw.tail_sec ?? FALLBACK_DEFAULTS.tail_sec),
       fps: Number(raw.fps ?? FALLBACK_DEFAULTS.fps),
+      judge_frame_change_threshold_pct: raw.judge_frame_change_threshold_pct ?? FALLBACK_DEFAULTS.judge_frame_change_threshold_pct,
       max_retries: Math.max(1, Math.floor(Number(raw.max_retries ?? FALLBACK_DEFAULTS.max_retries))),
       step_settle_sec: Number(raw.step_settle_sec ?? FALLBACK_DEFAULTS.step_settle_sec),
       asr_enabled: raw.asr_enabled !== undefined ? Boolean(raw.asr_enabled) : FALLBACK_DEFAULTS.asr_enabled,
@@ -174,6 +178,10 @@ export function sanitizeOverrides(input: RunParamOverrides | null | undefined): 
   if (typeof input.dialogue_adb_wake === "boolean") out.dialogue_adb_wake = input.dialogue_adb_wake;
   const quiet = input.dialogue_reply_quiet_sec;
   if (typeof quiet === "number" && Number.isSafeInteger(quiet) && quiet >= 1) out.dialogue_reply_quiet_sec = quiet;
+  const threshold = input.judge_frame_change_threshold_pct;
+  if (typeof threshold === "number" && threshold >= 0 && threshold <= 100) {
+    out.judge_frame_change_threshold_pct = threshold;
+  }
   const numKeys = [
     "step_wait_sec",
     "head_delay_sec",

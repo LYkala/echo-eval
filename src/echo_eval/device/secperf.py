@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote_plus
 
+from echo_eval.device.secperf_cloud import SecPerfEvent, summarize_cloud
+
 
 _FIELD = re.compile(r"(?:^|\s)([A-Za-z]\w*)=(\[[^\]]*\]|\S+)")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -58,34 +60,8 @@ def _is_intent_start(fields: dict[str, str]) -> bool:
     return fields.get("stage") == "INTENT" and fields.get("event") == "START"
 
 
-def _has_cloud_reply(events: list[tuple[int, dict[str, str]]], action_ms: int) -> bool:
-    cloud = [fields for ms, fields in events if ms < action_ms and fields.get("stage") == "CLOUD"]
-    assignments = [
-        i for i, fields in enumerate(cloud)
-        if fields.get("event") == "TX_WRITTEN" and fields.get("messageType") == "TaskAssignment"
-    ]
-    if len(assignments) != 1:
-        return False
-    i = assignments[0]
-    session = cloud[i].get("clientSessionId")
-    screenshot = cloud[i].get("fileUUID")
-    if not session or session == "-" or not screenshot or screenshot == "-":
-        return False
-    uploaded = any(
-        fields.get("event") == "SCREENSHOT_UPLOAD_OK"
-        and fields.get("clientSessionId") == session and fields.get("fileUUID") == screenshot
-        for fields in cloud[:i]
-    )
-    replies = [
-        fields for fields in cloud[i + 1:]
-        if fields.get("event") == "RX_RECEIVED" and fields.get("messageType") == "UserOutput"
-        and fields.get("streamStatus") == "Completed"
-    ]
-    return uploaded and len(replies) == 1 and replies[0].get("clientSessionId") == session
-
-
 def _match_compact_step(
-    events: list[tuple[int, dict[str, str]]], intent_deadline: int, text: str,
+    events: list[SecPerfEvent], intent_deadline: int, text: str, later_events: tuple[SecPerfEvent, ...],
 ) -> tuple[dict[str, Any], list[tuple[int, str, str]]]:
     intent_indices = [
         i for i, (ms, fields) in enumerate(events)
@@ -113,6 +89,9 @@ def _match_compact_step(
         len(events),
     )
     following = events[intent_index + 1:next_intent]
+    cloud, cloud_plan = summarize_cloud(following, later_replies=(*events[next_intent:], *later_events))
+    if cloud:
+        result["cloud"] = cloud
     control_thread = intent.get("thread")
     local_events = [(ms, fields) for ms, fields in following if fields.get("thread") == control_thread]
     intent_end = next(
@@ -125,13 +104,11 @@ def _match_compact_step(
     resolved = local_events[intent_end][1]
     resolved_actions = {action.strip() for action in resolved.get("actions", "").strip("[]").split(",")}
     actions = _target_actions(local_events[intent_end + 1:])
-    cloud = next((action for action in actions if action[2].startswith("cloud_")), None)
-    verified_cloud = cloud if cloud and _has_cloud_reply(following, cloud[0]) else None
     # A single utterance can execute a local command and then use the cloud
     # for its remaining intent. Keep the log order of the accepted actions.
     return result, [
         action for action in actions
-        if action == verified_cloud or (
+        if action[2] == cloud_plan or (
             action[2].startswith(_LOCAL_PLANS)
             and resolved.get("matched") == "true" and action[1] in resolved_actions
         )
@@ -157,9 +134,14 @@ def summarize_secperf(
     compact_events: list[tuple[int, dict[str, str]]] = []
     for line in raw.splitlines():
         fields = dict(_FIELD.findall(line))
-        if not fields.get("epochMs", "").isdigit():
-            continue
-        epoch_ms = int(fields["epochMs"])
+        timestamp = fields.get("epochMs", "")
+        if timestamp.isdigit():
+            epoch_ms = int(timestamp)
+        else:
+            parsed = _read_time(fields.get("ts"))
+            if parsed is None:
+                continue
+            epoch_ms = _epoch_ms(parsed)
         if epoch_ms < floor:
             continue
         trace = fields.get("trace")
@@ -193,7 +175,8 @@ def summarize_secperf(
         if read_error:
             row.update(status="log_unavailable", error=read_error)
         elif input_at and start and start >= input_at:
-            stop_at = _epoch_ms(start) + int(1000 * max(window_sec, float(step.get("wait_sec") or 0))) + 1
+            reply_stop_at = _epoch_ms(start) + int(1000 * max(window_sec, float(step.get("wait_sec") or 0))) + 1
+            stop_at = reply_stop_at
             if next_input:
                 stop_at = min(stop_at, _epoch_ms(next_input))
             input_ms = _epoch_ms(input_at)
@@ -207,15 +190,22 @@ def summarize_secperf(
                 used_traces.add(trace)
                 # Cloud replies can arrive after the next utterance was sent.
                 # The trace, rather than the next input boundary, owns its actions.
-                actions = _target_actions(sorted(traces[trace], key=lambda item: item[0]))
+                trace_events = sorted(traces[trace], key=lambda item: item[0])
+                actions = _target_actions(trace_events)
                 row.update(trace=trace, status="no_action")
+                cloud, _ = summarize_cloud(trace_events, traced=True)
+                if cloud:
+                    row["cloud"] = cloud
             elif candidates:
                 row["status"] = "ambiguous_trace"
             elif compact_events:
                 first = bisect_left(compact_times, input_ms)
                 last = bisect_left(compact_times, stop_at)
+                reply_stop = bisect_left(compact_times, reply_stop_at)
                 bracket_end = _epoch_ms(start) + 1 if text_mode else stop_at
-                evidence, actions = _match_compact_step(compact_events[first:last], bracket_end, step["text"])
+                evidence, actions = _match_compact_step(
+                    compact_events[first:last], bracket_end, step["text"], tuple(compact_events[last:reply_stop]),
+                )
                 row.update(evidence)
 
             if actions:

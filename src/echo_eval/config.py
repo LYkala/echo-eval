@@ -182,6 +182,7 @@ class CaptureConfig:
     scrcpy_video_bit_rate: str = "8M"
     scrcpy_require_audio: bool = True
     scrcpy_extra_args: list[str] = field(default_factory=list)
+    judge_frame_change_threshold_pct: float = 5.0
 
     @property
     def remote_path(self) -> str:
@@ -429,7 +430,11 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         extra_args = [str(x).strip() for x in extra_raw if str(x).strip()]
     elif isinstance(extra_raw, str) and extra_raw.strip():
         extra_args = [extra_raw.strip()]
+    threshold_raw = cap_raw.get("judge_frame_change_threshold_pct")
     capture = CaptureConfig(
+        judge_frame_change_threshold_pct=_frame_change_threshold_pct(
+            CaptureConfig.judge_frame_change_threshold_pct if threshold_raw is None else threshold_raw
+        ),
         dialogue_case_video=dialogue_video_enabled(cap_raw.get("dialogue_case_video", True)),
         dialogue_reply_quiet_sec=dialogue_quiet_seconds(cap_raw.get("dialogue_reply_quiet_sec", 5)),
         duration_sec=int(cap_raw.get("duration_sec") or 15),
@@ -717,6 +722,7 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
         "head_delay_sec": float(c.run.head_delay_sec),
         "tail_sec": float(c.run.tail_sec),
         "fps": float(c.capture.fps),
+        "judge_frame_change_threshold_pct": c.capture.judge_frame_change_threshold_pct,
         "max_retries": int(c.precondition.max_retries),
         "step_settle_sec": float(c.precondition.step_settle_sec),
         "asr_enabled": bool(c.asr.enabled),
@@ -742,6 +748,13 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
     }
 
 
+def _frame_change_threshold_pct(value: Any) -> float:
+    threshold = float(value)
+    if not 0.0 <= threshold <= 100.0:
+        raise ValueError("capture.judge_frame_change_threshold_pct 须在 0–100 之间")
+    return threshold
+
+
 def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) -> AppConfig:
     """Mutate cfg from a flat dict of optional frontend/CLI overrides. Returns cfg."""
     if not overrides:
@@ -754,6 +767,10 @@ def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) ->
         cfg.run.tail_sec = max(0.0, float(overrides["tail_sec"]))
     if overrides.get("fps") is not None:
         cfg.capture.fps = max(0.0, float(overrides["fps"]))
+    if overrides.get("judge_frame_change_threshold_pct") is not None:
+        cfg.capture.judge_frame_change_threshold_pct = _frame_change_threshold_pct(
+            overrides["judge_frame_change_threshold_pct"]
+        )
     if overrides.get("max_retries") is not None:
         cfg.precondition.max_retries = max(1, int(overrides["max_retries"]))
     if overrides.get("step_settle_sec") is not None:
@@ -841,6 +858,7 @@ def export_config_dict(cfg: AppConfig) -> dict[str, Any]:
             "remote_filename": cfg.capture.remote_filename,
             "local_dir": cfg.capture.local_dir,
             "fps": cfg.capture.fps,
+            "judge_frame_change_threshold_pct": cfg.capture.judge_frame_change_threshold_pct,
             "ffmpeg_path": cfg.capture.ffmpeg_path,
             "backend": cfg.capture.backend,
             "dialogue_case_video": cfg.capture.dialogue_case_video,

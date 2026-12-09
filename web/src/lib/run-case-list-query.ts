@@ -19,22 +19,24 @@ export const categoryLabels = new Map([
   ["slow", "慢路径"],
 ]);
 
-export type CaseListQuery = Partial<Record<"result" | "category" | "page" | "pageSize", string | string[]>>;
+export type CaseListQuery = Partial<Record<"result" | "category" | "page" | "pageSize" | "q", string | string[]>>;
 
-type CaseListState = { result: string; category: string; pageSize: number; page?: number };
+type CaseListState = { result: string; category: string; pageSize: number; page?: number; q?: string };
 
 export function parseCaseListQuery(query: CaseListQuery) {
   const result = typeof query.result === "string" && resultLabels.has(query.result) ? query.result : "all";
   const category = typeof query.category === "string" && categoryLabels.has(query.category) ? query.category : "all";
   const pageSize = pageSizes.find((size) => String(size) === query.pageSize) ?? defaultPageSize;
   const pageNumber = typeof query.page === "string" && /^\d+$/.test(query.page) ? Number(query.page) : 1;
-  return { result, category, pageSize, page: Number.isSafeInteger(pageNumber) ? Math.max(1, pageNumber) : 1 };
+  const q = typeof query.q === "string" ? query.q.trim() : "";
+  return { result, category, pageSize, q, page: Number.isSafeInteger(pageNumber) ? Math.max(1, pageNumber) : 1 };
 }
 
-export function caseListSearch({ result, category, pageSize, page = 1 }: CaseListState) {
+export function caseListSearch({ result, category, pageSize, page = 1, q }: CaseListState) {
   const query = new URLSearchParams();
   if (result !== "all") query.set("result", result);
   if (category !== "all") query.set("category", category);
+  if (q) query.set("q", q);
   if (pageSize !== defaultPageSize) query.set("pageSize", String(pageSize));
   if (page > 1) query.set("page", String(page));
   const search = query.toString();
