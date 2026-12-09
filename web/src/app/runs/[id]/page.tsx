@@ -61,6 +61,7 @@ export default async function RunDetailPage({ params, searchParams }: {
   const resultById = new Map((job.results || []).map((r) => [r.case_id, r]));
   const progressById = new Map(progressCases.map((c) => [c.case_id, c]));
   const running = ["queued", "running"].includes(job.status);
+  const pidTimeout = job.taskType === "dialogue-voice" && job.progress?.phase === "pid_timeout";
   // Finished or cancelled (not demo): allow per-case rerun regardless of pass/fail.
   const canRerunJob = !job.demo && !running;
 
@@ -200,7 +201,13 @@ export default async function RunDetailPage({ params, searchParams }: {
       </div>}
 
       {job.remote && job.note ? <p role="status" className="text-sm text-muted-foreground">{job.note}</p> : null}
-      {!job.completed && job.error ? <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 [overflow-wrap:anywhere]">{job.error}</p> : null}
+      {pidTimeout ? (
+        <div role="alert" className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+          <p className="font-semibold">ADB 查询超时，批次采集已中断</p>
+          <p>{job.progress?.phase_label}</p>
+          <p>请检查 PC2 与 S50 的 ADB 连接。{running ? "正在收尾并保存已采集的结果。" : "恢复连接后，可重跑全部非成功用例，或只重跑未执行用例。"}</p>
+        </div>
+      ) : !job.completed && job.error ? <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 [overflow-wrap:anywhere]">{job.error}</p> : null}
 
       {cases.length ? (
         <Card id="case-results" className="scroll-mt-20 px-4 py-4 sm:px-5">

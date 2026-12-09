@@ -13,8 +13,8 @@ from echo_eval.runner import dialogue_voice
 from echo_eval.judge import dialogue_quality, model_settings
 
 
-@pytest.mark.parametrize("mode", ["adb", "voice"])
-def test_worker_wakes_once_before_two_questions(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode,timeouts", [("adb", 0), ("voice", 1), ("adb", 2)])
+def test_worker_wakes_once_before_two_questions(tmp_path, monkeypatch, mode, timeouts):
     from unittest.mock import MagicMock
 
     played = []
@@ -35,8 +35,15 @@ def test_worker_wakes_once_before_two_questions(tmp_path, monkeypatch, mode):
               "INSTRUMENTATION_RESULT: connected=true\nINSTRUMENTATION_RESULT: pid=23\nINSTRUMENTATION_CODE: -1"
     adb = stream.adb
     adb.serial = "test"
-    adb.shell.side_effect = lambda cmd, **kw: SimpleNamespace(
-        stdout="23" if cmd.startswith("pidof ") else receipt, stderr="", returncode=0)
+    attempts = []
+    def shell(cmd, **kw):
+        if cmd.startswith("pidof "):
+            attempts.append(kw["timeout"])
+            if len(attempts) <= timeouts:
+                raise dialogue_voice.AdbTimeoutError("pidof")
+            return SimpleNamespace(stdout="23", stderr="", returncode=0)
+        return SimpleNamespace(stdout=receipt, stderr="", returncode=0)
+    adb.shell.side_effect = shell
     monkeypatch.setattr(dialogue_voice.progress, "update_case", Mock())
     monkeypatch.setattr(dialogue_voice, "log_cursor", Mock(return_value=(0, None)))
     monkeypatch.setattr(dialogue_voice, "audio_file", Mock(return_value=wav))
@@ -55,6 +62,7 @@ def test_worker_wakes_once_before_two_questions(tmp_path, monkeypatch, mode):
         assert result["question_playback_completed"]
         wake = result["wake_event"]
     assert result["inherited_session"]
+    assert attempts == [5] * (timeouts + 1)
     stream.wait_voice_wake.assert_called_once()
     commands = [c.args[0] for c in adb.shell.call_args_list if "adbVoice wake" in c.args[0]]
     assert len(commands) == int(mode == "adb")
@@ -71,6 +79,61 @@ def test_direct_adb_wake_requires_new_admission():
     assert dialogue_voice.adb_dialogue_wake(stream, 7, set(), 23, result, Mock()) is None
     assert not result["adb_wake"]["ok"]
     assert "WAKE_ACCEPTED" in result["adb_wake"]["error"]
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_pid_failure_at_followup_controls_batch(tmp_path, monkeypatch, changed):
+    from unittest.mock import MagicMock
+    voice = dialogue_voice
+    wav = tmp_path / "stub.wav"
+    wav.write_bytes(b"test")
+    args = SimpleNamespace(output=tmp_path, excel=wav, no_quality=True, audio_dir=tmp_path, observe=1)
+    progress = tmp_path / "progress.json"
+    monkeypatch.setenv("ECHO_EVAL_PROGRESS_FILE", str(progress))
+    monkeypatch.setitem(sys.modules, "winsound", Mock())
+    rows = [SimpleNamespace(turn=n, input_text="问句", metadata={}) for n in (1, 2, 3)]
+    cases = [SimpleNamespace(case_id="12", rounds=rows), SimpleNamespace(case_id="38", rounds=rows[:1])]
+    monitor = MagicMock()
+    monitor.items = []
+    monitor.mark.return_value = 0
+    monitor.adb.serial = "test"
+    results = [voice.AdbTimeoutError("pidof") for _ in range(3)]
+    if changed:
+        results[-1] = SimpleNamespace(returncode=0, stdout="42", stderr="")
+    monitor.adb.shell.side_effect = results
+    monkeypatch.setattr(voice, "DialogueMonitor", lambda *_: nullcontext(monitor))
+    monkeypatch.setattr(voice, "connected_adb", lambda _: monitor.adb)
+    monkeypatch.setattr(voice, "load_batch", lambda _: cases)
+    monkeypatch.setattr(voice, "audio_file", lambda *_: wav)
+    monkeypatch.setattr(voice, "shell_bytes", lambda *a, **kw: "1000")
+    monkeypatch.setattr(voice, "wait_followup", lambda *a, **kw: "可追问")
+    monkeypatch.setattr(voice, "analyze_first_sound", Mock())
+    original = voice.capture_case
+    calls = []
+    def capture(args, case, index, directory, seen, strict, before_wake, **kw):
+        calls.append((case.case_id, kw.get("row", rows[0]).turn))
+        if not before_wake:
+            return original(args, case, index, directory, seen, strict, before_wake, **kw)
+        directory.mkdir(parents=True)
+        before_wake()
+        wake = dict(request_id=case.case_id, device_pid=23 if index == 1 else 42)
+        if index == 1:
+            kw["before_question"](wake)
+        return dict(outcome="reply_unconfirmed", note="未匹配到正文", turn=1,
+                    question_playback_completed=True, wake_event=wake)
+    monkeypatch.setattr(voice, "capture_case", capture)
+    voice.run(args)
+    assert calls == [("12", 1), ("12", 2)] + ([("38", 1)] if changed else [])
+    assert [c.kwargs["timeout"] for c in monitor.adb.shell.call_args_list] == [5, 5, 5]
+    state = json.loads(progress.read_bytes())
+    summary = json.loads(next(tmp_path.glob("voice-*/summary.json")).read_bytes())
+    if changed:
+        assert not summary["stop_reason"] and summary["results"][0]["outcome"] == "pid_changed"
+        monitor.wait_ready.assert_not_called()
+    else:
+        assert state["phase"] == "pid_timeout" and "用例 12 第 2 轮" in state["phase_label"]
+        assert "连续 3 次超时" in summary["stop_reason"]
+        assert summary["remaining_case_ids"] == ["38"]
 
 
 def test_rerun_scope_uses_original_voice_manifest(tmp_path):

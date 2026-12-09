@@ -20,7 +20,7 @@ from echo_eval.cases.voice_assets import audio_file, validate_assets
 from echo_eval.config import load_config, REPO_ROOT
 from echo_eval.runner import progress
 from echo_eval.stimulus.wake_audio import available_wake_audio, select_wake_audio
-from echo_eval.device.adb import AdbClient, AdbError
+from echo_eval.device.adb import AdbClient, AdbError, AdbTimeoutError
 from echo_eval.device.logs import COMPONENT, changed_log_lines, log_cursor, receipt_fields, shell_bytes, write_json
 from echo_eval.judge.dialogue_wer import normalized, word_error
 from echo_eval.judge.voice_first_sound import analyze as analyze_first_sound
@@ -35,6 +35,31 @@ WAKE_FORMS = ("小翼管家", "小艺管家", "小管家")
 CONFIRMED_WAKE_TRANSCRIPTS = ("小鸡我到家",)
 
 
+class PidQueryTimeout(RuntimeError):
+    pass
+
+
+class AssistantPidChanged(RuntimeError):
+    pass
+
+
+def assistant_pids(adb):
+    for attempt in range(1, 4):
+        try:
+            current = adb.shell("pidof " + ASSISTANT_PACKAGE, check=False, timeout=5)
+            break
+        except (AdbTimeoutError, subprocess.TimeoutExpired) as exc:
+            if attempt == 3:
+                raise PidQueryTimeout("查询语音助手进程 pidof 连续 3 次超时，每次 5 秒") from exc
+            print(f"pidof 查询超时，开始第 {attempt}/2 次重试", flush=True)
+    pids = (current.stdout or "").split()
+    if current.returncode == 1 and not pids and not (current.stderr or "").strip():
+        return []
+    if current.returncode or not pids or not all(p.isdigit() for p in pids):
+        raise AdbError(f"pidof 查询失败：{current.stderr or current.stdout or current.returncode}")
+    return pids
+
+
 def wake_service_pid(adb):
     dump = shell_bytes(adb, "dumpsys activity services " + WAKE_SERVICE, timeout=5)
     for block in re.split(r"(?m)^[ \t]*\* (?=(?:\w+ )*ServiceRecord\{)", dump):
@@ -44,8 +69,7 @@ def wake_service_pid(adb):
             continue
         process = re.search(r"(?m)^\s*app=ProcessRecord\{\S+\s+([1-9]\d*):" + re.escape(ASSISTANT_PACKAGE) + r"/", block)
         if process:
-            current = adb.shell("pidof " + ASSISTANT_PACKAGE, check=False, timeout=5)
-            if current.returncode == 0 and process[1] in (current.stdout or "").split():
+            if process[1] in assistant_pids(adb):
                 return int(process[1])
     return None
 
@@ -134,6 +158,8 @@ def recover_handover(monitor, start, previous):
                 if proof["status"] != "未确认重启就绪" or remaining <= 0:
                     return proof
                 monitor.condition.wait(remaining)
+    except PidQueryTimeout:
+        raise
     except (OSError, RuntimeError) as exc:
         return dict(proof, status="服务恢复失败", error=str(exc))
 
@@ -902,9 +928,12 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                 service = ensure_wake_service(adb)
             else:
                 pid = inherited_wake.get("device_pid")
-                current = adb.shell("pidof " + ASSISTANT_PACKAGE, check=False, timeout=2)
-                if not pid or current.returncode or str(pid) not in (current.stdout or "").split():
-                    raise WakeBoundaryError("追问前原唤醒服务进程已变化")
+                if not pid:
+                    raise WakeBoundaryError("追问前缺少原会话 PID")
+                current = assistant_pids(adb)
+                if str(pid) not in current:
+                    new_pid = "、".join(current) or "进程已退出"
+                    raise AssistantPidChanged(f"语音助手 PID 已变化（{pid} → {new_pid}），结束当前用例")
                 service = dict(pid=pid, already_running=True)
         except (OSError, AdbError) as exc:
             raise AdbError(f"S50 唤醒服务预检失败：{exc}") from exc
@@ -1085,6 +1114,10 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                     result["session_close"] = close_session(adb, service["pid"], stream.items[question_start:], wake)
                     action("会话收尾：" + result["session_close"]["status"])
             stream.check_live()
+    except PidQueryTimeout as exc:
+        result.update(outcome="pid_timeout", error=f"用例 {case.case_id} 第 {row.turn} 轮：{exc}")
+    except AssistantPidChanged as exc:
+        result.update(outcome="pid_changed", error=str(exc))
     except WakeBoundaryError as exc:
         result.update(outcome="boundary_unconfirmed", error=str(exc))
     except KeyboardInterrupt:
@@ -1135,7 +1168,7 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
         result["execution_outcome"] = result["outcome"]
         review_case_scores(directory,[result],adb,single=True)
     ok = result["outcome"] == "reply_output_logged"
-    if result["outcome"] == "boundary_unconfirmed":
+    if result["outcome"] in ("boundary_unconfirmed", "pid_changed", "pid_timeout"):
         write_json(directory / "evaluation.json", dict(passed=None, executed=False, mode="dialogue_voice", **result))
         return result
     write_json(directory / "evaluation.json", dict(passed=ok, mode="dialogue_voice", **result))
@@ -2068,7 +2101,7 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
         if result["outcome"] == "boundary_unconfirmed" and not j:
             return result
         rounds.append(result)
-        if result["outcome"] == "boundary_unconfirmed":
+        if result["outcome"] in ("boundary_unconfirmed", "pid_changed", "pid_timeout"):
             previous_failure = result.get("error") or "追问前未确认原会话仍可追问"
             break
         if j + 1 < len(case.rounds):
@@ -2126,7 +2159,11 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
     if reason and reason != previous_failure:
         details.append(reason)
     execution_outcome = outcome
-    review_case_scores(directory, rounds, monitor.adb, monitor.items[first_mark:] if first_mark is not None else ())
+    preflight_failure = rounds[-1]["outcome"] in ("pid_changed", "pid_timeout")
+    # The interrupted round has no stimulus. Only review the earlier questions.
+    review_rounds = rounds[:-1] if preflight_failure else rounds
+    if review_rounds:
+        review_case_scores(directory, review_rounds, monitor.adb, monitor.items[first_mark:] if first_mark is not None else ())
     if any(r.get("attribution") for r in rounds):
         failed = next((r for r in rounds if r["outcome"] != "reply_output_logged"), None)
         if execution_outcome not in ("capture_error","interrupted","boundary_unconfirmed"):
@@ -2135,6 +2172,10 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
             details.remove(reason)
         if failed:
             details.append(failed.get("error") or failed.get("note") or failed["outcome"])
+    # A later preflight failure takes precedence over earlier ASR/TTS scoring failures.
+    if preflight_failure:
+        execution_outcome = outcome = rounds[-1]["outcome"]
+        details = [rounds[-1]["error"]]
     record = snapshot(outcome, "；".join(details))
     if device_end:
         record["device_session_stop"] = device_end
@@ -2145,6 +2186,10 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
 
 def stop_reason(result, *, monitors_readiness=False):
     outcome = result.get("execution_outcome", result["outcome"])
+    if outcome == "pid_timeout":
+        return result["error"]
+    if outcome == "pid_changed":
+        return ""
     close = result.get("session_close")
     if close and not close["ok"]:
         return close["status"]
@@ -2274,6 +2319,7 @@ def run(args):
     seen_wakes = set()
     records = []
     stopped = ""
+    pid_timeout = False
     timeout = getattr(args, "ready_timeout", 90)
     if type(timeout) is not int or timeout <= 0:
         raise ValueError("就绪等待时长须为正整数，单位为秒")
@@ -2313,13 +2359,16 @@ def run(args):
                 try:
                     end = monitor.mark()
                 except (OSError, RuntimeError) as exc:
-                    if records:
+                    if records and "wake_handover" in records[-1]:
                         records[-1]["wake_handover"]["status"] = "就绪复核失败"
                     raise WakeBoundaryError(f"无法复核设备状态，未播放唤醒词：{exc}") from exc
-                if records:
+                if records and records[-1]["outcome"] != "pid_changed":
                     previous = records[-1]
                     events = monitor.items[previous_start:end]
                     handover = previous["wake_handover"]
+                    if handover.get("process_replaced"):
+                        previous_start = end
+                        return
                     if "recovery_index" in handover:
                         proof = restart_proof(monitor.items[handover["recovery_index"]:end], handover["device_pid"])
                     else:
@@ -2339,13 +2388,19 @@ def run(args):
 
             for i, case in enumerate(cases, 1):
                 progress.wait_if_paused()
-                if records:
+                # A replaced process cannot emit the old session's finish signals.
+                # The next case preflights the new service and requires a fresh wake.
+                if records and records[-1]["outcome"] != "pid_changed":
                     previous = records[-1]
                     label = f"上一条录音已结束，等待 S50 恢复待唤醒（上限 {timeout} 秒）"
                     progress.set_batch_phase(phase="waiting_ready", phase_label=label)
                     print(label, flush=True)
                     wait_start = time.monotonic()
                     proof = monitor.wait_ready(previous_start, previous.get("wake_event"), timeout)
+                    old_pid = (previous.get("wake_event") or {}).get("device_pid")
+                    if proof["status"] not in allowed and old_pid and str(old_pid) not in assistant_pids(monitor.adb):
+                        proof = dict(status="已就绪", process_replaced=True, device_pid=old_pid)
+                        print("原语音助手进程已退出，下一用例重新检查服务并唤醒", flush=True)
                     if (getattr(args, "recover_ready_timeout", False) and previous.get("wake_event")
                             and proof["status"] == "未见完整就绪信号"):
                         proof = recover_handover(monitor, previous_start, previous)
@@ -2373,6 +2428,7 @@ def run(args):
                 records[i - 1:i] = [result]
                 # For a missed utterance, the batch monitor handles readiness after recording.
                 stopped = stop_reason(result, monitors_readiness=monitor is not None)
+                pid_timeout = result["outcome"] == "pid_timeout"
                 if (mixed and i < len(cases) and result.get("session_close")
                         and not result["session_close"]["ok"] and result.get("wake_event")
                         and result["outcome"] not in ("capture_error", "interrupted")):
@@ -2392,6 +2448,9 @@ def run(args):
                     quality.checkpoint(i)
                 if stopped:
                     break
+    except PidQueryTimeout as exc:
+        pid_timeout = True
+        stopped = f"用例 {case.case_id} 开始前：{exc}"
     except KeyboardInterrupt:
         stopped = "操作员中止批次"
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -2406,8 +2465,11 @@ def run(args):
         finally:
             if quality:
                 quality.checkpoint(len(records), closed=True)
+    if pid_timeout:
+        progress.set_batch_phase(phase="pid_timeout", phase_label=stopped)
     if quality and getattr(args, "wait_for_quality", False):
-        progress.set_batch_phase(phase="judging", phase_label="采集结束，等待剩余主对话评分")
+        if not pid_timeout:
+            progress.set_batch_phase(phase="judging", phase_label="采集结束，等待剩余主对话评分")
         code = quality.process.wait()
         report = quality.out / "summary.json"
         if code not in (0, 1) or not report.is_file() or json.loads(report.read_bytes()).get("state") != "completed":
@@ -2415,7 +2477,8 @@ def run(args):
     if stopped:
         print(f"批次停止：{stopped}；未执行 {len(cases)-len(records)} 条", flush=True)
         save_summary(batch, cases, records, stopped)
-        progress.set_batch_phase(phase="finished", phase_label=stopped)
+        if not pid_timeout:
+            progress.set_batch_phase(phase="finished", phase_label=stopped)
     else:
         progress.finish_batch()
     write_results_csv(batch, cases, records, stopped)

@@ -250,8 +250,10 @@ export async function POST(req: Request) {
     if (Array.isArray(body.results)) mergeResults(job, body.results);
     if (typeof body.error === "string") job.error = body.error.slice(0, 8000);
     const stopped = body.stopped === true || job.remote?.command === "stop";
+    const pidTimeout = job.taskType === "dialogue-voice" && job.progress?.phase === "pid_timeout";
+    if (pidTimeout && !stopped) job.error = job.progress!.phase_label;
     job.status = stopped ? "cancelled"
-      : job.errors || (body.exitCode !== 0 && body.exitCode !== 1) ? "error"
+      : pidTimeout || job.errors || (body.exitCode !== 0 && body.exitCode !== 1) ? "error"
       : job.failed || body.exitCode === 1 ? "failed" : "passed";
     if (job.status === "error" && !job.error && job.progress?.phase !== "finished") {
       job.error = `现场执行中断（退出码 ${body.exitCode ?? "未知"}），可在现场日志查看详情。`;
