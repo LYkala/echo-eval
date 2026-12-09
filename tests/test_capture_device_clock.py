@@ -17,12 +17,13 @@ def test_judge_frame_anchors_use_device_action_and_utterance_offsets():
         "steps": [
             {"latency_start_offset_sec": 2.8, "latency": {"action_started_at": "2026-12-09T08:00:01.2+08:00"}},
             {"play_end_offset_sec": 3.1},
+            {"latency_start_offset_sec": 5, "broadcast_return_offset_sec": 5.1},
             {"play_end_offset_sec": 30},
             {"play_end_offset_sec": None},
         ],
     }
 
-    assert excel_runner._judge_frame_anchors(timeline, 1, 8) == (2, 4, 7)
+    assert excel_runner._judge_frame_anchors(timeline, 1, 8) == (2, 4, 6, 7)
 
 
 def test_same_second_capture_retry_does_not_inherit_old_timing(tmp_path, monkeypatch):
@@ -140,7 +141,7 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     assert second["after"]["screen_brightness"]["value"] == 128
 
 
-def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monkeypatch):
+def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkeypatch):
     config_path = tmp_path / "device.yaml"
     config_path.write_text("adb:\n  host: test-device\nrun:\n  use_text_interface: true\n", encoding="utf-8")
     cfg = load_config(config_path)
@@ -159,8 +160,8 @@ def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monk
     adb.device_state.return_value = SimpleNamespace(ok=True)
     adb.read_secperf_log.return_value = "\n".join([
         "epochMs=1577836800600 trace=first stage=ASR event=ENTRY requestId=adb-asr-one text=滑动到播客",
-        "epochMs=1577836800800 trace=first stage=CONTROL event=START plan=turn_one",
-        "epochMs=1577836801050 trace=first stage=ACTION event=START action=gui_scroll",
+        "epochMs=1577836800650 trace=first stage=CONTROL event=START plan=turn_one",
+        "epochMs=1577836800700 trace=first stage=ACTION event=START action=gui_scroll",
         "epochMs=1577836803050 trace=second stage=ASR event=ENTRY requestId=adb-asr-two text=返回",
         "epochMs=1577836803200 trace=second stage=CONTROL event=START plan=turn_two",
         "epochMs=1577836803525 trace=second stage=ACTION event=START action=sys_back",
@@ -208,7 +209,11 @@ def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monk
     timeline = json.loads((capture.run_dir / "timeline.json").read_text(encoding="utf-8"))
     assert timeline["input_mode"] == "text"
     assert timeline["wake"] is None
-    assert timeline["steps"][0]["latency_started_at"] == "2020-01-01T00:00:00.750000+00:00"
+    step = timeline["steps"][0]
+    assert step["broadcast_started_at"] == step["latency_started_at"] == "2020-01-01T00:00:00.250000+00:00"
+    assert step["broadcast_returned_at"] == "2020-01-01T00:00:00.750000+00:00"
+    assert step["broadcast_start_offset_sec"] == step["latency_start_offset_sec"] == 0.25
+    assert step["broadcast_return_offset_sec"] == 0.75
     assert timeline["recording_stop"]["requested"] is True
     assert capture.tts_meta == []
 
@@ -217,11 +222,12 @@ def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monk
     assert excel_runner.judge_one_capture(capture, cfg).passed is True
     assert judge.call_args.kwargs["case_context"]["input_mode"] == "text"
     summary = json.loads((capture.run_dir / "latency_summary.json").read_text(encoding="utf-8"))
-    assert summary["start_event"] == "text_broadcast_return"
+    assert summary["start_event"] == "text_broadcast_start"
     assert summary["mode"] == "secperf"
-    assert [row["latency_sec"] for row in summary["utterances"]] == [0.3, 0.4]
+    assert [row["latency_sec"] for row in summary["utterances"]] == [0.45, 0.525]
     assert [row["actual_path"] for row in summary["utterances"]] == ["fast", "fast"]
-    assert summary["utterances"][0]["action_started_at"] == "2020-01-01T00:00:01.050000+00:00"
+    assert summary["utterances"][0]["action_started_at"] == "2020-01-01T00:00:00.700000+00:00"
+    assert "调用接口前读取 S50 时间" in (capture.run_dir / "report.md").read_text(encoding="utf-8")
     adb.read_secperf_log.assert_called_once()
     assert not (capture.run_dir / "asr_summary.json").exists()
 

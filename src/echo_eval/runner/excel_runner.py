@@ -233,11 +233,10 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
 
     lat = payload.get("latency") or {}
     if lat:
-        latency_heading = (
-            "## 文字指令时延（接口返回后读取 S50 时间 → 目标动作开始）"
-            if lat.get("start_event") == "text_broadcast_return"
-            else "## 端到端时延（播放结束后读取 S50 时间 → 目标动作开始）"
-        )
+        latency_heading = {
+            "text_broadcast_start": "## 文字指令时延（调用接口前读取 S50 时间 → 目标动作开始）",
+            "text_broadcast_return": "## 文字指令时延（接口返回后读取 S50 时间 → 目标动作开始）",
+        }.get(lat.get("start_event"), "## 端到端时延（播放结束后读取 S50 时间 → 目标动作开始）")
         lines.extend(
             [
                 "",
@@ -858,8 +857,10 @@ def _capture_one_case(
                 timing = {
                     "broadcast_started_at": started_at,
                     "broadcast_start_offset_sec": start_offset,
-                    "latency_started_at": ended_at,
-                    "latency_start_offset_sec": end_offset,
+                    "broadcast_returned_at": ended_at,
+                    "broadcast_return_offset_sec": end_offset,
+                    "latency_started_at": started_at,
+                    "latency_start_offset_sec": start_offset,
                 }
             else:
                 timing = {
@@ -1131,7 +1132,7 @@ def _capture_one_case(
                 step["mos_record"] = rec
                 continue
             try:
-                start = float(step.get("latency_start_offset_sec", step.get("play_end_offset_sec")) or 0.0)
+                start = float(_post_input_offset(step) or 0.0)
                 extract_wav_segment(
                     local_video,
                     mos_wav,
@@ -1255,6 +1256,10 @@ def _capture_one_case(
     )
 
 
+def _post_input_offset(step: dict[str, Any]) -> float | None:
+    return step.get("broadcast_return_offset_sec", step.get("latency_start_offset_sec", step.get("play_end_offset_sec")))
+
+
 def _judge_frame_anchors(timeline: dict[str, Any], fps: float, frame_count: int) -> tuple[int, ...]:
     reference = None
     try:
@@ -1263,7 +1268,7 @@ def _judge_frame_anchors(timeline: dict[str, Any], fps: float, frame_count: int)
         pass
     anchors = set()
     for step in timeline.get("steps", []):
-        offset = step.get("latency_start_offset_sec", step.get("play_end_offset_sec"))
+        offset = _post_input_offset(step)
         action = (step.get("latency") or {}).get("action_started_at")
         if reference is not None and isinstance(action, str):
             try:

@@ -27,11 +27,13 @@ def operation(ms, trace, plan, action):
 
 
 def text_step(index, text, before, after):
+    start = (BASE + timedelta(milliseconds=before)).isoformat()
     return {
         "index": index,
         "text": text,
-        "broadcast_started_at": (BASE + timedelta(milliseconds=before)).isoformat(),
-        "latency_started_at": (BASE + timedelta(milliseconds=after)).isoformat(),
+        "broadcast_started_at": start,
+        "broadcast_returned_at": (BASE + timedelta(milliseconds=after)).isoformat(),
+        "latency_started_at": start,
     }
 
 
@@ -50,9 +52,9 @@ def test_same_utterance_uses_its_own_trace_and_ignores_preparation_screenshot():
     rows = summary["utterances"]
     assert [row["trace"] for row in rows] == ["cloud", "local"]
     assert [row["actual_path"] for row in rows] == ["slow", "fast"]
-    assert [row["latency_sec"] for row in rows] == [8.95, 0.05]
+    assert [row["latency_sec"] for row in rows] == [9.1, 0.2]
     assert rows[0]["action_started_at"] == "2026-12-02T06:00:09.600000+00:00"
-    assert summary["mean_sec"] == 4.5
+    assert summary["mean_sec"] == 4.65
 
     types_only = summarize_secperf(raw, steps, text_mode=True, enabled=False, window_sec=12)
     assert [row["actual_path"] for row in types_only["utterances"]] == ["slow", "fast"]
@@ -134,15 +136,32 @@ def test_compact_text_log_matches_fast_and_cloud_actions_when_trace_is_absent():
     summary = summarize_secperf(raw, steps, text_mode=True, enabled=True, window_sec=8)
 
     fast, slow = summary["utterances"]
-    assert fast["status"] == "action_before_start"
+    assert summary["start_event"] == "text_broadcast_start"
+    assert fast["start_event"] == "text_broadcast_start"
+    assert fast["status"] == "measured"
+    assert fast["start_at"] == "2026-12-02T06:00:00.100000+00:00"
     assert fast["action_started_at"] == "2026-12-02T06:00:00.172000+00:00"
-    assert fast["latency_sec"] == -0.068
+    assert fast["latency_sec"] == 0.072
     assert slow["status"] == "measured"
     assert slow["action_started_at"] == "2026-12-02T06:00:01.720000+00:00"
-    assert slow["latency_sec"] == 0.58
+    assert slow["latency_sec"] == 0.72
     assert [fast["actual_path"], slow["actual_path"]] == ["fast", "slow"]
     assert [fast["match_source"], slow["match_source"]] == ["intent_window", "intent_window"]
     assert slow["intent_started_at"] == "2026-12-02T06:00:01.050000+00:00"
+
+
+def test_reprocessing_legacy_text_timeline_preserves_broadcast_bracket():
+    step = text_step(1, "调高音量", 100, 240)
+    step["latency_started_at"] = step.pop("broadcast_returned_at")
+    raw = "\n".join([
+        *compact_intent(150, 4, "[sys_volume_up]"),
+        *compact_operation(172, "plan_is_123_1", "sys_volume_up"),
+    ])
+
+    summary = summarize_secperf(raw, [step], text_mode=True, enabled=True, window_sec=8)
+
+    assert summary["utterances"][0]["latency_sec"] == 0.072
+    assert summary["utterances"][0]["status"] == "measured"
 
 
 def test_compact_log_does_not_use_an_ambiguous_intent_or_an_unrelated_cloud_reply():

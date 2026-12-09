@@ -13,7 +13,7 @@ ASR 默认 `capture_mode: offline`：录屏结束后按同样时间轴从 `captu
 
 ## P2 端到端时延（SecPerf）
 
-语音播放结束或 ADB 文字广播返回后，立即通过 `adb shell date +%s.%N` 读取 S50 系统时间作为时延起点。用例结束后读取 `files/secperf/secperf.log`，按语料文本和下发时间找到 `ASR ENTRY`，再按 `trace` 取首个目标动作的 `ACTION START.epochMs`。
+文字模式在调用 ADB 文字接口前，通过 `adb shell date +%s.%N` 读取 S50 系统时间作为时延起点。语音模式在播放结束后立即读取。用例结束后读取 `files/secperf/secperf.log`，按语料文本和下发时间找到 `ASR ENTRY`，再按 `trace` 取首个目标动作的 `ACTION START.epochMs`。
 
 日志未提供 `trace` 时，用设备时间和语料长度核对唯一的 `INTENT START`。文字模式在 ADB 下发前后采样的区间内查找，语音模式在本句播放和观察区间内查找。快路径核对本地意图和执行计划，慢路径核对同一云会话的截图上传、任务下发与回传。云端解析的准备截图从目标动作中排除。两个时间统一为 UTC 后相减，详情和导出以北京时间展示。
 

@@ -149,7 +149,7 @@ def summarize_secperf(
 ) -> dict[str, Any]:
     """Set step latency evidence and return the case summary, with UTC instants."""
     before_key = "broadcast_started_at" if text_mode else "play_started_at"
-    start_key = "latency_started_at" if text_mode else "play_ended_at"
+    start_event = "text_broadcast_start" if text_mode else "voice_playback_end"
     inputs = [_read_time(step.get(before_key)) for step in steps]
     floor = _epoch_ms(first) if (first := next((value for value in inputs if value), None)) else 0
     traces: dict[str, list[tuple[int, dict[str, str]]]] = defaultdict(list)
@@ -180,11 +180,19 @@ def summarize_secperf(
     measured = []
     used_traces = set()
     for i, step in enumerate(steps):
-        input_at, start = inputs[i], _read_time(step.get(start_key))
+        input_at = inputs[i]
+        if text_mode:
+            start = input_at
+            # Keep the end of the broadcast as the log-correlation bracket and
+            # observation-window origin. Older timelines stored it as the start.
+            observation_start = _read_time(step.get("broadcast_returned_at") or step.get("latency_started_at"))
+        else:
+            start = observation_start = _read_time(step.get("play_ended_at"))
         next_input = inputs[i + 1] if i + 1 < len(inputs) else None
         row: dict[str, Any] = {
             "mode": "secperf",
             "status": "no_trace",
+            "start_event": start_event,
             "start_at": start.isoformat() if start else None,
             "action_started_at": None,
             "latency_sec": None,
@@ -192,8 +200,9 @@ def summarize_secperf(
         }
         if read_error:
             row.update(status="log_unavailable", error=read_error)
-        elif input_at and start and start >= input_at:
-            stop_at = _epoch_ms(start) + int(1000 * max(window_sec, float(step.get("wait_sec") or 0))) + 1
+        elif input_at and start and observation_start and observation_start >= input_at:
+            observation_ms = _epoch_ms(observation_start)
+            stop_at = observation_ms + int(1000 * max(window_sec, float(step.get("wait_sec") or 0))) + 1
             if next_input:
                 stop_at = min(stop_at, _epoch_ms(next_input))
             input_ms = _epoch_ms(input_at)
@@ -214,7 +223,7 @@ def summarize_secperf(
             elif compact_events:
                 first = bisect_left(compact_times, input_ms)
                 last = bisect_left(compact_times, stop_at)
-                bracket_end = _epoch_ms(start) + 1 if text_mode else stop_at
+                bracket_end = observation_ms + 1 if text_mode else stop_at
                 evidence, actions = _match_compact_step(compact_events[first:last], bracket_end, step["text"])
                 row.update(evidence)
 
@@ -241,7 +250,7 @@ def summarize_secperf(
     return {
         "enabled": enabled,
         "mode": "secperf",
-        "start_event": "text_broadcast_return" if text_mode else "voice_playback_end",
+        "start_event": start_event,
         "total": len(utterances),
         "measured": len(measured),
         "no_action": sum(row["status"] == "no_action" for row in utterances),

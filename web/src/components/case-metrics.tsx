@@ -109,6 +109,11 @@ export function CaseMetricsPanels({
   const showAsr = asr && (asr.enabled !== false || (asr.total ?? 0) > 0);
   const showLat = latency && (latency.enabled !== false || (latency.total ?? 0) > 0);
   const fromSecperf = latency?.mode === "secperf";
+  const startsBeforeBroadcast = latency?.start_event === "text_broadcast_start";
+  const startsAfterBroadcast = latency?.start_event === "text_broadcast_return";
+  const latencyReference = startsBeforeBroadcast || startsAfterBroadcast
+    ? `广播${startsBeforeBroadcast ? "发送前" : "返回后"}读取 S50 时间 → ${fromSecperf ? "目标动作开始（北京时间）" : "画面首变"}`
+    : fromSecperf ? "S50 SecPerf · 北京时间" : "说完 → 画面首变（忽略底部文字）";
   const showMos = mos && (mos.enabled !== false || (mos.total ?? 0) > 0);
   if (!showAsr && !showLat && !showMos) {
     return (
@@ -178,12 +183,10 @@ export function CaseMetricsPanels({
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="flex items-center gap-2 text-base font-semibold">
               <Timer className="size-4 text-primary" aria-hidden="true" />
-              {fromSecperf ? "时延与实际执行类型" : latency.start_event === "text_broadcast_return" ? "文字指令时延" : "端到端时延"}
+              {fromSecperf ? "时延与实际执行类型" : startsBeforeBroadcast || startsAfterBroadcast ? "文字指令时延" : "端到端时延"}
             </h2>
             <span className="text-xs text-muted-foreground">
-              {fromSecperf ? "S50 SecPerf · 北京时间" : latency.start_event === "text_broadcast_return"
-                ? "广播返回后读取 S50 时间 → 画面首变"
-                : "说完 → 画面首变（忽略底部文字）"}
+              {latencyReference}
             </span>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">

@@ -1858,7 +1858,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
               </label>
               {params.use_text_interface && (
                 <p className="text-xs text-muted-foreground">
-                  直接下发文本语料，跳过唤醒、语音外放和 ASR。广播返回后立即读取 S50 时间作为时延起点。
+                  直接下发文本语料，跳过唤醒、语音外放和 ASR。发送前读取 S50 系统时间作为时延起点。
                 </p>
               )}
             </div>
