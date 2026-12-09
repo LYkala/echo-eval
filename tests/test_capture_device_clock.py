@@ -328,3 +328,94 @@ def test_scrcpy_reapplies_volume_before_sending_case_text(tmp_path, monkeypatch,
     }
     precondition = json.loads((capture.run_dir / "precondition.json").read_text(encoding="utf-8"))
     assert precondition["recording_volume_steps"] == [{"text": "音量调到50%", "ok": True, "commands": ["set 50"]}]
+
+@pytest.mark.parametrize("wake_check_enabled", [False, True, None])
+def test_voice_wake_option_controls_verification_and_two_second_wait(tmp_path, monkeypatch, wake_check_enabled):
+    config = tmp_path / "device.json"
+    run = {"wake_enabled": True, "wake_wait_sec": 9, "head_delay_sec": 0, "return_home_after_case": False}
+    if wake_check_enabled is not None:
+        run["wake_check_enabled"] = wake_check_enabled
+    config.write_text(json.dumps({
+        "adb": {"host": "test-device"},
+        "capture": {"local_dir": str(tmp_path / "captures")},
+        "run": run,
+        "asr": {"enabled": False},
+        "latency": {"enabled": False},
+        "mos": {"enabled": False},
+        "precondition": {"enabled": False},
+    }), encoding="utf-8")
+    cfg = load_config(config)
+    elapsed = 0.0
+    played = []
+    reference = datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def sample_device_time():
+        advance(0.125)
+        return reference + timedelta(seconds=elapsed)
+
+    def read_controls(_device):
+        advance(0.375)
+        return {}
+
+    def play(path, **_):
+        played.append((path, elapsed))
+        advance(0.5)
+
+    def record(path, **_):
+        path.touch()
+        return object(), object()
+
+    adb = Mock()
+    adb.device_state.return_value = SimpleNamespace(ok=True)
+    adb.device_system_time.side_effect = sample_device_time
+    adb.read_secperf_log.return_value = ""
+    recording = Mock(side_effect=lambda out: {
+        "path": str(out), "duration_sec": 0.5, "name": "Test", "id": "recording",
+    })
+    check_result = {"ok": True, "status": "ok"}
+    vision = Mock(return_value=check_result)
+    mock_vision = Mock(return_value=check_result)
+
+    monkeypatch.setattr(excel_runner, "time", SimpleNamespace(
+        monotonic=lambda: elapsed, sleep=advance,
+    ))
+    monkeypatch.setattr(excel_runner, "AdbClient", Mock(return_value=adb))
+    monkeypatch.setattr(excel_runner, "read_system_snapshot", read_controls)
+    monkeypatch.setattr(excel_runner, "update_case", Mock())
+    monkeypatch.setattr(excel_runner, "start_scrcpy_record", record)
+    monkeypatch.setattr(excel_runner, "wait_scrcpy_started", Mock())
+    monkeypatch.setattr(excel_runner, "wait_scrcpy_record", Mock(return_value={}))
+    monkeypatch.setattr(excel_runner, "probe_has_audio", Mock(return_value=False))
+    monkeypatch.setattr(excel_runner, "select_wake_audio", recording)
+    monkeypatch.setattr(excel_runner, "evaluate_wake_images", vision)
+    monkeypatch.setattr(excel_runner, "evaluate_wake_images_mock", mock_vision)
+    monkeypatch.setattr(excel_runner, "synthesize_with_library", Mock(return_value=SimpleNamespace(
+        path="first.wav", backend="test", duration_sec=0.5,
+    )))
+    monkeypatch.setattr(excel_runner, "play_audio_file", play)
+
+    case = EvalCase("VOICE-1", "语音唤醒", steps=[CaseStep("第一句", wait_sec=0)])
+    capture = excel_runner.capture_one_case(case, cfg, judge_backend="mock")
+    wake = capture.timeline["wake"]
+    assert [path for path, _ in played] == [wake["wav"], "first.wav"]
+    if wake_check_enabled is False:
+        assert played[1][1] - (played[0][1] + 0.5) == pytest.approx(2.125)
+        assert wake["wait_sec"] == 2.0
+        assert wake["judged"] is False
+        assert wake["ok"] is None
+        assert wake["max_attempts"] == recording.call_count == 1
+        assert not (capture.run_dir / "wake_check").exists()
+        adb.screencap_png.assert_not_called()
+        vision.assert_not_called()
+        mock_vision.assert_not_called()
+    else:
+        assert wake["judged"] is True
+        assert wake["wait_sec"] == 9.0
+        assert wake["max_attempts"] == recording.call_count == 2
+        assert adb.screencap_png.call_count == 3
+        assert vision.call_count == int(wake_check_enabled is True)
+        assert mock_vision.call_count == int(wake_check_enabled is None)

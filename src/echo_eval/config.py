@@ -244,6 +244,7 @@ class RunConfig:
     judge_parallel: int = 3
     # 正式步骤前播一句唤醒词（不参与 ASR/GUI/时延/MOS 评判）
     wake_enabled: bool = True
+    wake_check_enabled: bool | None = None
     wake_text: str = "小翼管家"
     wake_wait_sec: float = 3.0
     skip_launch_ads: bool = False
@@ -501,6 +502,9 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         wake_enabled = bool(run_raw.get("wake_enabled"))
     else:
         wake_enabled = True
+    wake_check_enabled = run_raw.get("wake_check_enabled")
+    if wake_check_enabled is not None and not isinstance(wake_check_enabled, bool):
+        raise ValueError("run.wake_check_enabled 须为开关值")
     run = RunConfig(
         step_wait_sec=float(
             run_raw.get("step_wait_sec") if run_raw.get("step_wait_sec") is not None else 3.0
@@ -525,6 +529,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
             ),
         ),
         wake_enabled=wake_enabled,
+        wake_check_enabled=wake_check_enabled,
         skip_launch_ads=bool(run_raw.get("skip_launch_ads", False)),
         use_text_interface=bool(run_raw.get("use_text_interface", False)),
         mute_after_case=bool(run_raw.get("mute_after_case", False)),
@@ -736,6 +741,7 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
         "mos_window_sec": float(c.mos.window_sec),
         "mos_input_device": str(c.mos.input_device or ""),
         "wake_enabled": bool(c.run.wake_enabled),
+        "wake_check_enabled": c.run.wake_check_enabled is not False,
         "skip_launch_ads": bool(c.run.skip_launch_ads),
         "use_text_interface": bool(c.run.use_text_interface),
         "mute_after_case": bool(c.run.mute_after_case),
@@ -813,6 +819,8 @@ def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) ->
             cfg.capture.backend = "scrcpy" if backend == "scrcpy_audio" else backend
     if overrides.get("wake_enabled") is not None:
         cfg.run.wake_enabled = bool(overrides["wake_enabled"])
+    if isinstance(wake_check_enabled := overrides.get("wake_check_enabled"), bool):
+        cfg.run.wake_check_enabled = wake_check_enabled
     if overrides.get("skip_launch_ads") is not None:
         cfg.run.skip_launch_ads = bool(overrides["skip_launch_ads"])
     if overrides.get("use_text_interface") is not None:
@@ -896,6 +904,7 @@ def export_config_dict(cfg: AppConfig) -> dict[str, Any]:
             "judge_async": cfg.run.judge_async,
             "judge_parallel": cfg.run.judge_parallel,
             "wake_enabled": cfg.run.wake_enabled,
+            **({"wake_check_enabled": cfg.run.wake_check_enabled} if cfg.run.wake_check_enabled is not None else {}),
             "skip_launch_ads": cfg.run.skip_launch_ads,
             "use_text_interface": cfg.run.use_text_interface,
             "mute_after_case": cfg.run.mute_after_case,

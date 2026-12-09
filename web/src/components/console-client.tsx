@@ -187,6 +187,7 @@ type RunParams = {
   mos_window_sec: number;
   mos_input_device: string;
   wake_enabled: boolean;
+  wake_check_enabled: boolean;
   skip_launch_ads: boolean;
   mute_after_case: boolean;
   use_text_interface: boolean;
@@ -244,6 +245,7 @@ const PARAM_FALLBACK: RunParams = {
   mos_window_sec: 5,
   mos_input_device: "",
   wake_enabled: true,
+  wake_check_enabled: true,
   skip_launch_ads: false,
   mute_after_case: false,
   use_text_interface: false,
@@ -425,6 +427,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       key === "mos_enabled" ||
       key === "asr_early_stop" ||
       key === "wake_enabled" ||
+      key === "wake_check_enabled" ||
       key === "mute_after_case" ||
       key === "use_text_interface" ||
       key === "tts_prefer_library"
@@ -762,6 +765,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       | "mos_enabled"
       | "asr_early_stop"
       | "wake_enabled"
+      | "wake_check_enabled"
       | "skip_launch_ads"
       | "mute_after_case"
       | "use_text_interface"
@@ -1200,7 +1204,9 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
 
   function changedRunParams() {
     const keys = Object.keys(params) as (keyof RunParams)[];
-    return Object.fromEntries(keys.filter((key) => params[key] !== paramDefaults.current[key]).map((key) => [key, params[key]]));
+    return Object.fromEntries(keys
+      .filter((key) => key !== "wake_check_enabled" && params[key] !== paramDefaults.current[key])
+      .map((key) => [key, params[key]]));
   }
 
   async function startCalibrate() {
@@ -1286,6 +1292,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 ...(cloud ? { agentId: selectedAgentId } : {}),
                 params: {
                   ...changedRunParams(),
+                  ...(!voiceSelected && !params.use_text_interface ? { wake_enabled: params.wake_enabled } : {}),
+                  ...(!voiceSelected && wakeActive ? { wake_check_enabled: params.wake_check_enabled } : {}),
                   ...(cloud && voiceSelected ? {dialogue_adb_wake: dialogueAdbWake} : {}),
                   ...(cloud && voiceSelected && voiceVideo !== "agent" ? {dialogue_case_video: voiceVideo === "on"} : {}),
                   ...(cloud && voiceSelected && voiceQuiet ? {dialogue_reply_quiet_sec: Number(voiceQuiet)} : {}),
@@ -2227,7 +2235,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 />
               </div>
               <div className="grid gap-3 sm:grid-cols-2">
-                <label className="flex items-center gap-2 text-sm">
+                <label className="flex items-center gap-2 text-sm sm:col-span-2">
                   <input
                     type="checkbox"
                     checked={wakeActive}
@@ -2236,17 +2244,36 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   />
                   用例开始前唤醒
                 </label>
-                <div className="space-y-1">
-                  <Label className="text-xs text-muted-foreground">唤醒后等待（秒）</Label>
-                  <Input
-                    type="number"
-                    min={0}
-                    step={0.5}
-                    disabled={!wakeActive}
-                    value={params.wake_wait_sec}
-                    onChange={(e) => setParam("wake_wait_sec", e.target.value)}
-                  />
-                </div>
+                {wakeActive && (
+                  <>
+                    <div className="space-y-1">
+                      <label className="flex items-center gap-2 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={params.wake_check_enabled}
+                          onChange={(e) => setBoolParam("wake_check_enabled", e.target.checked)}
+                          aria-describedby="wake-check-help"
+                        />
+                        使用模型确认唤醒
+                      </label>
+                      <p id="wake-check-help" className="text-xs text-muted-foreground">
+                        取消勾选后，唤醒词播完等待 2 秒，再播放第一句语料。
+                      </p>
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="wake-check-wait" className="text-xs text-muted-foreground">唤醒截图等待（秒）</Label>
+                      <Input
+                        id="wake-check-wait"
+                        type="number"
+                        min={0}
+                        step={0.5}
+                        disabled={!params.wake_check_enabled}
+                        value={params.wake_wait_sec}
+                        onChange={(e) => setParam("wake_wait_sec", e.target.value)}
+                      />
+                    </div>
+                  </>
+                )}
                 <div className="space-y-1 sm:col-span-2">
                   <Label className="text-xs text-muted-foreground">唤醒词（用于识别及 TTS 回退）</Label>
                   <Input

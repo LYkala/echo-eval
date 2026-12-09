@@ -26,6 +26,7 @@ export type RunParamOverrides = {
   mos_window_sec?: number;
   mos_input_device?: string;
   wake_enabled?: boolean;
+  wake_check_enabled?: boolean;
   skip_launch_ads?: boolean;
   mute_after_case?: boolean;
   use_text_interface?: boolean;
@@ -56,6 +57,7 @@ export type RunParamDefaults = {
   mos_window_sec: number;
   mos_input_device: string;
   wake_enabled: boolean;
+  wake_check_enabled: boolean;
   skip_launch_ads: boolean;
   mute_after_case: boolean;
   use_text_interface: boolean;
@@ -86,6 +88,7 @@ const FALLBACK_DEFAULTS: RunParamDefaults = {
   mos_window_sec: 5,
   mos_input_device: "",
   wake_enabled: true,
+  wake_check_enabled: true,
   skip_launch_ads: false,
   mute_after_case: false,
   use_text_interface: false,
@@ -150,6 +153,8 @@ export function readRunParamDefaults(): RunParamDefaults {
       mos_window_sec: Number(raw.mos_window_sec ?? FALLBACK_DEFAULTS.mos_window_sec),
       mos_input_device: String(raw.mos_input_device ?? FALLBACK_DEFAULTS.mos_input_device),
       wake_enabled: raw.wake_enabled !== undefined ? Boolean(raw.wake_enabled) : FALLBACK_DEFAULTS.wake_enabled,
+      wake_check_enabled: typeof raw.wake_check_enabled === "boolean"
+        ? raw.wake_check_enabled : FALLBACK_DEFAULTS.wake_check_enabled,
       skip_launch_ads: raw.skip_launch_ads !== undefined ? Boolean(raw.skip_launch_ads) : FALLBACK_DEFAULTS.skip_launch_ads,
       mute_after_case: raw.mute_after_case ?? FALLBACK_DEFAULTS.mute_after_case,
       use_text_interface: raw.use_text_interface ?? FALLBACK_DEFAULTS.use_text_interface,
@@ -176,6 +181,7 @@ export function sanitizeOverrides(input: RunParamOverrides | null | undefined): 
   const out: RunParamOverrides = {};
   if (typeof input.dialogue_case_video === "boolean") out.dialogue_case_video = input.dialogue_case_video;
   if (typeof input.dialogue_adb_wake === "boolean") out.dialogue_adb_wake = input.dialogue_adb_wake;
+  if (typeof input.wake_check_enabled === "boolean") out.wake_check_enabled = input.wake_check_enabled;
   const quiet = input.dialogue_reply_quiet_sec;
   if (typeof quiet === "number" && Number.isSafeInteger(quiet) && quiet >= 1) out.dialogue_reply_quiet_sec = quiet;
   const threshold = input.judge_frame_change_threshold_pct;

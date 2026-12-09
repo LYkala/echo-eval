@@ -5,7 +5,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { NextResponse } from "next/server";
 import { claimAgentEnvCheck, finishAgentEnvCheck, interruptAgentEnvCheck, pendingAgentEnvCheck, validEnvCheckId } from "@/lib/agent-env-check";
-import { connectAgentState, disconnectAgentState, getAgentState, reportedS50Ip, updateAgentState } from "@/lib/agent-state";
+import { connectAgentState, disconnectAgentState, getAgentState, reportedS50Ip, updateAgentState, type AgentState } from "@/lib/agent-state";
 import { isAgentBridgeRequest } from "@/lib/agent-bridge";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
 import { agentTaskImagePath, agentTaskResult, mergeAgentTaskEvents } from "@/lib/cloud-agent-task";
@@ -13,6 +13,7 @@ import type { EnvCheckItem } from "@/lib/env-check";
 import { agentHasActiveJob, jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, reconcileOfflineAgentJobs, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
 import { repoRoot, webDataRoot } from "@/lib/paths";
 import { runPythonSettings } from "@/lib/python-settings";
+import { needsWakeCheckControl } from "@/lib/run-wake-check";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,13 +32,14 @@ function agentFor(req: Request): string | null {
 }
 
 function queuedForAgent(
-  { status, remote, taskType, agentTask }: JobMeta,
+  job: JobMeta,
   agentId: string,
-  supportsAgentTask: boolean,
-  supportsAgentTaskCoverage: boolean,
+  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "wakeCheckControl">,
 ): boolean {
+  const { status, remote, taskType, agentTask } = job;
   return status === "queued" && !!remote && !remote.command &&
-    (taskType !== "agent-task" || (supportsAgentTask && (!agentTask?.selection || supportsAgentTaskCoverage))) &&
+    (taskType !== "agent-task" || (capabilities.agentTask === true && (!agentTask?.selection || capabilities.agentTaskCoverage === true))) &&
+    (!needsWakeCheckControl(job) || capabilities.wakeCheckControl === true) &&
     (!remote.targetAgentId || remote.targetAgentId === agentId);
 }
 
@@ -138,7 +140,7 @@ export async function POST(req: Request) {
     const ownJob = active?.remote?.agentId === agentId ? active : undefined;
     const check = state.envCheckSupported ? pendingAgentEnvCheck(agentId, connectionId) : null;
     return json({
-      ready: !active && !check && state.deviceOk && jobs.some((job) => queuedForAgent(job, agentId, state.agentTask === true, state.agentTaskCoverage === true)),
+      ready: !active && !check && state.deviceOk && jobs.some((job) => queuedForAgent(job, agentId, state)),
       jobId: ownJob?.id,
       command: ownJob?.remote?.command ?? null,
       envCheckId: !ownJob && check?.status === "queued" ? check.id : undefined,
@@ -167,13 +169,15 @@ export async function POST(req: Request) {
   }
   if (body.action === "heartbeat" || body.action === "claim") {
     const deviceOk = body.deviceOk === true;
-    const supportsAgentTask = body.agentTask === true;
-    const supportsAgentTaskCoverage = supportsAgentTask && body.agentTaskCoverage === true;
+    const capabilities = {
+      agentTask: body.agentTask === true,
+      agentTaskCoverage: body.agentTask === true && body.agentTaskCoverage === true,
+      wakeCheckControl: body.wakeCheckControl === true,
+    };
     const previousDeviceOk = getAgentState(agentId)?.deviceOk;
     const updated = updateAgentState({ agentId, connectionId, onlineAt, deviceOk,
       envCheckSupported: typeof body.envCheckSupported === "boolean" ? body.envCheckSupported : undefined,
-      agentTask: supportsAgentTask,
-      agentTaskCoverage: supportsAgentTaskCoverage,
+      ...capabilities,
       s50Ip: reportedS50Ip(body.s50Ip),
       detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });
     if (!updated) return json({ error: "连接已失效" }, 409);
@@ -184,7 +188,7 @@ export async function POST(req: Request) {
     const active = jobs.find((job) => job.status === "running");
     if (active) return json({ job: null, blocked: active.id });
     if (body.deviceOk !== true) return json({ job: null });
-    const job = jobs.filter((entry) => queuedForAgent(entry, agentId, supportsAgentTask, supportsAgentTaskCoverage) && (entry.taskType !== "dialogue-voice" || body.voiceBatch === true))
+    const job = jobs.filter((entry) => queuedForAgent(entry, agentId, capabilities) && (entry.taskType !== "dialogue-voice" || body.voiceBatch === true))
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
     if (!job?.remote) return json({ job: null });
     // Claim and write occur synchronously in the single control-plane process.

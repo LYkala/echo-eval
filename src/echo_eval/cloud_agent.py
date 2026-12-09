@@ -131,6 +131,8 @@ class CloudClient:
                 raise URLError("证据上传未确认")
 
     def model(self, job: dict, body: dict) -> dict:
+        if needs_wake_only_model(job):
+            body = {**body, "profile": "wake"}
         job_id = quote(job["id"], safe="")
         claim_id = quote(job["claimId"], safe="")
         path = f"{self.endpoint}/model/{job_id}/{claim_id}/chat/completions"
@@ -236,8 +238,15 @@ def terminal_cloud_error(error: Exception) -> bool:
                                              (error.code == 409 and not error.url.endswith("/ws/agent")))
 
 
+def needs_wake_only_model(job: dict) -> bool:
+    params = job.get("params") or {}
+    return (job.get("backend") == "mock" and job.get("taskType") in (None, "sec-control")
+            and params.get("wake_check_enabled") is True and params.get("wake_enabled") is not False
+            and params.get("use_text_interface") is not True)
+
+
 def configure_model_relay(job: dict, folder: Path, env: dict[str, str], relay: tuple[str, str] | None) -> None:
-    if job.get("backend") != "vl":
+    if job.get("backend") != "vl" and not needs_wake_only_model(job):
         return
     if relay is None:
         raise RuntimeError("现场模型转发未启动")
@@ -686,7 +695,8 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
     if assignment["state"] == "claimed":
         worker = None
         try:
-            relay_context = local_model_proxy(client, job) if job.get("backend") == "vl" else nullcontext()
+            use_model = job.get("backend") == "vl" or needs_wake_only_model(job)
+            relay_context = local_model_proxy(client, job) if use_model else nullcontext()
             with relay_context as relay:
                 worker = start_worker(client, job, folder, config, marker, relay)
                 stopped = monitor_worker(client, job, folder, worker, uploaded, logged_errors)
@@ -785,7 +795,8 @@ def check_device(config: Path) -> tuple[bool, str]:
 
 def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
     return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None,
-                       envCheckSupported=True, voiceBatch=os.name == "nt", agentTask=True, agentTaskCoverage=True)
+                       envCheckSupported=True, voiceBatch=os.name == "nt", agentTask=True, agentTaskCoverage=True,
+                       wakeCheckControl=True)
 
 
 def run_environment_check(client: CloudClient, config: Path, check_id: str) -> tuple[bool, str] | None:

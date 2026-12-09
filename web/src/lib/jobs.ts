@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
 import type { AgentEvent, AgentTaskSelection } from "./agent-task-types";
 import { hasActiveAgentTask } from "./agent-tasks";
-import { agentOfflineSince, selectReadyCloudAgent } from "./agent-state";
+import { agentOfflineSince, getAgentState, selectReadyCloudAgent } from "./agent-state";
 import { getCloudAgent } from "./cloud-agent-config";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
 import { getDataset, resolveDownload } from "./datasets";
@@ -19,6 +19,7 @@ import {
   sanitizeOverrides,
   type RunParamOverrides,
 } from "./run-params";
+import { needsWakeCheckControl } from "./run-wake-check";
 
 export { aggregateJobMetrics } from "./metrics-aggregate";
 
@@ -1010,7 +1011,6 @@ export function createAndStartJob(opts: {
   if (!cloudMode() && hasActiveAgentTask()) {
     throw new Error("任务式评测正在使用 S50，请先停止后再开测");
   }
-  const targetAgentId = cloudMode() ? selectReadyCloudAgent(opts.agentId) : undefined;
 
   // Lazy import to avoid circular init with calibrate-jobs.
   // eslint-disable-next-line @typescript-eslint/no-require-imports -- break jobs↔calibrate-jobs cycle
@@ -1023,6 +1023,12 @@ export function createAndStartJob(opts: {
   }
 
   const { meta: ds, absolutePath: datasetPath } = resolveDownload(opts.datasetId);
+  const taskType = ds.kind || "sec-control";
+  const backend = opts.backend || "auto";
+  const params = sanitizeOverrides(opts.params);
+  const targetAgentId = cloudMode()
+    ? selectReadyCloudAgent(opts.agentId, { wakeCheckControl: needsWakeCheckControl({ taskType, backend, params }) })
+    : undefined;
 
   if (ds.kind === "dialogue-voice" && !targetAgentId) throw Error("主对话云端任务需要 Windows Agent");
   const id = newJobId();
@@ -1031,7 +1037,6 @@ export function createAndStartJob(opts: {
   const datasetSourcePath = path.join(dir, `dataset${path.extname(datasetPath).toLowerCase()}`);
   fs.copyFileSync(datasetPath, datasetSourcePath);
   const logPath = path.join(dir, "run.log");
-  const params = sanitizeOverrides(opts.params);
   if (ds.kind === "dialogue-voice") params.dialogue_adb_wake ??= true;
   else if (targetAgentId) {
     params.judge_frame_change_threshold_pct ??= readRunParamDefaults().judge_frame_change_threshold_pct;
@@ -1040,13 +1045,13 @@ export function createAndStartJob(opts: {
   const job: JobMeta = {
     id,
     datasetId: ds.id,
-    taskType: ds.kind || "sec-control",
+    taskType,
     evaluationLabel: isEvaluationLabel(ds.label) ? ds.label : undefined,
     datasetSha256: ds.sha256,
     datasetName: ds.name,
     datasetSourcePath,
     caseId: opts.caseId || null,
-    backend: opts.backend || "auto",
+    backend,
     status: "queued",
     createdAt: new Date().toISOString(),
     logPath,
@@ -1179,13 +1184,18 @@ export function createAndStartJob(opts: {
 
 function rerunTargetAgent(job: JobMeta): string {
   const target = job.remote?.targetAgentId;
-  if (target) {
-    if (getCloudAgent(target)?.enabled) return target;
+  if (target && !getCloudAgent(target)?.enabled) {
     throw new Error(`原任务指定的现场 Agent（${target}）已停用或删除，请恢复该设备后再重跑`);
   }
   const previous = job.remote?.agentId;
-  if (previous && getCloudAgent(previous)?.enabled) return previous;
-  return selectReadyCloudAgent();
+  const agentId = target ?? (previous && getCloudAgent(previous)?.enabled ? previous : undefined);
+  const wakeCheckControl = needsWakeCheckControl(job);
+  if (!agentId) return selectReadyCloudAgent(undefined, { wakeCheckControl });
+  const state = wakeCheckControl ? getAgentState(agentId) : null;
+  if (state && state.wakeCheckControl !== true) {
+    throw new Error("原任务的现场 Agent 不支持所选唤醒确认方式，请更新 Agent");
+  }
+  return agentId;
 }
 
 /**

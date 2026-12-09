@@ -85,6 +85,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "数据集不存在" }, { status: 404 });
   }
 
+  if (body.params?.wake_check_enabled !== undefined && typeof body.params.wake_check_enabled !== "boolean") {
+    return NextResponse.json({ error: "无效的唤醒确认开关" }, { status: 400 });
+  }
   const quiet = body.params?.dialogue_reply_quiet_sec;
   if (body.params?.dialogue_adb_wake !== undefined && typeof body.params.dialogue_adb_wake !== "boolean") {
     return NextResponse.json({error: "无效的 ADB 唤醒开关"}, {status: 400});

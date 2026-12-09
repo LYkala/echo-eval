@@ -34,7 +34,7 @@ def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
     cloud_agent.main()
 
     assert claims == [(action, {"deviceOk": True, "detail": "device ready", "s50Ip": "192.0.2.42",
-                                "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True})
+                                "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True})
                       for action in ("heartbeat", "claim")]
 
 
@@ -113,9 +113,9 @@ def test_startup_adb_failure_recovers_in_same_session(tmp_path, monkeypatch):
 
     assert reports == [
         {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, "envCheckSupported": True,
-         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True},
+         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True},
         {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True,
-         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True},
+         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True},
     ]
 
 
@@ -153,7 +153,7 @@ def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkey
 
     assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is False
     assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, "envCheckSupported": True,
-                         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True}]
+                         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True}]
 
 
 def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):
@@ -183,6 +183,72 @@ def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(cloud_agent.subprocess, "Popen", popen)
     config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
     assert cloud_agent.start_worker(Client(), job, tmp_path, config, marker) is launched
+
+
+@pytest.mark.parametrize(("params", "uses_relay"), [
+    ({}, False),
+    ({"wake_check_enabled": False}, False),
+    ({"wake_check_enabled": True}, True),
+    ({"wake_check_enabled": True, "wake_enabled": False}, False),
+    ({"wake_check_enabled": True, "use_text_interface": True}, False),
+])
+def test_mock_job_uses_cloud_model_only_for_enabled_wake_check(tmp_path, monkeypatch, params, uses_relay):
+    marker = tmp_path / "active.json"
+    job = {"id": "job_test", "taskType": "sec-control", "extension": ".csv", "claimId": "test",
+           "attempt": 1, "backend": "mock", "params": params}
+    worker = SimpleNamespace(returncode=0)
+    relay = ("http://127.0.0.1:1/v1", "temporary-key")
+    selected = []
+    model_requests = []
+
+    def request(method, path, *, body, timeout):
+        model_requests.append((method, path, body))
+        return {"choices": []}
+
+    class Client(cloud_agent.CloudClient):
+        def post(self, action, **payload):
+            if action == "finish":
+                assert payload["exitCode"] == 0, payload.get("error")
+            return {}
+
+        def download(self, job, kind, dest=None):
+            if kind == "dataset":
+                dest.write_text("case_id\ntest\n", encoding="utf-8")
+            return {}
+
+    def local_proxy(*_args):
+        selected.append(relay)
+        return nullcontext(relay)
+
+    def launch(args, *, env, **_kwargs):
+        assert args[-2:] == ["--backend", "mock"]
+        override = cloud_agent.read_json(marker.parent / job["id"] / "1" / "device.json")
+        assert override["run"].get("wake_check_enabled") is params.get("wake_check_enabled")
+        if uses_relay:
+            profile = cloud_agent.read_json(Path(env["VL_EVAL_CONFIG"]))["models"]["vl_eval"]
+            assert profile["base_url"] == relay[0]
+            body = {"messages": [{"role": "user", "content": "verify wake"}]}
+            assert client.model(job, body) == {"choices": []}
+            assert "profile" not in body
+        else:
+            assert not selected
+        return worker
+
+    monkeypatch.delenv("VL_EVAL_CONFIG", raising=False)
+    client = Client("ws://192.0.2.10", "s50-site", "test-token")
+    monkeypatch.setattr(client.transport, "request", request)
+    monkeypatch.setattr(cloud_agent, "local_model_proxy", local_proxy)
+    monkeypatch.setattr(cloud_agent.subprocess, "Popen", launch)
+    monkeypatch.setattr(cloud_agent, "monitor_worker", lambda *_args: False)
+    monkeypatch.setattr(cloud_agent, "upload_results", lambda *_args, **_kwargs: set())
+
+    config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
+    cloud_agent.run_claim(client, {"job": job, "state": "claimed"}, marker, config, recover=False)
+
+    expected = [("POST", "/api/agent/model/job_test/test/chat/completions",
+                 {"profile": "wake", "messages": [{"role": "user", "content": "verify wake"}]})]
+    assert selected == ([relay] if uses_relay else [])
+    assert model_requests == (expected if uses_relay else [])
 
 
 def test_finished_upload_preserves_case_even_when_video_exceeds_limit(tmp_path, monkeypatch):

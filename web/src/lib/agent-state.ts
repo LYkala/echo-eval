@@ -11,6 +11,7 @@ export type AgentState = {
   envCheckSupported?: boolean;
   agentTask?: boolean;
   agentTaskCoverage?: boolean;
+  wakeCheckControl?: boolean;
   s50Ip?: string | null;
   detail: string;
   connectionId?: string;
@@ -18,7 +19,7 @@ export type AgentState = {
 
 type StoredAgentState = AgentState & { disconnected?: boolean; disconnectedAt?: string };
 type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
-  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "agentTask" | "agentTaskCoverage" | "s50Ip" | "detail">>;
+  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "agentTask" | "agentTaskCoverage" | "wakeCheckControl" | "s50Ip" | "detail">>;
 type DeviceWithCapabilities = CloudAgentDevice & { agentTask: boolean };
 const statePath = () => path.join(webDataRoot(), "agent.json");
 const heartbeatTimeoutMs = 60_000;
@@ -39,6 +40,7 @@ function isState(value: unknown): value is StoredAgentState {
     (state.envCheckSupported === undefined || typeof state.envCheckSupported === "boolean") &&
     (state.agentTask === undefined || typeof state.agentTask === "boolean") &&
     (state.agentTaskCoverage === undefined || typeof state.agentTaskCoverage === "boolean") &&
+    (state.wakeCheckControl === undefined || typeof state.wakeCheckControl === "boolean") &&
     (state.s50Ip === undefined || state.s50Ip === null || validS50Ip(state.s50Ip)) &&
     (state.connectionId === undefined || typeof state.connectionId === "string") &&
     (state.disconnected === undefined || typeof state.disconnected === "boolean");
@@ -85,6 +87,7 @@ export function updateAgentState(state: AgentStateUpdate): boolean {
     envCheckSupported: state.envCheckSupported ?? previous?.envCheckSupported,
     agentTask: state.agentTask ?? previous?.agentTask,
     agentTaskCoverage: state.agentTaskCoverage ?? previous?.agentTaskCoverage,
+    wakeCheckControl: state.wakeCheckControl ?? previous?.wakeCheckControl,
   });
   writeStates(states);
   return true;
@@ -137,6 +140,7 @@ function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): D
     envCheckSupported: online && state?.envCheckSupported === true,
     agentTask: online && state?.agentTask === true,
     agentTaskCoverage: online && state?.agentTask === true && state.agentTaskCoverage === true,
+    wakeCheckControl: online && state?.wakeCheckControl === true,
     s50Ip: online && state?.deviceOk ? state.s50Ip ?? null : null,
     lastSeenAt: state?.onlineAt ?? null,
     detail: state?.detail ?? "",
@@ -152,13 +156,20 @@ export function listCloudAgentDevices(): DeviceWithCapabilities[] {
   return listCloudAgents().map((agent) => toDevice(agent, states.get(agent.agentId)));
 }
 
-export function selectReadyCloudAgent(agentId?: string, { agentTask = false, agentTaskCoverage = false } = {}): string {
+export function selectReadyCloudAgent(
+  agentId?: string,
+  { agentTask = false, agentTaskCoverage = false, wakeCheckControl = false } = {},
+): string {
   const connected = listCloudAgentDevices().filter((agent) => agent.enabled && agent.online && agent.deviceOk);
   const ready = connected.filter((agent) =>
-    (!agentTask || agent.agentTask) && (!agentTaskCoverage || agent.agentTaskCoverage),
+    (!agentTask || agent.agentTask) && (!agentTaskCoverage || agent.agentTaskCoverage) &&
+    (!wakeCheckControl || agent.wakeCheckControl),
   );
   if (agentId) {
     if (ready.some((agent) => agent.agentId === agentId)) return agentId;
+    if (wakeCheckControl && connected.some((agent) => agent.agentId === agentId)) {
+      throw new Error("选定的现场 Agent 不支持所选唤醒确认方式，请更新 Agent");
+    }
     if ((agentTask || agentTaskCoverage) && connected.some((agent) => agent.agentId === agentId)) {
       throw new Error("选定的现场 Agent 不支持任务式评测，请更新 Agent");
     }
@@ -166,6 +177,7 @@ export function selectReadyCloudAgent(agentId?: string, { agentTask = false, age
   }
   if (ready.length === 1) return ready[0].agentId;
   if (ready.length > 1) throw new Error("有多个可用的现场 Agent，请选择要执行任务的设备");
+  if (wakeCheckControl && connected.length) throw new Error("在线的现场 Agent 不支持所选唤醒确认方式，请更新 Agent");
   if ((agentTask || agentTaskCoverage) && connected.length) throw new Error("在线的现场 Agent 暂不支持任务式评测，请更新 Agent");
   throw new Error("没有在线且已连接 S50 的现场 Agent");
 }
