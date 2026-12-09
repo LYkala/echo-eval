@@ -312,6 +312,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   });
   const [caseId, setCaseId] = useState("");
   const [voiceVideo, setVoiceVideo] = useState("agent");
+  const [dialogueAdbWake, setDialogueAdbWake] = useState(true);
   const [voiceQuiet, setVoiceQuiet] = useState("");
   const [modelJudgeEnabled, setModelJudgeEnabled] = useState(true);
   const [calBackend, setCalBackend] = useState<"auto" | "vl" | "mock">("vl");
@@ -1249,6 +1250,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 ...(cloud ? { agentId: selectedAgentId } : {}),
                 params: {
                   ...changedRunParams(),
+                  ...(cloud && voiceSelected ? {dialogue_adb_wake: dialogueAdbWake} : {}),
                   ...(cloud && voiceSelected && voiceVideo !== "agent" ? {dialogue_case_video: voiceVideo === "on"} : {}),
                   ...(cloud && voiceSelected && voiceQuiet ? {dialogue_reply_quiet_sec: Number(voiceQuiet)} : {}),
                   mos_enabled: params.mos_enabled,
@@ -1895,6 +1897,14 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               {voiceSelected ? <div className="space-y-2">
                 <p className="text-sm">主对话语音批测使用数据集原声。现场 Agent 录音并评分，数据按轮回传。</p>
                 {cloud && <>
+                  <label className="flex items-center gap-2 text-sm font-medium">
+                    <input type="checkbox" role="switch" checked={dialogueAdbWake}
+                      onChange={e => setDialogueAdbWake(e.target.checked)} aria-describedby="dialogue-wake-help"/>
+                    ADB 唤醒
+                  </label>
+                  <p id="dialogue-wake-help" className="text-xs text-muted-foreground">
+                    {dialogueAdbWake ? "每个用例开始时调用一次 ADB，跳过唤醒词播放。" : "每个用例开始时只播放语音唤醒词。"}
+                  </p>
                   <Label htmlFor="dialogue-video">整条用例录屏（带现场声音）</Label>
                   <select id="dialogue-video" className="w-full rounded border p-2" value={voiceVideo} onChange={e => setVoiceVideo(e.target.value)}>
                     <option value="agent">使用 Agent 配置</option><option value="on">开启</option><option value="off">关闭</option>

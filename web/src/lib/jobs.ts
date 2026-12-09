@@ -986,6 +986,7 @@ export function createAndStartJob(opts: {
   fs.copyFileSync(datasetPath, datasetSourcePath);
   const logPath = path.join(dir, "run.log");
   const params = sanitizeOverrides(opts.params);
+  if (ds.kind === "dialogue-voice") params.dialogue_adb_wake ??= true;
 
   const job: JobMeta = {
     id,

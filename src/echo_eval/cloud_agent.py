@@ -288,6 +288,9 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
         args = ([sys.executable, "--internal-voice", str(log_path)] if getattr(sys, "frozen", False)
                 else [sys.executable, "-B", "-m", "echo_eval.runner.cloud_voice"])
         args.extend(["--data", str(dataset), "--config", str(device), "--output", str(folder / "captures")])
+        adb_wake = (job.get("params") or {}).get("dialogue_adb_wake")
+        if isinstance(adb_wake, bool):
+            args.extend(["--wake-mode", "adb" if adb_wake else "voice"])
     else:
         args.extend(["run", "--config", str(device), "--excel", str(dataset), "--backend", job["backend"]])
     if case_ids := job.get("caseIds"):

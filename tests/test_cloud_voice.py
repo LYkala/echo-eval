@@ -9,7 +9,68 @@ from pathlib import Path
 from echo_eval import cloud_agent
 from echo_eval.cloud_agent import case_rows
 from echo_eval.runner import cloud_voice
+from echo_eval.runner import dialogue_voice
 from echo_eval.judge import dialogue_quality, model_settings
+
+
+@pytest.mark.parametrize("mode", ["adb", "voice"])
+def test_worker_wakes_once_before_two_questions(tmp_path, monkeypatch, mode):
+    from unittest.mock import MagicMock
+
+    played = []
+    sound = SimpleNamespace(SND_FILENAME=1, SND_NODEFAULT=2,
+                            PlaySound=lambda file, flags: played.append(Path(file).name))
+    monkeypatch.setitem(sys.modules, "winsound", sound)
+    wav = tmp_path / "sample.wav"
+    wav.write_bytes(b"fake")
+    args = SimpleNamespace(wake_mode=mode, wake=wav, audio_dir=tmp_path, observe=1, wake_timeout=1)
+    rows = [SimpleNamespace(input_text="question", turn=n, metadata={}) for n in (1, 2)]
+    case = SimpleNamespace(case_id="145", rounds=rows)
+    stream = MagicMock()
+    stream.items = []
+    stream.mark.return_value = 0
+    stream.detected_key.return_value = None
+    stream.wait_voice_wake.return_value = dict(event="WAKE_ACCEPTED", request_id="fresh", device_pid=23)
+    receipt = "INSTRUMENTATION_RESULT: command=wake\nINSTRUMENTATION_RESULT: outcome=OPENED\n" \
+              "INSTRUMENTATION_RESULT: connected=true\nINSTRUMENTATION_RESULT: pid=23\nINSTRUMENTATION_CODE: -1"
+    adb = stream.adb
+    adb.serial = "test"
+    adb.shell.side_effect = lambda cmd, **kw: SimpleNamespace(
+        stdout="23" if cmd.startswith("pidof ") else receipt, stderr="", returncode=0)
+    monkeypatch.setattr(dialogue_voice.progress, "update_case", Mock())
+    monkeypatch.setattr(dialogue_voice, "log_cursor", Mock(return_value=(0, None)))
+    monkeypatch.setattr(dialogue_voice, "audio_file", Mock(return_value=wav))
+    monkeypatch.setattr(dialogue_voice, "CaseTimingStream", Mock(return_value=stream))
+    monkeypatch.setattr(dialogue_voice, "WindowsMicrophone", lambda _: nullcontext(SimpleNamespace(levels=[])))
+    monkeypatch.setattr(dialogue_voice, "ensure_wake_service", Mock(return_value=dict(pid=23, already_running=True)))
+    monkeypatch.setattr(dialogue_voice, "read_players", Mock(return_value=[]))
+    monkeypatch.setattr(dialogue_voice, "wait_for_reply", Mock(return_value=("follow_up_ready", [])))
+    monkeypatch.setattr(dialogue_voice, "analyze_first_sound", Mock())
+    wake = None
+    seen = set()
+    for row in rows:
+        result = dialogue_voice.capture_case(args, case, 1, tmp_path / str(row.turn), seen, True,
+                                             row=row, inherited_wake=wake, session_adb=adb, close_at_end=False,
+                                             wait_after_missing_asr=False)
+        assert result["question_playback_completed"]
+        wake = result["wake_event"]
+    assert result["inherited_session"]
+    stream.wait_voice_wake.assert_called_once()
+    commands = [c.args[0] for c in adb.shell.call_args_list if "adbVoice wake" in c.args[0]]
+    assert len(commands) == int(mode == "adb")
+    assert played == (["wake.wav"] if mode == "voice" else []) + ["question.wav", "question.wav"]
+
+
+def test_direct_adb_wake_requires_new_admission():
+    stream = Mock()
+    stream.adb.shell.return_value = SimpleNamespace(returncode=0, stderr="", stdout=(
+        "INSTRUMENTATION_RESULT: command=wake\nINSTRUMENTATION_RESULT: outcome=OPENED\n"
+        "INSTRUMENTATION_RESULT: connected=true\nINSTRUMENTATION_RESULT: pid=23\nINSTRUMENTATION_CODE: -1"))
+    stream.wait_voice_wake.return_value = None
+    result = {}
+    assert dialogue_voice.adb_dialogue_wake(stream, 7, set(), 23, result, Mock()) is None
+    assert not result["adb_wake"]["ok"]
+    assert "WAKE_ACCEPTED" in result["adb_wake"]["error"]
 
 
 def test_rerun_scope_uses_original_voice_manifest(tmp_path):

@@ -86,6 +86,9 @@ export async function POST(req: Request) {
   }
 
   const quiet = body.params?.dialogue_reply_quiet_sec;
+  if (body.params?.dialogue_adb_wake !== undefined && typeof body.params.dialogue_adb_wake !== "boolean") {
+    return NextResponse.json({error: "无效的 ADB 唤醒开关"}, {status: 400});
+  }
   if (quiet !== undefined && (!Number.isSafeInteger(quiet) || quiet < 1)) {
     return NextResponse.json({error: "主对话追问等待秒数必须是正整数"}, {status: 400});
   }

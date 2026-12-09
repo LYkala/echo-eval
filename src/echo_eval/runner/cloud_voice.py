@@ -28,10 +28,13 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--case-id")
+    # Tasks queued before the wake switch used voice with an ADB fallback.
+    parser.add_argument("--wake-mode", choices=("adb", "voice", "auto"), default="auto")
     args = parser.parse_args()
     cfg = load_config(args.config)
     args.serial, args.adb = cfg.adb.resolved_serial, cfg.adb.adb_path
     args.case_video = cfg.capture.dialogue_case_video
+    print(f"主对话唤醒模式：{args.wake_mode}", flush=True)
     if args.case_video:
         enable_recorder_interrupt()
     args.reply_quiet_seconds = cfg.capture.dialogue_reply_quiet_sec

@@ -816,31 +816,35 @@ def confirm_dialogue_wake(stream, start, timeout, seen, pid, result, action, all
         return wake
 
     action("语音唤醒未确认，调用 ADB 唤醒兜底")
-    fallback = dict(ok=False)
-    result["adb_wake_fallback"] = fallback
+    return adb_dialogue_wake(stream, fallback_start, seen, pid, result, action, fallback=True)
+
+
+def adb_dialogue_wake(stream, start, seen, pid, result, action, *, fallback=False):
+    attempt = dict(ok=False)
+    result["adb_wake_fallback" if fallback else "adb_wake"] = attempt
     deadline = time.monotonic() + 15
     command = (f'p=$(pidof {ASSISTANT_PACKAGE}); [ "$p" = "{int(pid)}" ] && '
                f'am instrument -w --no-restart -e adbVoice wake -e expectedPid "$p" {COMPONENT}')
     try:
         receipt = stream.adb.shell(command, check=False, timeout=15)
     except (OSError, AdbError, subprocess.TimeoutExpired) as exc:
-        fallback["error"] = str(exc)
+        attempt["error"] = str(exc)
         return None
     output = (receipt.stdout or "") + "\n" + (receipt.stderr or "")
     fields = receipt_fields(output)
-    fallback.update(receipt=fields, returncode=receipt.returncode)
+    attempt.update(receipt=fields, returncode=receipt.returncode)
     if (receipt.returncode or not re.search(r"(?m)^INSTRUMENTATION_CODE: -1\s*$", output)
             or fields.get("command") != "wake" or fields.get("outcome") != "OPENED"
             or fields.get("pid") != str(pid) or fields.get("connected") != "true"):
-        fallback["error"] = fields.get("errorType") or fields.get("outcome") or output.strip()[-400:] or "进程或接口回执未确认"
+        attempt["error"] = fields.get("errorType") or fields.get("outcome") or output.strip()[-400:] or "进程或接口回执未确认"
         return None
     # The test APK also emits wake_source=VOICE. Only its fresh admission identifies
     # the request whose ASR and TTS we can score.
-    wake = stream.wait_voice_wake(fallback_start, max(0, deadline - time.monotonic()), seen, pid, lambda *_: None)
+    wake = stream.wait_voice_wake(start, max(0, deadline - time.monotonic()), seen, pid, lambda *_: None)
     if not wake or wake["event"] != "WAKE_ACCEPTED" or wake_identity(wake) is None:
-        fallback["error"] = "接口已打开会话，未取得可关联的新 WAKE_ACCEPTED"
+        attempt["error"] = "接口已打开会话，未取得可关联的新 WAKE_ACCEPTED"
         return None
-    fallback["ok"] = True
+    attempt["ok"] = True
     action("ADB 唤醒已确认，已关联本次会话")
     return wake
 
@@ -880,7 +884,9 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
     write_json(directory / "case.json", dict(case_id=case.case_id, input_mode="dialogue_voice", name=row.input_text))
     try:
         wake_path = media / "wake.wav"
-        if inherited_wake is None:
+        wake_mode = getattr(args, "wake_mode", "auto")
+        result["wake_mode"] = wake_mode if inherited_wake is None else "inherited"
+        if inherited_wake is None and wake_mode != "adb":
             if args.wake:
                 shutil.copyfile(args.wake, wake_path)
             elif available_wake_audio():
@@ -945,19 +951,25 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                 start = len(stream.items)
             if before_wake is not None:
                 before_wake()
-            if inherited_wake is None:
+            if inherited_wake is not None:
+                wake = inherited_wake
+                result["inherited_session"] = True
+            elif wake_mode == "adb":
+                action("调用 ADB 唤醒语音助手")
+                result["voice_wake_confirmed"] = None
+                wake = adb_dialogue_wake(stream, start, seen_wakes, service["pid"], result, action)
+            else:
                 action("播放唤醒词")
                 winsound.PlaySound(str(wake_path), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
                 wake = confirm_dialogue_wake(stream, start, args.wake_timeout, seen_wakes, service["pid"],
-                                            result, action, allow_adb_fallback)
-            else:
-                wake = inherited_wake
-                result["inherited_session"] = True
+                                            result, action, allow_adb_fallback and wake_mode == "auto")
             if wake is None:
                 result.update(wake_accepted=False, wake_confirmed=False, outcome="wake_unconfirmed",
                               error="未确认唤醒：未见新接纳或等待用户说话状态下的新 WAKE_DETECTED",
                               recording_end_reason="wake_timeout")
-                if result.get("adb_wake_fallback"):
+                if result.get("adb_wake"):
+                    result["error"] = "ADB 唤醒失败：" + result["adb_wake"]["error"]
+                elif result.get("adb_wake_fallback"):
                     result["error"] = "语音唤醒未确认，ADB 兜底失败：" + result["adb_wake_fallback"]["error"]
             else:
                 result["wake_confirmed"] = True if inherited_wake is None else None
@@ -1090,7 +1102,7 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                                      and wake.get("wake_sequence") is not None
                                      and e.get("wake_sequence") == wake["wake_sequence"]), None)
                     result["wake_accepted"] = accepted is not None
-                if not result.get("adb_wake_fallback"):
+                if not result.get("adb_wake_fallback") and not result.get("adb_wake"):
                     result["wake_latency_ms"] = wake_latency(events, accepted)
         if before_files is not None:
             try:
@@ -2017,6 +2029,7 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
                       wake_confirmed=rounds[0].get("wake_confirmed"), outcome=outcome,
                       voice_wake_confirmed=rounds[0].get("voice_wake_confirmed", rounds[0].get("wake_confirmed")),
                       adb_wake_fallback=rounds[0].get("adb_wake_fallback"),
+                      wake_mode=rounds[0].get("wake_mode"), adb_wake=rounds[0].get("adb_wake"),
                       rounds=list(rounds), session_close=rounds[-1].get("session_close"),
                       asr_rejected_rounds=sum(r.get("missing_asr_kind") == "backchannel_rejected" for r in rounds),
                       planned_rounds=len(case.rounds),
