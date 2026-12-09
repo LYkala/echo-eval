@@ -10,6 +10,18 @@ from echo_eval.runner.dialogue_voice import run
 from echo_eval.runner.pc2_local import voice_serial_lock
 
 
+def enable_recorder_interrupt():
+    # Agent creates this worker with CREATE_NEW_PROCESS_GROUP. Windows makes
+    # Ctrl+C ignore inheritable, even for scrcpy's separate hidden console.
+    if sys.platform != "win32":
+        return
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel.SetConsoleCtrlHandler(None, False):
+        error = ctypes.WinError(ctypes.get_last_error())
+        print(f"[echo-eval][warn] 无法恢复录屏停止信号：{error}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", dest="excel", type=Path, required=True)
@@ -20,6 +32,8 @@ def main():
     cfg = load_config(args.config)
     args.serial, args.adb = cfg.adb.resolved_serial, cfg.adb.adb_path
     args.case_video = cfg.capture.dialogue_case_video
+    if args.case_video:
+        enable_recorder_interrupt()
     args.reply_quiet_seconds = cfg.capture.dialogue_reply_quiet_sec
     print(f"主对话：用例录屏={args.case_video}，追问静候={args.reply_quiet_seconds} 秒", flush=True)
     args.audio_dir = args.excel.parent / "audio"

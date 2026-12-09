@@ -106,17 +106,21 @@ def test_upload_failed_and_stopped_voice_case(tmp_path):
     assert {call.args[2] for call in client.upload.call_args_list} == expected
 
 
-def test_cloud_capture_enables_live_scoring(tmp_path, monkeypatch):
+@pytest.mark.parametrize("video", [True, False])
+def test_cloud_capture_enables_live_scoring(tmp_path, monkeypatch, video):
     dest = tmp_path / "captures"
     monkeypatch.setattr(sys, "argv", ["worker", "--data", str(tmp_path / "dataset.csv"),
                                      "--config", "device.json", "--output", str(dest), "--case-id", "12"])
     cfg = SimpleNamespace(adb=SimpleNamespace(resolved_serial="S50", adb_path="adb"),
-                          capture=SimpleNamespace(dialogue_case_video=False, dialogue_reply_quiet_sec=9))
+                          capture=SimpleNamespace(dialogue_case_video=video, dialogue_reply_quiet_sec=9))
+    interrupt = Mock()
+    monkeypatch.setattr(cloud_voice, "enable_recorder_interrupt", interrupt)
     monkeypatch.setattr(cloud_voice, "load_config", lambda _: cfg)
     monkeypatch.setattr(cloud_voice, "voice_serial_lock", lambda _: nullcontext())
     monkeypatch.setattr(cloud_voice, "find_model_config_path", lambda: tmp_path / "model.yaml")
     def capture(args):
-        assert args.case_video is False and args.reply_quiet_seconds == 9
+        assert args.case_video is video and args.reply_quiet_seconds == 9
+        assert interrupt.call_count == int(video)
         assert args.case_id == "12" and args.wait_for_quality and args.wake.is_file()
         assert not getattr(args, "no_quality", False)
         assert args.quality_model_config == tmp_path / "model.yaml"
