@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing
 from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -21,6 +21,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from echo_eval.cloud_env_check import inspect_agent_environment
 from echo_eval.cloud_model_proxy import local_model_proxy
 from echo_eval.cloud_transport import WebSocketRpc, agent_origin
+from echo_eval.cloud_tts_proxy import local_tts_proxy
 from echo_eval.config import REPO_ROOT, apply_runtime_overrides, export_config_dict, load_config
 from echo_eval.desktop_session import SESSION_ENV, check_stop, publish_status, wait_for_change
 from echo_eval.device.adb import AdbClient, AdbError
@@ -266,7 +267,7 @@ def configure_model_relay(job: dict, folder: Path, env: dict[str, str], relay: t
 
 
 def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path, marker: Path,
-                 relay: tuple[str, str] | None = None) -> subprocess.Popen:
+                 relay: tuple[str, str] | None = None, *, resources: ExitStack) -> subprocess.Popen:
     extension = job["extension"]
     voice = job.get("taskType") == "dialogue-voice"
     if not voice and extension not in (".csv", ".xlsx", ".xlsm", ".txt"):
@@ -281,21 +282,26 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
     cfg = apply_runtime_overrides(load_config(config_path), job.get("params") or {})
     cfg.capture.local_dir = str(folder / "captures")
     cfg.precondition.cache_dir = str(REPO_ROOT / "artifacts" / "precondition_cache")
-    if not voice and not cfg.run.use_text_interface:
-        agent_log(f"任务 {job['id']}：正在同步预合成语音。")
-        count = sync_assets(client, job, "tts", folder / "tts")
-        agent_log(f"任务 {job['id']}：已同步预合成语音文件 {count} 份。")
-        if cfg.run.wake_enabled:
-            agent_log(f"任务 {job['id']}：正在同步唤醒录音。")
-            count = sync_assets(client, job, "wake", folder / "wake")
-            agent_log(f"任务 {job['id']}：已同步唤醒录音 {count} 份。")
-    cfg.tts.library_dir = str(folder / "tts")
+    plays_voice = not voice and not cfg.run.use_text_interface
+    if plays_voice and cfg.run.wake_enabled:
+        agent_log(f"任务 {job['id']}：正在同步唤醒录音。")
+        count = sync_assets(client, job, "wake", folder / "wake")
+        agent_log(f"任务 {job['id']}：已同步唤醒录音 {count} 份。")
+    library_root = folder / "tts"
+    cfg.tts.library_dir = str(library_root)
     device = folder / "device.json"
     write_json(device, export_config_dict(cfg))
     env = {**os.environ, "ECHO_EVAL_PROGRESS_FILE": str(folder / "progress.json"),
            "ECHO_EVAL_PAUSE_FILE": str(folder / "pause"), "ECHO_EVAL_WAKE_DIR": str(folder / "wake"),
            "ECHO_EVAL_APP_CLEANUP_FILE": str(folder / "case-apps.json"),
            "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONPATH": str(REPO_ROOT / "src"), "PYTHONUNBUFFERED": "1"}
+    env.pop("ECHO_EVAL_AGENT_TOKEN", None)
+    env.pop("ECHO_EVAL_TTS_FETCH_URL", None)
+    env.pop("ECHO_EVAL_TTS_FETCH_TOKEN", None)
+    if plays_voice and cfg.tts.prefer_library:
+        url, token = resources.enter_context(local_tts_proxy(client, job, library_root))
+        env["ECHO_EVAL_TTS_FETCH_URL"] = url
+        env["ECHO_EVAL_TTS_FETCH_TOKEN"] = token
     configure_model_relay(job, folder, env, relay)
     log_path = folder / "run.log"
     args = [sys.executable, "--internal-worker", str(log_path)] if getattr(sys, "frozen", False) else [
@@ -696,9 +702,9 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
         worker = None
         try:
             use_model = job.get("backend") == "vl" or needs_wake_only_model(job)
-            relay_context = local_model_proxy(client, job) if use_model else nullcontext()
-            with relay_context as relay:
-                worker = start_worker(client, job, folder, config, marker, relay)
+            with ExitStack() as resources:
+                relay = resources.enter_context(local_model_proxy(client, job)) if use_model else None
+                worker = start_worker(client, job, folder, config, marker, relay, resources=resources)
                 stopped = monitor_worker(client, job, folder, worker, uploaded, logged_errors)
             error = worker_error(folder / "run.log") if not stopped and worker.returncode not in (0, 1) else None
             if not stopped and worker.returncode not in (0, 1):

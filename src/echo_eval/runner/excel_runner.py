@@ -65,6 +65,7 @@ from echo_eval.runner.progress import (
     wait_if_paused,
 )
 from echo_eval.stimulus.audio import play_audio_file
+from echo_eval.stimulus.cloud_tts import CloudTtsLibrary, task_tts_library
 from echo_eval.stimulus.tts import TtsResult, synthesize_with_library, wav_duration_sec
 from echo_eval.stimulus.wake_audio import WakeRecordingUnavailable, select_wake_audio
 
@@ -444,6 +445,7 @@ def _read_case_device_time(adb: AdbClient, case_id: str, phase: str, *, retry_ti
 
 def _prepare_wake_attempts(
     cfg: AppConfig, steps_dir: Path, cache: _WakeAudioCache | None, *, attempts: int = 2,
+    cloud_tts: CloudTtsLibrary | None = None,
 ) -> list[dict[str, Any]]:
     recordings = []
     for attempt in range(1, attempts + 1):
@@ -469,6 +471,11 @@ def _prepare_wake_attempts(
         except FileNotFoundError:
             fallback = None
     if fallback is None:
+        if cloud_tts is not None:
+            cloud_tts.prepare(
+                "_wake_", [(0, cfg.run.wake_text)], backend=cfg.tts.backend, voice=cfg.tts.voice,
+                retry_after_failure=False,
+            )
         fallback = synthesize_with_library(
             str(cfg.run.wake_text), wake_wav,
             backend=cfg.tts.backend, voice=cfg.tts.voice, rate=cfg.tts.rate,
@@ -553,8 +560,18 @@ def _capture_one_case(
     asr_enabled = cfg.asr.enabled and not text_mode
     wake_enabled = cfg.run.wake_enabled and not text_mode
     wake_check_enabled = cfg.run.wake_check_enabled is not False
+    cloud_tts = task_tts_library(cfg.tts.library_dir) if not text_mode and cfg.tts.prefer_library and case.steps else None
+    if cloud_tts is not None:
+        _prog_device(
+            case, index=case_index, total=case_total, device_status="running",
+            device_label=f"同步本用例预合成语音（{case_index}/{case_total}）", status="running",
+        )
+        cloud_tts.prepare(
+            case.case_id, ((i, step.text) for i, step in enumerate(case.steps, 1)),
+            backend=cfg.tts.backend, voice=cfg.tts.voice,
+        )
     wake_recordings = _prepare_wake_attempts(
-        cfg, steps_dir, wake_audio_cache, attempts=2 if wake_check_enabled else 1,
+        cfg, steps_dir, wake_audio_cache, attempts=2 if wake_check_enabled else 1, cloud_tts=cloud_tts,
     ) if wake_enabled else []
 
     case_payload = {

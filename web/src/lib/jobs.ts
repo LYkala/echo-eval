@@ -682,9 +682,9 @@ function hydrateJob(job: JobMeta, includeMetrics: boolean): JobMeta {
   return job;
 }
 
-export function readJob(id: string, { includeAgentTasks = false } = {}): JobMeta | null {
+export function readJob(id: string, { includeAgentTasks = false, includeMetrics = true } = {}): JobMeta | null {
   const job = readStoredRunJob(id);
-  return job && (job.taskType !== "agent-task" || includeAgentTasks) ? hydrateJob(job, true) : null;
+  return job && (job.taskType !== "agent-task" || includeAgentTasks) ? hydrateJob(job, includeMetrics) : null;
 }
 
 export function setJobCaseVerdict(id: string, caseId: string, verdict: ManualCaseVerdict | null): boolean {

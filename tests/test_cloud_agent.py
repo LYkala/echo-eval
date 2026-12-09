@@ -1,8 +1,10 @@
 import json
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.error import URLError
+from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
 
@@ -182,7 +184,8 @@ def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cloud_agent.subprocess, "Popen", popen)
     config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
-    assert cloud_agent.start_worker(Client(), job, tmp_path, config, marker) is launched
+    with ExitStack() as resources:
+        assert cloud_agent.start_worker(Client(), job, tmp_path, config, marker, resources=resources) is launched
 
 
 @pytest.mark.parametrize(("params", "uses_relay"), [
@@ -251,6 +254,68 @@ def test_mock_job_uses_cloud_model_only_for_enabled_wake_check(tmp_path, monkeyp
     assert model_requests == (expected if uses_relay else [])
 
 
+@pytest.mark.parametrize(("text_mode", "prefer_library"), [(False, True), (False, False), (True, True)])
+def test_claim_prepares_dataset_and_wake_without_eager_tts_sync(tmp_path, monkeypatch, text_mode, prefer_library):
+    downloads = []
+    marker = tmp_path / "active.json"
+    job = {"id": "job_test", "attempt": 1, "claimId": "test", "taskType": "sec-control",
+           "extension": ".csv", "backend": "mock",
+           "params": {"use_text_interface": text_mode, "tts_prefer_library": prefer_library, "wake_enabled": True}}
+    folder = tmp_path / job["id"] / "1"
+    should_fetch_tts = not text_mode and prefer_library
+    expected_startup = [("dataset", "")] if text_mode else [("dataset", ""), ("wake", ""), ("wake", "test.wav")]
+    worker = SimpleNamespace(returncode=0)
+    child_env = {}
+
+    class Client:
+        def download(self, _job, kind, dest=None, name=""):
+            downloads.append((kind, name))
+            if kind == "wake" and dest is None:
+                return {"files": ["test.wav"]}
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"fixture")
+            return {}
+
+        def post(self, action, **payload):
+            if action == "finish":
+                assert payload.get("exitCode") == 0, payload.get("error")
+            return {}
+
+    def launch(_args, *, env, **_kwargs):
+        assert downloads == expected_startup
+        assert "ECHO_EVAL_AGENT_TOKEN" not in env
+        assert ("ECHO_EVAL_TTS_FETCH_URL" in env) is should_fetch_tts
+        assert ("ECHO_EVAL_TTS_FETCH_TOKEN" in env) is should_fetch_tts
+        assert cloud_agent.read_json(folder / "device.json")["tts"]["library_dir"] == str(folder / "tts")
+        child_env.update(env)
+        return worker
+
+    def monitor(*_args):
+        assert downloads == expected_startup
+        if should_fetch_tts:
+            request = Request(
+                child_env["ECHO_EVAL_TTS_FETCH_URL"], data=b'{"name":"case.wav"}',
+                headers={"Authorization": f"Bearer {child_env['ECHO_EVAL_TTS_FETCH_TOKEN']}"},
+            )
+            with build_opener(ProxyHandler({})).open(request, timeout=2) as response:
+                assert response.status == 204
+            assert (folder / "tts" / "case.wav").read_bytes() == b"fixture"
+        return False
+
+    monkeypatch.setenv("ECHO_EVAL_AGENT_TOKEN", "test-only")
+    monkeypatch.setattr(cloud_agent.subprocess, "Popen", launch)
+    monkeypatch.setattr(cloud_agent, "monitor_worker", monitor)
+    monkeypatch.setattr(cloud_agent, "upload_results", lambda *_args, **_kwargs: set())
+    config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
+
+    cloud_agent.run_claim(Client(), {"job": job, "state": "claimed"}, marker, config, recover=False)
+
+    assert downloads == expected_startup + ([("tts", "case.wav")] if should_fetch_tts else [])
+    if should_fetch_tts:
+        with pytest.raises(URLError):
+            build_opener(ProxyHandler({})).open(child_env["ECHO_EVAL_TTS_FETCH_URL"], timeout=1)
+
+
 def test_finished_upload_preserves_case_even_when_video_exceeds_limit(tmp_path, monkeypatch):
     class Client:
         def __init__(self):
@@ -317,7 +382,7 @@ def test_stop_runs_site_app_cleanup_after_worker_exits(tmp_path, monkeypatch):
         process.returncode = 2
         events.append("stopped")
 
-    def start(client, job, folder, config, marker, relay):
+    def start(client, job, folder, config, marker, relay, *, resources):
         (folder / "case-apps.json").touch()
         return worker
 

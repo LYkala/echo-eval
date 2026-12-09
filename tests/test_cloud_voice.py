@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import sys
 import json
 import pytest
+from contextlib import ExitStack
 from pathlib import Path
 
 from echo_eval import cloud_agent
@@ -178,8 +179,10 @@ def test_worker_selects_cloud_audio_only_when_configured(tmp_path, monkeypatch, 
     monkeypatch.delenv("ECHO_EVAL_AUDIO_PROFILE", raising=False)
     launch = Mock()
     monkeypatch.setattr(cloud_agent.subprocess, "Popen", launch)
-    cloud_agent.start_worker(client, job, tmp_path, cloud_agent.REPO_ROOT/"configs/device.yaml.example",
-                             tmp_path/"marker.json", ("http://127.0.0.1:18181/v1", "short-lived-token"))
+    with ExitStack() as resources:
+        cloud_agent.start_worker(client, job, tmp_path, cloud_agent.REPO_ROOT/"configs/device.yaml.example",
+                                 tmp_path/"marker.json", ("http://127.0.0.1:18181/v1", "short-lived-token"),
+                                 resources=resources)
     env = launch.call_args.kwargs["env"]
     profiles = json.loads(Path(env["VL_EVAL_CONFIG"]).read_text("utf8"))["models"]
     assert "vl_eval" in profiles

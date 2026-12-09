@@ -61,12 +61,12 @@ function envCheckReport(body: { items?: unknown; error?: unknown }): { items: En
   return { items, error };
 }
 
-function getClaim(req: Request, id: string, claim: string): JobMeta | null {
+function getClaim(req: Request, id: string, claim: string, { includeMetrics = true } = {}): JobMeta | null {
   if (typeof id !== "string" || !safeJob.test(id) || typeof claim !== "string" || !claim) return null;
   const agentId = agentFor(req);
   const connectionId = req.headers.get("x-echo-agent-connection");
   if (!agentId || !connectionId || getAgentState(agentId)?.connectionId !== connectionId) return null;
-  const job = readJob(id, { includeAgentTasks: true });
+  const job = readJob(id, { includeAgentTasks: true, includeMetrics });
   return job?.status === "running" && job.remote?.agentId === agentId && job.remote?.claimId === claim ? job : null;
 }
 
@@ -80,13 +80,40 @@ function remapCase(job: JobMeta, caseId: string): string {
   return fs.existsSync(path.join(dir, job.taskType === "dialogue-voice" ? "voice.json" : "case.json")) ? dir : "";
 }
 
+function isTransferableAsset(name: string): boolean {
+  return name === "index.json" || /\.(wav|mp3|m4a|ogg|flac|aac|webm)$/i.test(name);
+}
+
 function listFiles(root: string, rel = ""): string[] {
   if (!fs.existsSync(path.join(root, rel))) return [];
   return fs.readdirSync(path.join(root, rel), { withFileTypes: true }).flatMap((entry) => {
     const file = rel ? `${rel}/${entry.name}` : entry.name;
     if (entry.isDirectory()) return listFiles(root, file);
-    return entry.isFile() && (/\.(wav|mp3|m4a|ogg|flac|aac|webm)$/i.test(file) || file === "index.json") ? [file] : [];
+    return entry.isFile() && isTransferableAsset(file) ? [file] : [];
   });
+}
+
+function resolveTtsAsset(root: string, name: string): string | null {
+  if (!isTransferableAsset(name) || name.includes("\\") || name.includes(":") || name.includes("\0")) return null;
+  const parts = name.split("/");
+  if (parts.some((part) => !part || part === "." || part === "..")) return null;
+
+  try {
+    const library = fs.realpathSync.native(root);
+    const directories = parts.slice(0, -1);
+    let folder = library;
+    for (const directory of directories) {
+      folder = path.join(folder, directory);
+      if (!fs.lstatSync(folder).isDirectory()) return null;
+    }
+    const file = path.join(folder, parts[parts.length - 1]);
+    if (!fs.lstatSync(file).isFile()) return null;
+    const resolved = fs.realpathSync.native(file);
+    return path.relative(library, resolved).split(path.sep).join("/") === name ? resolved : null;
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "ELOOP", "ENAMETOOLONG"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
+    throw error;
+  }
 }
 
 function syncProgress(job: JobMeta, incoming: JobProgress) {
@@ -347,19 +374,19 @@ export async function GET(req: Request) {
   if (!isAgentBridgeRequest(req)) return json({ error: "请通过 /ws/agent 连接" }, 426);
   if (!agentFor(req)) return json({ error: "Agent 认证失败" }, 401);
   const q = new URL(req.url).searchParams;
-  const job = getClaim(req, q.get("job") || "", q.get("claim") || "");
+  const kind = q.get("kind") || "dataset";
+  const name = q.get("name");
+  const job = getClaim(req, q.get("job") || "", q.get("claim") || "", { includeMetrics: !(kind === "tts" && name) });
   if (!job) return json({ error: "领用已失效" }, 409);
   if (job.taskType === "agent-task") return json({ error: "任务式评测没有评测集或语音素材" }, 404);
-  const kind = q.get("kind") || "dataset";
   let file: string;
   if (kind === "dataset") file = resolveJobDataset(job);
   else if (Object.hasOwn(assetRoots, kind)) {
     const root = kind === "wake" ? path.join(webDataRoot(), assetRoots[kind]) : path.join(repoRoot(), assetRoots[kind]);
-    const files = listFiles(root);
-    const name = q.get("name");
-    if (!name) return json({ files });
-    if (!files.includes(name)) return json({ error: "素材不存在" }, 404);
-    file = path.join(root, name);
+    if (!name) return json({ files: listFiles(root) });
+    const asset = kind === "tts" ? resolveTtsAsset(root, name) : listFiles(root).includes(name) && path.join(root, name);
+    if (!asset) return json({ error: "素材不存在" }, 404);
+    file = asset;
   } else return json({ error: "未知资源" }, 400);
   const stream = Readable.toWeb(fs.createReadStream(file)) as ReadableStream<Uint8Array>;
   return new NextResponse(stream, { headers: { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" } });

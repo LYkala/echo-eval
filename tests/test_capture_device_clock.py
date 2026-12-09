@@ -42,7 +42,8 @@ def test_same_second_capture_retry_does_not_inherit_old_timing(tmp_path, monkeyp
     assert old_timing.is_file()
 
 
-def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cloud_assets", [False, True])
+def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypatch, cloud_assets):
     config_path = tmp_path / "device.yaml"
     config_path.write_text("adb:\n  host: test-device\n", encoding="utf-8")
     cfg = load_config(config_path)
@@ -59,6 +60,12 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     events = []
     reference = datetime(2020, 1, 1, tzinfo=timezone.utc)
     timestamps = iter(reference + timedelta(seconds=s) for s in (0, 1.125, 2.875, 4.125, 5))
+
+    def prefetch(case_id, steps, **_):
+        events.append(("prefetch", case_id, list(steps)))
+
+    library = SimpleNamespace(prepare=prefetch) if cloud_assets else None
+    monkeypatch.setattr(excel_runner, "task_tts_library", lambda _: library)
 
     def read_clock():
         events.append("device clock")
@@ -122,7 +129,8 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     )
     capture = excel_runner.capture_one_case(case, cfg, case_index=1, case_total=1)
 
-    assert events == [
+    prefetch_events = [("prefetch", "DEV-001", [(1, "first"), (2, "second")])] if cloud_assets else []
+    assert events == prefetch_events + [
         "device clock", "record",
         "device state", "device clock", "first.wav", "device clock", ("wait", 2.0), "device state",
         "device state", "device clock", "second.wav", "device clock", ("wait", 2.0), "device state",
