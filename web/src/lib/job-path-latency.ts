@@ -8,6 +8,7 @@ export type JobPathLatency = Record<CorpusPath, { count: number; meanMs: number 
 type StepKey = { index?: number; source_row?: number; round_index?: number };
 type Latency = StepKey & {
   mode?: string;
+  start_event?: string;
   status?: string;
   start_at?: string;
   action_started_at?: string;
@@ -18,12 +19,13 @@ type Latency = StepKey & {
 };
 type TimelineStep = StepKey & {
   latency?: Latency;
+  broadcast_started_at?: string;
   latency_started_at?: string;
   play_ended_at?: string;
   latency_start_offset_sec?: number;
   play_end_offset_sec?: number;
 };
-type LatencySummary = { mode?: string; enabled?: boolean; utterances?: Latency[] };
+type LatencySummary = { mode?: string; start_event?: string; enabled?: boolean; utterances?: Latency[] };
 type CaseEvidence = {
   path_labels?: string[];
   steps?: StepKey[];
@@ -72,12 +74,14 @@ function timestamp(value: unknown): { epochMs: number; fractionUs: number } | un
   return { epochMs, fractionUs: Number((match[3] ?? "").slice(0, 6).padEnd(6, "0")) };
 }
 
-function latencyMilliseconds(row: Latency, step: TimelineStep | undefined, mode: string | undefined): number | undefined {
+function latencyMilliseconds(row: Latency, step: TimelineStep | undefined, summary: LatencySummary | undefined): number | undefined {
   const recorded = step?.latency;
   const status = row.status ?? recorded?.status;
   if (status && status !== "measured" && status !== "action_before_start") return undefined;
 
-  const start = timestamp(row.start_at) ?? timestamp(recorded?.start_at)
+  const startEvent = row.start_event ?? recorded?.start_event ?? summary?.start_event;
+  const broadcastStart = startEvent === "text_broadcast_start" ? timestamp(step?.broadcast_started_at) : undefined;
+  const start = timestamp(row.start_at) ?? timestamp(recorded?.start_at) ?? broadcastStart
     ?? timestamp(step?.latency_started_at) ?? timestamp(step?.play_ended_at);
   const end = timestamp(row.action_started_at) ?? timestamp(recorded?.action_started_at);
   if (start && end) {
@@ -85,7 +89,7 @@ function latencyMilliseconds(row: Latency, step: TimelineStep | undefined, mode:
   }
 
   // Older offline measurements used offsets on the same recording clock.
-  if (status !== "measured" || (row.mode ?? recorded?.mode ?? mode) !== "offline_video") return undefined;
+  if (status !== "measured" || (row.mode ?? recorded?.mode ?? summary?.mode) !== "offline_video") return undefined;
   const startOffset = row.start_offset_sec ?? row.latency_start_offset_sec ?? row.play_end_offset_sec
     ?? recorded?.start_offset_sec ?? recorded?.latency_start_offset_sec ?? recorded?.play_end_offset_sec
     ?? step?.latency_start_offset_sec ?? step?.play_end_offset_sec;
@@ -142,7 +146,7 @@ async function readSamples({ dir, pathLabels }: CaseCapture): Promise<Sample[]> 
   for (const index of indices) {
     const step = timelineSteps.get(index);
     const recorded = summarySteps.get(index) ?? {};
-    const milliseconds = latencyMilliseconds(recorded, step, summary?.mode);
+    const milliseconds = latencyMilliseconds(recorded, step, summary);
     if (milliseconds === undefined) continue;
 
     const caseStep = caseSteps.get(index);

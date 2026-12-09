@@ -252,7 +252,7 @@ def run_coverage(
                 raw, [{
                     "index": step, "text": utterance,
                     "broadcast_started_at": start.isoformat(),
-                    "latency_started_at": end.isoformat(),
+                    "broadcast_returned_at": end.isoformat(),
                 }],
                 text_mode=True, enabled=False, window_sec=time.monotonic() - end_observed,
             )

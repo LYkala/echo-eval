@@ -224,7 +224,7 @@ def test_samples_device_clock_and_reports_secperf_after_verify_before_restoring(
         assert raw == "secperf fixture"
         assert steps == [{
             "index": 1, "text": "点搜索",
-            "broadcast_started_at": start.isoformat(), "latency_started_at": end.isoformat(),
+            "broadcast_started_at": start.isoformat(), "broadcast_returned_at": end.isoformat(),
         }]
         assert text_mode and not enabled and window_sec >= 0
         return {"utterances": [{"cloud": cloud}]}

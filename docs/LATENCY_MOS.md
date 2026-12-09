@@ -13,9 +13,9 @@ ASR 默认 `capture_mode: offline`：录屏结束后按同样时间轴从 `captu
 
 ## P2 端到端时延（SecPerf）
 
-语音播放结束或 ADB 文字广播返回后，立即通过 `adb shell date +%s.%N` 读取 S50 系统时间作为时延起点。用例结束后读取 `files/secperf/secperf.log`，按语料文本和下发时间找到 `ASR ENTRY`，再按 `trace` 取首个目标动作的 `ACTION START.epochMs`。
+文字模式在调用 ADB 文字接口前读取 S50 系统时间作为时延起点。语音模式在播放结束后立即读取。两种模式都通过 `adb shell date +%s.%N` 取时。用例结束后读取 `files/secperf/secperf.log`，按语料文本和下发时间找到 `ASR ENTRY`，再按 `trace` 取首个目标动作的 `ACTION START.epochMs`。
 
-日志未提供 `trace` 时，用设备时间和语料长度核对唯一的 `INTENT START`。文字模式在 ADB 下发前后采样的区间内查找，语音模式在本句播放和观察区间内查找。快路径核对本地意图和执行计划，慢路径核对同一云会话的截图上传、任务下发与回传。云端解析的准备截图从目标动作中排除。两个时间统一为 UTC 后相减，详情和导出以北京时间展示。
+日志未提供 `trace` 时，用设备时间和语料长度核对唯一的 `INTENT START`。文字模式在 ADB 下发前后采样的区间内查找，并用接口返回时间计算后续观察窗口。语音模式在本句播放和观察区间内查找。快路径核对本地意图和执行计划，慢路径核对同一云会话的截图上传、任务下发与回传。云端解析的准备截图从目标动作中排除。两个时间统一为 UTC 后相减，详情和导出以北京时间展示。
 
 有 `turn_` 或 `plan_is_` 目标动作的端侧直达标为快路径，有 `cloud_` 目标动作的语料标为慢路径。日志读取失败、无法唯一关联或未见目标动作时，保留相应状态。若动作早于采到的起点，保留原始差值并标记为「动作早于起点」。这些差值不计入平均时延。
 
@@ -23,7 +23,7 @@ ASR 默认 `capture_mode: offline`：录屏结束后按同样时间轴从 `captu
 
 日志出现云端处理证据时，用例详情和任务式评测详情会逐句显示截图上传、业务报文、云侧回包和云控执行，批量结果导出也包含这四项。同一 `clientSessionId` 用于关联上传、`TaskAssignment` 和业务回包。报文的 `fileUUID` 与上传记录一致时标为带图发出，显式的 `fileUUID=-` 标为无图发出。云控状态使用可关联的 `cloud_*` 执行计划及其 `CONTROL END` 结果。
 
-证据保存在 `timeline.steps[].latency`、`latency_summary.json` 和 `report.md` 中。
+旧任务中以接口返回时刻为起点的记录按保存的口径展示。证据保存在 `timeline.steps[].latency`、`latency_summary.json` 和 `report.md` 中。
 
 ## P3 TTS MOS
 
