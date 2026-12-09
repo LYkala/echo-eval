@@ -97,3 +97,72 @@ def test_missing_and_ambiguous_event_data_does_not_invent_latency_or_path():
     inaccessible = summarize_secperf("", steps, text_mode=True, enabled=True, window_sec=12, read_error="run-as failed")
     assert inaccessible["utterances"][0]["status"] == "log_unavailable"
     assert inaccessible["utterances"][0]["error"] == "run-as failed"
+
+
+def compact_intent(ms, text_len, actions="[]"):
+    return [
+        event(ms, "-", "INTENT", "START", f"thread=agent textLen={text_len}"),
+        event(ms + 1, "-", "INTENT", "END",
+              f"thread=agent matched={'false' if actions == '[]' else 'true'} actions={actions}"),
+    ]
+
+
+def compact_operation(ms, plan, action):
+    return [line + " thread=agent" for line in operation(ms, "-", plan, action)]
+
+
+def compact_cloud(ms, reply_session="session-1"):
+    return [
+        event(ms, "-", "CLOUD", "SCREENSHOT_UPLOAD_OK", "clientSessionId=session-1 fileUUID=image-1"),
+        event(ms + 100, "-", "CLOUD", "TX_WRITTEN",
+              "clientSessionId=session-1 fileUUID=image-1 messageType=TaskAssignment"),
+        event(ms + 500, "-", "CLOUD", "RX_RECEIVED",
+              f"clientSessionId={reply_session} messageType=UserOutput streamStatus=Completed"),
+    ]
+
+
+def test_compact_text_log_matches_fast_and_cloud_actions_when_trace_is_absent():
+    raw = "\n".join([
+        *compact_intent(150, 4, "[sys_volume_up, sys_volume_down]"),
+        *compact_operation(172, "plan_is_123_1", "sys_volume_up"),
+        *compact_intent(1050, 4),
+        *compact_operation(1070, "plan_123_2", "gui_screenshot"),
+        *compact_cloud(1200),
+        *compact_operation(1720, "cloud_command", "gui_click_by_point"),
+    ])
+    steps = [text_step(1, "调高音量", 100, 240), text_step(2, "点击播放", 1000, 1140)]
+    summary = summarize_secperf(raw, steps, text_mode=True, enabled=True, window_sec=8)
+
+    fast, slow = summary["utterances"]
+    assert fast["status"] == "action_before_start"
+    assert fast["action_started_at"] == "2026-12-02T06:00:00.172000+00:00"
+    assert fast["latency_sec"] == -0.068
+    assert slow["status"] == "measured"
+    assert slow["action_started_at"] == "2026-12-02T06:00:01.720000+00:00"
+    assert slow["latency_sec"] == 0.58
+    assert [fast["actual_path"], slow["actual_path"]] == ["fast", "slow"]
+    assert [fast["match_source"], slow["match_source"]] == ["intent_window", "intent_window"]
+    assert slow["intent_started_at"] == "2026-12-02T06:00:01.050000+00:00"
+
+
+def test_compact_log_does_not_use_an_ambiguous_intent_or_an_unrelated_cloud_reply():
+    raw = "\n".join([
+        *compact_intent(150, 4),
+        *compact_operation(164, "plan_123_2", "gui_screenshot"),
+        *compact_cloud(175, reply_session="other-session"),
+        *compact_operation(690, "cloud_unrelated", "gui_click_by_point"),
+        *compact_intent(1040, 4, "[sys_volume_down]"),
+        *compact_intent(1050, 4, "[sys_volume_up]"),
+        *compact_operation(1070, "plan_is_123_3", "sys_volume_up"),
+        *compact_intent(2040, 2, "[sys_volume_up]"),
+        *compact_operation(2070, "plan_is_123_4", "sys_volume_up"),
+    ])
+    steps = [
+        text_step(1, "点击播放", 100, 250),
+        text_step(2, "调高音量", 1000, 1150),
+        text_step(3, "调高音量", 2000, 2150),
+    ]
+    summary = summarize_secperf(raw, steps, text_mode=True, enabled=True, window_sec=8)
+
+    assert [row["status"] for row in summary["utterances"]] == ["no_action", "ambiguous_trace", "no_trace"]
+    assert all(row["action_started_at"] is None for row in summary["utterances"])

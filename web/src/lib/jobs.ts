@@ -1101,6 +1101,8 @@ export function rerunJobOverwrite(
 
   const results = [...(job.results || [])];
   const previousProgress = readProgress(job.id) || job.progress;
+  const resultById = new Map(results.map((row) => [row.case_id, row]));
+  const progressById = new Map((previousProgress?.cases ?? []).map((row) => [row.case_id, row]));
   const originalCaseId = job.caseId;
   const datasetPath = resolveJobDataset(job);
   let caseIds: string[] = [];
@@ -1124,8 +1126,6 @@ export function rerunJobOverwrite(
     }
     const originalIds: string[] = JSON.parse(scope.stdout.trim().split(/\r?\n/).at(-1) ?? "[]");
     if (!originalIds.length) throw new Error("原评测集没有可执行的用例");
-    const resultById = new Map(results.map((row) => [row.case_id, row]));
-    const progressById = new Map((previousProgress?.cases ?? []).map((row) => [row.case_id, row]));
     caseIds = originalIds.filter((id) => {
       const status = getJobCaseStatus(resultById.get(id), progressById.get(id), job.status, getManualCaseVerdict(job, id));
       return mode === "non_success" ? status !== "passed" : status === mode;
@@ -1154,17 +1154,50 @@ export function rerunJobOverwrite(
   const selectionPath = path.join(dir, "rerun.case-ids.json");
   fs.writeFileSync(selectionPath, JSON.stringify(caseIds), "utf-8");
   const rerunIds = new Set(caseIds);
+  const startedAt = new Date().toISOString();
+  const pendingProgress = mergeProgressForRerun(previousProgress, {
+    total: caseIds.length,
+    done: 0,
+    device_done: 0,
+    judge_done: 0,
+    current_index: 0,
+    current_case_id: "",
+    current_name: "",
+    phase: "queued",
+    phase_label: "排队中（覆盖重跑）",
+    device_phase_label: "设备：等待开始",
+    judge_phase_label: "评判：等待",
+    updated_at: startedAt,
+    cases: caseIds.map((id, index) => ({
+      index: index + 1,
+      case_id: id,
+      name: progressById.get(id)?.name ?? resultById.get(id)?.name ?? id,
+      status: "pending",
+      phase: "pending",
+      phase_label: "等待设备执行",
+      device_status: "pending",
+      device_label: "等待",
+      judge_status: "pending",
+      judge_label: "等待",
+      path_labels: progressById.get(id)?.path_labels ?? resultById.get(id)?.path_labels ?? [],
+    })),
+  }, caseIds);
+  const resetResults = results.map((row): JobCaseResult => rerunIds.has(row.case_id)
+    ? { case_id: row.case_id, name: row.name, path_labels: row.path_labels, passed: null, run_dir: "" }
+    : row);
 
   // Keep full history on disk; do not narrow job.caseId to the rerun subset.
+  // Reset selected capture references before the runner can fail or report progress.
   job.status = "running";
   job.completed = false;
   job.pauseSupported = true;
-  job.startedAt = new Date().toISOString();
+  job.startedAt = startedAt;
   job.finishedAt = undefined;
   job.error = undefined;
   job.datasetSourcePath = datasetSourcePath;
-  job.results = results;
-  job.progress = previousProgress;
+  job.results = resetResults;
+  job.progress = pendingProgress;
+  if (pendingProgress) writeProgress(job.id, pendingProgress);
   if (job.manualVerdicts) {
     for (const id of rerunIds) delete job.manualVerdicts[id];
   }
@@ -1223,19 +1256,6 @@ export function rerunJobOverwrite(
     latest.finishedAt = new Date().toISOString();
     latest.caseId = originalCaseId;
 
-    const incomingProgress = readProgress(job.id);
-    const mergedProgress = mergeProgressForRerun(
-      previousProgress,
-      incomingProgress,
-      caseIds
-    );
-    if (mergedProgress) {
-      writeProgress(job.id, mergedProgress);
-      latest.progress = mergedProgress;
-    } else {
-      latest.progress = incomingProgress;
-    }
-
     let newRows: JobCaseResult[] = [];
     let fatalReason: string | undefined;
     try {
@@ -1254,9 +1274,27 @@ export function rerunJobOverwrite(
       latest.error = String(e);
     }
 
-    // Always start from the pre-rerun full result list, then overwrite only
-    // the rerun case ids (summary may contain only the subset).
-    const byId = new Map(results.map((r) => [r.case_id, r]));
+    const interrupted = code !== 0 && !newRows.length;
+    const interruptionReason = fatalReason
+      ? `重跑中断，${fatalReason}`
+      : `重跑中断（退出码 ${code ?? "未知"}）。详情见任务日志。`;
+    let incomingProgress = readProgress(job.id) || pendingProgress;
+    if (interrupted && latest.status !== "cancelled" && incomingProgress?.phase === "queued") {
+      incomingProgress = {
+        ...incomingProgress,
+        phase: "error",
+        phase_label: "重跑中断",
+        cases: incomingProgress.cases.map((row) => rerunIds.has(row.case_id) && row.status === "pending"
+          ? { ...row, status: "error", device_status: "error", judge_status: "skipped", error: interruptionReason }
+          : row),
+      };
+    }
+    latest.progress = mergeProgressForRerun(previousProgress, incomingProgress, caseIds);
+    if (latest.progress) writeProgress(job.id, latest.progress);
+
+    // The summary may contain only the rerun cases. Keep the siblings and
+    // leave selected cases with no new capture empty.
+    const byId = new Map(resetResults.map((r) => [r.case_id, r]));
     for (const r of latest.results || []) {
       if (r?.case_id && !byId.has(r.case_id)) byId.set(r.case_id, r);
     }
@@ -1297,12 +1335,9 @@ export function rerunJobOverwrite(
       return;
     }
 
-    const interrupted = code !== 0 && !newRows.length;
     latest.status = interrupted ? "error" : statusFromResults(latest, code);
     if (!latest.error && interrupted) {
-      latest.error = fatalReason
-        ? `重跑中断，${fatalReason}`
-        : `重跑中断（退出码 ${code ?? "未知"}）。详情见任务日志。`;
+      latest.error = interruptionReason;
     } else if (!latest.error && code === 2) {
       const rerunErrors = newRows.filter((row) => row.passed === null).length;
       latest.error = `本次重跑已完成，${rerunErrors} 条用例执行出错。可筛选「错误」查看详情。`;
@@ -1515,10 +1550,13 @@ export function getCaseDetail(jobId: string, caseId: string) {
   const job = readJob(jobId);
   if (!job) return null;
   let row = job.results.find((r) => r.case_id === caseId);
-  let runDir = (row?.run_dir || "").trim();
+  const progress = job.progress?.cases?.find((c) => c.case_id === caseId);
+  let runDir = (row?.run_dir || progress?.run_dir || "").trim();
   if (!runDir || !fs.existsSync(runDir)) {
-    const fromProgress = job.progress?.cases?.find((c) => c.case_id === caseId)?.run_dir;
-    runDir = (fromProgress || findCaseRunDir(caseId, job.startedAt || job.createdAt)).trim();
+    // Current attempts record their capture in progress. Recovering a
+    // directory by case ID here could pick up an earlier attempt's timeline.
+    if (progress?.path_labels !== undefined || row?.path_labels !== undefined) return null;
+    runDir = findCaseRunDir(caseId, job.startedAt || job.createdAt);
   }
   if (!runDir || !fs.existsSync(runDir)) return null;
   if (!row) {

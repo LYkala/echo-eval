@@ -11,6 +11,23 @@ from echo_eval.precondition import deterministic
 from echo_eval.runner import excel_runner
 
 
+def test_same_second_capture_retry_does_not_inherit_old_timing(tmp_path, monkeypatch):
+    monkeypatch.setattr(excel_runner, "_run_id", lambda: "20261208_131954")
+    root = tmp_path / "captures"
+    original = excel_runner._new_capture_dir(root, "DEV-001")
+    old_timing = original / "latency_summary.json"
+    old_timing.write_text('{"utterances":[{"start_at":"2026-12-08T13:19:54.900Z"}]}', encoding="utf-8")
+
+    rerun = excel_runner._new_capture_dir(root, "DEV-001")
+
+    assert original.name == "20261208_131954_DEV-001"
+    assert rerun.name.startswith("20261208_131954_")
+    assert rerun.name.endswith("_DEV-001")
+    assert rerun != original
+    assert not any(rerun.iterdir())
+    assert old_timing.is_file()
+
+
 def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypatch):
     config_path = tmp_path / "device.yaml"
     config_path.write_text("adb:\n  host: test-device\n", encoding="utf-8")
