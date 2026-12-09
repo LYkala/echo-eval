@@ -18,7 +18,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string; cl
   if (!agentId || !/^job_[0-9A-Za-z_-]+$/.test(id)) {
     return NextResponse.json({ error: "Agent 认证失败" }, { status: 401 });
   }
-  const job = readJob(id);
+  const job = readJob(id, { includeAgentTasks: true });
   if (job?.status !== "running" || job.remote?.agentId !== agentId || job.remote.claimId !== claim || job.backend === "mock") {
     return NextResponse.json({ error: "任务或模型评判领用无效" }, { status: 409 });
   }

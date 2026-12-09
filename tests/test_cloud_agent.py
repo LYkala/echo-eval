@@ -1,5 +1,7 @@
 import json
 import sys
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -32,7 +34,7 @@ def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
     cloud_agent.main()
 
     assert claims == [(action, {"deviceOk": True, "detail": "device ready", "s50Ip": "192.0.2.42",
-                                "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt"})
+                                "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True})
                       for action in ("heartbeat", "claim")]
 
 
@@ -110,8 +112,10 @@ def test_startup_adb_failure_recovers_in_same_session(tmp_path, monkeypatch):
     cloud_agent.main()
 
     assert reports == [
-        {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt"},
-        {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt"},
+        {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, "envCheckSupported": True,
+         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True},
+        {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True,
+         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True},
     ]
 
 
@@ -148,7 +152,8 @@ def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkey
     job = {"id": "job_test", "claimId": "test"}
 
     assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is False
-    assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt"}]
+    assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, "envCheckSupported": True,
+                         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True}]
 
 
 def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):
@@ -262,3 +267,78 @@ def test_stop_runs_site_app_cleanup_after_worker_exits(tmp_path, monkeypatch):
     cloud_agent.run_claim(Client(), {"job": job, "state": "claimed"}, tmp_path / "active.json",
                           tmp_path / "device.yaml", recover=False)
     assert events == ["stopped", "cleaned", "finished"]
+
+
+def test_agent_task_uses_laptop_config_and_uploads_images_before_final_events(tmp_path, monkeypatch):
+    config = tmp_path / "field-device.yaml"
+    config.touch()
+    marker = tmp_path / "active.json"
+    job = {"id": "job_task", "attempt": 1, "claimId": "test", "taskType": "agent-task", "backend": "vl",
+           "task": "打开音乐"}
+    folder = marker.parent / job["id"] / "1"
+    initial = {"type": "screenshot", "step": 0, "image": "initial.png"}
+    result = {"type": "result", "outcome": "succeeded", "reason": "已打开音乐"}
+    observed = []
+
+    class Client:
+        def post(self, action, **payload):
+            if action == "progress":
+                return {}
+            assert action == "finish"
+            assert payload["agentTaskEvents"] == [initial, result]
+            assert payload["exitCode"] == 0
+            observed.append("finished")
+            return {"ok": True}
+
+        def upload(self, _job, case_id, name, file):
+            assert case_id == "agent-task"
+            assert name == "initial.png"
+            assert file.read_bytes() == b"test-png"
+            observed.append("uploaded")
+
+    def spawn(args, **options):
+        assert args[args.index("--config") + 1] == str(config.resolve())
+        assert json.loads(Path(args[args.index("--input-file") + 1]).read_text(encoding="utf-8")) == {"task": job["task"]}
+        relay = Path(options["env"]["VL_EVAL_CONFIG"])
+        assert json.loads(relay.read_text(encoding="utf-8"))["models"]["vl_eval"]["base_url"] == "http://127.0.0.1:1/v1"
+        (folder / "initial.png").write_bytes(b"test-png")
+        (folder / "events.jsonl").write_text(json.dumps(initial) + "\n" + json.dumps(result) + "\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, poll=lambda: 0)
+
+    monkeypatch.setattr(cloud_agent, "local_model_proxy", lambda *_: nullcontext(("http://127.0.0.1:1/v1", "dummy")))
+    monkeypatch.setattr(cloud_agent.subprocess, "Popen", spawn)
+    cloud_agent.run_claim(Client(), {"job": job, "state": "claimed"}, marker, config, recover=False)
+    assert observed == ["uploaded", "finished"]
+    assert not marker.exists()
+    assert not (folder / "relay-model.json").exists()
+
+
+def test_agent_task_can_finish_a_stopped_attempt_without_relaunching(tmp_path, monkeypatch):
+    marker = tmp_path / "active.json"
+    job = {"id": "job_task", "attempt": 1, "claimId": "test", "taskType": "agent-task"}
+    folder = marker.parent / job["id"] / "1"
+    folder.mkdir(parents=True)
+    initial = {"type": "screenshot", "step": 0, "image": "initial.png"}
+    (folder / "initial.png").touch()
+    (folder / "events.jsonl").write_text(json.dumps(initial) + '\n{"type":"screen', encoding="utf-8")
+    assignment = {"job": job, "state": "finished", "stopped": True, "exitCode": 2}
+    cloud_agent.write_json(marker, assignment)
+    observed = []
+
+    class Client:
+        def upload(self, _job, case_id, image, _file):
+            observed.append((case_id, image))
+
+        def post(self, action, **payload):
+            assert action == "finish" and payload["stopped"]
+            assert payload["agentTaskEvents"] == [initial]
+            observed.append("finished")
+            return {"ok": True}
+
+    def no_spawn(*_args):
+        pytest.fail("A stopped task must not be relaunched.")
+
+    monkeypatch.setattr(cloud_agent, "start_agent_task_worker", no_spawn)
+    cloud_agent.run_claim(Client(), assignment, marker, tmp_path / "unused.yaml", recover=False)
+    assert observed == [("agent-task", "initial.png"), "finished"]
+    assert not marker.exists()

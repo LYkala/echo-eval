@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { getDataset } from "./datasets";
 import { hasActiveRunJob } from "./jobs";
+import { hasActiveAgentTask } from "./agent-tasks";
 import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
 import {
   materializeJobConfig,
@@ -165,6 +166,9 @@ export function createAndStartCalibrateJob(opts: {
   force?: boolean;
   params?: RunParamOverrides;
 }): CalibrateJobMeta {
+  if (hasActiveAgentTask()) {
+    throw new Error("任务式评测正在使用 S50，请先停止后再校准");
+  }
   if (hasActiveRunJob()) {
     throw new Error("有测试任务正在运行，请先停止后再校准（设备互斥）");
   }

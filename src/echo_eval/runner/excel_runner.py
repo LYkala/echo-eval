@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any, Literal
 
 from echo_eval.capture.frames import extract_frames
@@ -141,6 +142,18 @@ def _safe_name(s: str) -> str:
 
 def _run_id() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+
+def _new_capture_dir(root: Path, case_id: str) -> Path:
+    attempt_time = _run_id()
+    case_suffix = f"_{_safe_name(case_id)}"
+    directory = root / f"{attempt_time}{case_suffix}"
+    try:
+        directory.mkdir(parents=True)
+    except FileExistsError:
+        # A same-second retry must start with an empty capture directory.
+        return Path(mkdtemp(prefix=f"{attempt_time}_", suffix=case_suffix, dir=root))
+    return directory
 
 
 def _device_posix(path: str) -> str:
@@ -518,8 +531,7 @@ def _capture_one_case(
     if not use_scrcpy and not adb.has_screenrecord():
         raise AdbError("设备无 screenrecord（可改 capture.backend: scrcpy）")
 
-    run_dir = cfg.capture.local_root() / f"{_run_id()}_{_safe_name(case.case_id)}"
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = _new_capture_dir(cfg.capture.local_root(), case.case_id)
     steps_dir = run_dir / "steps"
     steps_dir.mkdir(parents=True, exist_ok=True)
     text_mode = cfg.run.use_text_interface

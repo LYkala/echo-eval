@@ -5,7 +5,7 @@ import { usePathname } from "next/navigation";
 import { useState } from "react";
 import {
   Activity, AudioLines, BookOpen, ChevronDown, ChevronRight, Database, FileSpreadsheet,
-  ListChecks, Menu, Mic, Network, Play, Settings, ShieldCheck, SlidersHorizontal, Terminal, X,
+  ListChecks, ListTodo, Menu, Mic, Network, Play, Settings, ShieldCheck, SlidersHorizontal, Terminal, X,
   type LucideIcon,
 } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
@@ -21,6 +21,7 @@ const datasets: NavLink[] = [
 ];
 const evaluation: NavLink[] = [
   { href: "/run", label: "开始测试", icon: Play },
+  { href: "/agent-task", label: "任务式评测", icon: ListTodo },
   { href: "/runs", label: "任务管理", icon: ListChecks },
 ];
 const tools: NavLink[] = [
@@ -33,7 +34,8 @@ const tools: NavLink[] = [
 const sidebarLink = "flex min-h-10 items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring";
 
 function SidebarLink({ link, pathname, onNavigate }: { link: NavLink; pathname: string; onNavigate: () => void }) {
-  const active = pathname === link.href || (link.href === "/runs" && pathname.startsWith("/runs/"));
+  const hasSubpages = link.href === "/runs" || link.href === "/agent-task";
+  const active = pathname === link.href || (hasSubpages && pathname.startsWith(`${link.href}/`));
   const Icon = link.icon;
   return (
     <Link
@@ -52,6 +54,8 @@ function SidebarLink({ link, pathname, onNavigate }: { link: NavLink; pathname: 
 
 function currentPage(pathname: string): string {
   if (pathname.startsWith("/runs/")) return pathname.includes("/cases/") ? "用例详情" : "任务详情";
+  if (pathname === "/agent-task/history") return "任务式评测历史";
+  if (pathname.startsWith("/agent-task/history/")) return "历史任务详情";
   if (pathname === "/check") return "无脚本检查";
   return [environment, ...datasets, ...evaluation, ...tools].find((item) => item.href === pathname)?.label ?? "评测工作台";
 }

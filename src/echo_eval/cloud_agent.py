@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -34,6 +35,7 @@ TERMINAL = {"passed", "failed", "error", "skipped"}
 MAX_EVIDENCE_BYTES = 256 * 1024 * 1024
 HEARTBEAT_INTERVAL = 20
 OFFLINE_GRACE_SECONDS = 60
+AGENT_TASK_IMAGE = re.compile(r"(?:initial|step-(?:0[1-9]|1[0-2])-attempt-0[1-4])\.png")
 TOP_FILES = {"capture.mp4", "case.json", "precondition.json", "timeline.json", "run_meta.json",
              "evaluation.json", "report.md", "asr_summary.json", "latency_summary.json", "mos_summary.json"}
 MEDIA_DIRS = {"frames", "steps", "asr_frames", "latency_frames", "mos_audio", "wake_check", "post_speech_frames"}
@@ -233,6 +235,26 @@ def terminal_cloud_error(error: Exception) -> bool:
                                              (error.code == 409 and not error.url.endswith("/ws/agent")))
 
 
+def configure_model_relay(job: dict, folder: Path, env: dict[str, str], relay: tuple[str, str] | None) -> None:
+    if job.get("backend") != "vl":
+        return
+    if relay is None:
+        raise RuntimeError("现场模型转发未启动")
+    endpoint, token = relay
+    model = folder / "relay-model.json"
+    profiles = {"vl_eval": {
+        "base_url": endpoint, "api_key": token, "model_id": "vl_eval", "timeout": 180, "max_retries": 1,
+    }}
+    if job.get("taskType") == "dialogue-voice" and job.get("audioMosModel"):
+        profiles["audio_mos"] = dict(base_url=endpoint + "/audio-mos", api_key=token, api_format="dashscope",
+                                     model_id=job["audioMosModel"], timeout=145)
+        env["ECHO_EVAL_AUDIO_PROFILE"] = "audio_mos"
+    write_json(model, {"models": profiles})
+    env["VL_EVAL_CONFIG"] = str(model)
+    no_proxy = ",".join(filter(None, (env.get("no_proxy"), env.get("NO_PROXY"), "localhost", "127.0.0.1")))
+    env["no_proxy"] = env["NO_PROXY"] = no_proxy
+
+
 def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path, marker: Path,
                  relay: tuple[str, str] | None = None) -> subprocess.Popen:
     extension = job["extension"]
@@ -264,22 +286,7 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
            "ECHO_EVAL_PAUSE_FILE": str(folder / "pause"), "ECHO_EVAL_WAKE_DIR": str(folder / "wake"),
            "ECHO_EVAL_APP_CLEANUP_FILE": str(folder / "case-apps.json"),
            "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONPATH": str(REPO_ROOT / "src"), "PYTHONUNBUFFERED": "1"}
-    if job["backend"] == "vl":
-        if relay is None:
-            raise RuntimeError("现场模型转发未启动")
-        endpoint, token = relay
-        model = folder / "relay-model.json"
-        profiles = {"vl_eval": {
-            "base_url": endpoint, "api_key": token, "model_id": "vl_eval", "timeout": 180, "max_retries": 1,
-        }}
-        if voice and job.get("audioMosModel"):
-            profiles["audio_mos"] = dict(base_url=endpoint + "/audio-mos", api_key=token, api_format="dashscope",
-                                         model_id=job["audioMosModel"], timeout=145)
-            env["ECHO_EVAL_AUDIO_PROFILE"] = "audio_mos"
-        write_json(model, {"models": profiles})
-        env["VL_EVAL_CONFIG"] = str(model)
-        no_proxy = ",".join(filter(None, (env.get("no_proxy"), env.get("NO_PROXY"), "localhost", "127.0.0.1")))
-        env["no_proxy"] = env["NO_PROXY"] = no_proxy
+    configure_model_relay(job, folder, env, relay)
     log_path = folder / "run.log"
     args = [sys.executable, "--internal-worker", str(log_path)] if getattr(sys, "frozen", False) else [
         sys.executable, "-B", "-m", "echo_eval",
@@ -445,12 +452,221 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
     return stopped
 
 
+def start_agent_task_worker(
+    client: CloudClient, job: dict, folder: Path, config: Path, marker: Path, relay: tuple[str, str],
+) -> subprocess.Popen:
+    task = job.get("task")
+    if not isinstance(task, str) or not task.strip() or len(task) > 1000:
+        raise ValueError("无效的任务式评测目标")
+    if notify(client, "progress", job).get("command") == "stop":
+        raise InterruptedError("开测前已请求停止")
+    check_stop()
+    input_file = folder / "task-input.json"
+    events_file = folder / "events.jsonl"
+    log_path = folder / "run.log"
+    write_json(input_file, {"task": task})
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"}
+    configure_model_relay(job, folder, env, relay)
+    args = ([sys.executable, "--internal-agent-task", str(log_path)] if getattr(sys, "frozen", False)
+            else [sys.executable, "-B", "-m", "echo_eval.runner.agent_task"])
+    args += ["--run-dir", str(folder), "--config", str(config.resolve()),
+             "--input-file", str(input_file), "--events-file", str(events_file)]
+    write_json(marker, {"job": job, "state": "executing", "parentBound": bool(_worker_job_handle)})
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    if os.name == "nt" and os.environ.get(SESSION_ENV):
+        flags |= subprocess.CREATE_NO_WINDOW
+    with log_path.open("ab") as log:
+        worker = subprocess.Popen(args, cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                  start_new_session=os.name != "nt", creationflags=flags)
+    agent_log(f"任务 {job['id']}：任务式评测已启动。详细执行日志 {log_path}。")
+    return worker
+
+
+def read_agent_task_events(folder: Path) -> list[dict]:
+    limit = 1024 * 1024
+    try:
+        with (folder / "events.jsonl").open("rb") as stream:
+            payload = stream.read(limit + 1)
+    except FileNotFoundError:
+        return []
+    if len(payload) > limit:
+        raise ValueError("任务式评测事件文件超过大小限制")
+    # An active worker can be writing the last event when the Agent polls.
+    lines = payload.split(b"\n")[:-1]
+    events = []
+    for line in lines:
+        event = json.loads(line)
+        if not isinstance(event, dict):
+            raise ValueError("任务式评测事件格式无效")
+        events.append(event)
+    return events
+
+
+def upload_agent_task_snapshot(client: CloudClient, job: dict, folder: Path, uploaded: set[str]) -> list[dict]:
+    events = read_agent_task_events(folder)
+    for event in events:
+        if event.get("type") != "screenshot":
+            continue
+        image = event.get("image")
+        if not isinstance(image, str) or not AGENT_TASK_IMAGE.fullmatch(image):
+            raise ValueError("任务式评测截图名称无效")
+        if image not in uploaded:
+            client.upload(job, "agent-task", image, folder / image)
+            uploaded.add(image)
+    return events
+
+
+def report_agent_task_progress(
+    client: CloudClient, job: dict, folder: Path, uploaded: set[str], sent_count: int,
+) -> tuple[int, str | None]:
+    events = upload_agent_task_snapshot(client, job, folder, uploaded)
+    payload = {"agentTaskEvents": events} if len(events) != sent_count else {}
+    return len(events), notify(client, "progress", job, **payload).get("command")
+
+
+def stop_agent_task_worker(worker: subprocess.Popen, folder: Path) -> None:
+    (folder / "stop.requested").touch()
+    try:
+        worker.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        stopped_process(worker)
+
+
+def monitor_agent_task_worker(
+    client: CloudClient, job: dict, folder: Path, config: Path, worker: subprocess.Popen, uploaded: set[str],
+) -> bool:
+    sent_count = 0
+    last_ack = time.monotonic()
+    next_heartbeat = last_ack + HEARTBEAT_INTERVAL
+    next_progress = last_ack
+    pending = None
+    progress_error = None
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-task-evidence") as transfers:
+        try:
+            while worker.poll() is None:
+                check_stop()
+                revision, state = client.state()
+                command = state.get("command") if state.get("jobId") == job["id"] else None
+                now = time.monotonic()
+                if pending is not None and pending.done():
+                    try:
+                        sent_count, reported_command = pending.result()
+                        command = command or reported_command
+                        last_ack = now
+                        progress_error = None
+                    except (URLError, TimeoutError) as error:
+                        if terminal_cloud_error(error):
+                            raise
+                        detail = cloud_error_detail(error)
+                        if detail != progress_error:
+                            agent_log(f"任务 {job['id']}：进度或截图上传中断，正在重试（{detail}）。", level="WARN")
+                            progress_error = detail
+                    pending = None
+                    next_progress = now + 1
+                if command == "stop" or now - last_ack >= OFFLINE_GRACE_SECONDS:
+                    reason = "收到云端停止指令" if command == "stop" else "连续 60 秒未联系到云端"
+                    agent_log(f"任务 {job['id']}：{reason}，正在停止现场执行。")
+                    stop_agent_task_worker(worker, folder)
+                    return True
+                if pending is None and now >= next_progress:
+                    pending = transfers.submit(report_agent_task_progress, client, job, folder, uploaded, sent_count)
+                if now >= next_heartbeat:
+                    next_heartbeat = now + HEARTBEAT_INTERVAL
+                    ok, detail, s50_ip = check_device_status(config, reconnect=False)
+                    try:
+                        report_device(client, "heartbeat", ok, detail, s50_ip)
+                    except (URLError, TimeoutError) as error:
+                        if terminal_cloud_error(error):
+                            raise
+                    else:
+                        publish_status("running", "执行任务式评测中。" if ok else detail,
+                                       cloud_connected=True, device_ok=ok)
+                wait_for_change(client, revision, 0.25)
+        except BaseException:
+            stop_agent_task_worker(worker, folder)
+            raise
+    return False
+
+
+def finish_agent_task(
+    client: CloudClient, job: dict, folder: Path, uploaded: set[str], assignment: dict,
+) -> None:
+    stopped = assignment.get("stopped", False)
+    try:
+        events = upload_agent_task_snapshot(client, job, folder, uploaded)
+        notify(client, "finish", job, agentTaskEvents=events, exitCode=assignment.get("exitCode", 2),
+               stopped=stopped, error=assignment.get("error"))
+        return
+    except HTTPError as error:
+        if error.code not in (400, 413):
+            raise
+    except URLError:
+        raise
+    except TimeoutError:
+        raise
+    except (OSError, ValueError):
+        pass
+    # A locally corrupted screenshot or an invalid event cannot become valid by retrying.
+    # Finish with the last published snapshot and keep the original evidence at the site.
+    notify(client, "finish", job, exitCode=2, stopped=stopped,
+           error="任务式评测证据无法完整上报，请查看现场日志。")
+
+
+def run_agent_task_claim(
+    client: CloudClient, assignment: dict, marker: Path, folder: Path, config: Path, *, recover: bool,
+) -> None:
+    job = assignment["job"]
+    uploaded = set(assignment.get("uploadedImages", []))
+    interrupted = False
+    if assignment["state"] == "executing":
+        if not recover and not assignment.get("parentBound"):
+            raise RuntimeError("上次现场执行中断。确认旧进程退出后，使用 --recover-interrupted 上报结果。")
+        assignment.update(state="finished", stopped=True, exitCode=2, error="现场执行器中断，保留已采集截图")
+        write_json(marker, assignment)
+        (folder / "relay-model.json").unlink(missing_ok=True)
+    if assignment["state"] == "claimed":
+        worker = None
+        try:
+            if job.get("backend") != "vl":
+                raise ValueError("任务式评测需要视觉模型")
+            with local_model_proxy(client, job) as relay:
+                worker = start_agent_task_worker(client, job, folder, config, marker, relay)
+                stopped = monitor_agent_task_worker(client, job, folder, config, worker, uploaded)
+            assignment.update(state="finished", stopped=stopped, exitCode=worker.returncode, error=None)
+        except InterruptedError as error:
+            assignment.update(state="finished", stopped=True, exitCode=2, error=str(error))
+        except (Exception, KeyboardInterrupt) as error:
+            if worker is None and isinstance(error, (URLError, TimeoutError)):
+                raise
+            if worker is not None and worker.poll() is None:
+                stopped_process(worker)
+            interrupted = isinstance(error, KeyboardInterrupt)
+            detail = "现场执行端已退出" if interrupted else f"现场执行异常（{type(error).__name__}），请查看现场日志"
+            assignment.update(state="finished", stopped=interrupted, exitCode=2, error=detail)
+            agent_log(f"任务 {job['id']}：{detail}。详细执行日志 {folder / 'run.log'}。", level="WARN")
+        finally:
+            if assignment["state"] == "finished":
+                assignment["uploadedImages"] = sorted(uploaded)
+                write_json(marker, assignment)
+            (folder / "relay-model.json").unlink(missing_ok=True)
+    try:
+        finish_agent_task(client, job, folder, uploaded, assignment)
+        marker.unlink(missing_ok=True)
+        agent_log(f"任务 {job['id']}：已上报任务式评测结果及 {len(uploaded)} 张截图。")
+    finally:
+        if interrupted:
+            raise KeyboardInterrupt
+
+
 def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path, *, recover: bool) -> None:
     job = assignment["job"]
     folder = marker.parent / job["id"] / str(job["attempt"])
     if not folder.resolve().is_relative_to(marker.parent.resolve()):
         raise ValueError("任务路径无效")
     folder.mkdir(parents=True, exist_ok=True)
+    if job.get("taskType") == "agent-task":
+        run_agent_task_claim(client, assignment, marker, folder, config, recover=recover)
+        return
     already_finished = assignment["state"] == "finished"
     if assignment["state"] == "executing":
         if not recover and not assignment.get("parentBound"):
@@ -564,7 +780,8 @@ def check_device(config: Path) -> tuple[bool, str]:
 
 
 def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
-    return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None, envCheckSupported=True, voiceBatch=os.name == "nt")
+    return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None,
+                       envCheckSupported=True, voiceBatch=os.name == "nt", agentTask=True)
 
 
 def run_environment_check(client: CloudClient, config: Path, check_id: str) -> tuple[bool, str] | None:
