@@ -62,6 +62,7 @@ export default async function RunDetailPage({ params, searchParams }: {
   const progressById = new Map(progressCases.map((c) => [c.case_id, c]));
   const running = ["queued", "running"].includes(job.status);
   const pidTimeout = job.taskType === "dialogue-voice" && job.progress?.phase === "pid_timeout";
+  const audioBlocked = job.taskType === "dialogue-voice" && job.progress?.phase === "audio_enhancements_enabled";
   // Finished or cancelled (not demo): allow per-case rerun regardless of pass/fail.
   const canRerunJob = !job.demo && !running;
 
@@ -201,7 +202,13 @@ export default async function RunDetailPage({ params, searchParams }: {
       </div>}
 
       {job.remote && job.note ? <p role="status" className="text-sm text-muted-foreground">{job.note}</p> : null}
-      {pidTimeout ? (
+      {audioBlocked ? (
+        <div role="alert" className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+          <p className="font-semibold">麦克风音频增强已开启，已停止采集</p>
+          <p>{job.progress?.phase_label}</p>
+          <p>{running ? "正在保存已有结果。" : "已完成的用例保留原结果，其余用例未执行。"}</p>
+        </div>
+      ) : pidTimeout ? (
         <div role="alert" className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800">
           <p className="font-semibold">ADB 查询超时，批次采集已中断</p>
           <p>{job.progress?.phase_label}</p>

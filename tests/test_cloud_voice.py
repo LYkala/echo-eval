@@ -104,6 +104,7 @@ def test_pid_failure_at_followup_controls_batch(tmp_path, monkeypatch, changed):
     monkeypatch.setattr(voice, "DialogueMonitor", lambda *_: nullcontext(monitor))
     monkeypatch.setattr(voice, "connected_adb", lambda _: monitor.adb)
     monkeypatch.setattr(voice, "load_batch", lambda _: cases)
+    monkeypatch.setattr(voice, "check_input_effects", Mock())
     monkeypatch.setattr(voice, "audio_file", lambda *_: wav)
     monkeypatch.setattr(voice, "shell_bytes", lambda *a, **kw: "1000")
     monkeypatch.setattr(voice, "wait_followup", lambda *a, **kw: "可追问")

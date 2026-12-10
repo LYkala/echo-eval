@@ -19,6 +19,7 @@ from echo_eval.cases.dialogue_cases import load_dialogue_cases
 from echo_eval.cases.voice_assets import audio_file, validate_assets
 from echo_eval.config import load_config, REPO_ROOT
 from echo_eval.runner import progress
+from echo_eval.runner.microphone_effects import AudioEnhancementsEnabled, check_input_effects
 from echo_eval.stimulus.wake_audio import available_wake_audio, select_wake_audio
 from echo_eval.device.adb import AdbClient, AdbError, AdbTimeoutError
 from echo_eval.device.logs import COMPONENT, changed_log_lines, log_cursor, receipt_fields, shell_bytes, write_json
@@ -2221,7 +2222,7 @@ def stop_reason(result, *, monitors_readiness=False):
     return ""
 
 
-def save_summary(batch, cases, records, stopped):
+def save_summary(batch, cases, records, stopped, *, audio_checks=None):
     mixed = any(len(c.rounds) > 1 for c in cases)
     has_matching = mixed or any(r.get("attribution") for r in records)
     if has_matching:
@@ -2248,7 +2249,8 @@ def save_summary(batch, cases, records, stopped):
         round_counts["round_matching"] = match_summary(cases, records, stopped=bool(stopped))
         round_counts.update(reviewed_rounds=len(reviewed), wer_scored_rounds=sum(t.get("wer") is not None for t in reviewed),
                             asr_pending_rounds=sum(t["attribution"]["status"] in ("uncertain","empty_in_window") for t in reviewed))
-    write_json(batch / "summary.json", dict(**round_counts, results=rows, total=len(cases), executed=len(rows),
+    write_json(batch / "summary.json", dict(**round_counts, audio_checks=audio_checks or [],
+               results=rows, total=len(cases), executed=len(rows),
                passed=passed, failed=failed, errors=0, not_run=len(cases)-len(rows),
                asr_body_missing=sum(r["outcome"] == "asr_body_missing" for r in rows),
                remaining_case_ids=[c.case_id for c in cases[len(rows):]], stop_reason=stopped))
@@ -2320,15 +2322,30 @@ def run(args):
     records = []
     stopped = ""
     pid_timeout = False
+    audio_checks = []
+    audio_blocked = False
     timeout = getattr(args, "ready_timeout", 90)
     if type(timeout) is not int or timeout <= 0:
         raise ValueError("就绪等待时长须为正整数，单位为秒")
     def save_checkpoint(index, record):
         records[index - 1:index] = [record]
-        save_summary(batch, cases, records, "")
+        save_summary(batch, cases, records, "", audio_checks=audio_checks)
         write_results_csv(batch, cases, records, "")
 
-    save_summary(batch, cases, records, stopped)
+    def report_audio_block(message):
+        progress.set_batch_phase(phase="audio_enhancements_enabled", phase_label=message)
+        save_summary(batch, cases, records, message, audio_checks=audio_checks)
+        write_results_csv(batch, cases, records, message)
+        print(f"summary_path: {batch / 'summary.json'}", flush=True)
+        # Cloud Agent extracts the line immediately after this marker.
+        print(f"run: FAIL\n{message}", flush=True)
+        return 2
+
+    try:
+        check_input_effects(audio_checks)
+    except AudioEnhancementsEnabled as exc:
+        return report_audio_block(str(exc))
+    save_summary(batch, cases, records, stopped, audio_checks=audio_checks)
     quality = None
     if not getattr(args, "no_quality", False):
         from echo_eval.judge.dialogue_quality import BackgroundQuality
@@ -2409,6 +2426,8 @@ def run(args):
                     if proof["status"] not in allowed:
                         stopped = "未确认上一轮已退出并恢复待唤醒：" + proof["status"]
                         break
+                # Waiting for a previous session or a pause can outlast a settings change.
+                check_input_effects(audio_checks, case.case_id)
                 print(f"[{i}/{len(cases)}] {case.case_id}  {case.rounds[0].input_text}", flush=True)
                 video = nullcontext()
                 if getattr(args, "case_video", False):
@@ -2438,7 +2457,7 @@ def run(args):
                         and result.get("wake_event") and result["outcome"] in ("reply_unconfirmed", "playback_end_unconfirmed")):
                     # Keep the failed result; the monitored handover gates the next stimulus.
                     stopped = ""
-                save_summary(batch, cases, records, stopped)
+                save_summary(batch, cases, records, stopped, audio_checks=audio_checks)
                 passed = result["outcome"] == "reply_output_logged"
                 status = "passed" if passed else "failed"
                 progress.update_case(index=i, case_id=case.case_id, name=case.rounds[0].input_text,
@@ -2448,6 +2467,10 @@ def run(args):
                     quality.checkpoint(i)
                 if stopped:
                     break
+    except AudioEnhancementsEnabled as exc:
+        audio_blocked = True
+        stopped = str(exc)
+        report_audio_block(stopped)
     except PidQueryTimeout as exc:
         pid_timeout = True
         stopped = f"用例 {case.case_id} 开始前：{exc}"
@@ -2468,15 +2491,17 @@ def run(args):
     if pid_timeout:
         progress.set_batch_phase(phase="pid_timeout", phase_label=stopped)
     if quality and getattr(args, "wait_for_quality", False):
-        if not pid_timeout:
+        if not pid_timeout and not audio_blocked:
             progress.set_batch_phase(phase="judging", phase_label="采集结束，等待剩余主对话评分")
         code = quality.process.wait()
         report = quality.out / "summary.json"
         if code not in (0, 1) or not report.is_file() or json.loads(report.read_bytes()).get("state") != "completed":
             raise RuntimeError(f"主对话评分未完成，请检查 {quality.out / 'worker.log'}")
+    if audio_blocked:
+        return 2
     if stopped:
         print(f"批次停止：{stopped}；未执行 {len(cases)-len(records)} 条", flush=True)
-        save_summary(batch, cases, records, stopped)
+        save_summary(batch, cases, records, stopped, audio_checks=audio_checks)
         if not pid_timeout:
             progress.set_batch_phase(phase="finished", phase_label=stopped)
     else:

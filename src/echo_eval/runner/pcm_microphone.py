@@ -10,18 +10,48 @@ from collections import deque
 from pathlib import Path
 
 
+ACTIVITY_HIGH_PASS_HZ = 80.0
+
+
 class ReplyLevels:
-    """Levels are RMS in signed 16-bit PCM units. Count audio frames, not wall-clock silence."""
+    """Meter high-passed PCM for activity only. Each recording owns its filter state."""
     def __init__(self):
         self.blocks = []
         self.lock = threading.Lock()
         self.error = None
+        self._rate = None
+        self._s1 = self._s2 = 0.0
+
+    def _activity_rms(self, samples, rate):
+        # Second-order Butterworth high-pass, transposed direct form II.
+        # Keep the delay elements across buffers to avoid a transient every 100 ms.
+        if rate != self._rate:
+            omega = math.tau * ACTIVITY_HIGH_PASS_HZ / rate
+            cosine = math.cos(omega)
+            alpha = math.sin(omega) / math.sqrt(2)
+            self._b0 = (1 + cosine) / (2 * (1 + alpha))
+            self._a1 = -2 * cosine / (1 + alpha)
+            self._a2 = (1 - alpha) / (1 + alpha)
+            self._s1 = self._s2 = 0.0
+            self._rate = rate
+
+        b0, a1, a2 = self._b0, self._a1, self._a2
+        s1, s2 = self._s1, self._s2
+        energy = 0.0
+        for sample in samples:
+            scaled = b0 * sample
+            y = scaled + s1
+            s1 = s2 - 2 * scaled - a1 * y
+            s2 = scaled - a2 * y
+            energy += y * y
+        self._s1, self._s2 = s1, s2
+        return math.sqrt(energy / len(samples))
 
     def add(self, data, rate):
         samples = memoryview(data).cast("h")
         if not samples:
             return
-        rms = math.sqrt(sum(v * v for v in samples) / len(samples))
+        rms = self._activity_rms(samples, rate)
         with self.lock:
             self.blocks.append((len(samples) / rate, rms, time.monotonic()))
 
@@ -108,6 +138,7 @@ class PcmMicrophone:
     def consume(self, hdr):
         if hdr.recorded:
             b = ct.string_at(hdr.data, hdr.recorded)
+            # The WAV is the original capture used for MOS and acoustic timing.
             self.wav.writeframesraw(b)
             self.levels.add(b, self.rate)
 
