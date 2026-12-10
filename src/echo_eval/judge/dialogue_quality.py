@@ -17,6 +17,7 @@ import time
 from tempfile import NamedTemporaryFile
 import wave
 from echo_eval.judge.dialogue_asr_ownership import case_reviews
+from echo_eval.judge.dialogue_independent import supplement, partial_text, window_reply
 
 from echo_eval.judge.client import JudgeClientError, chat_vision
 from echo_eval.judge.dialogue_mos_gateway import environment_profile, submit_audio
@@ -25,7 +26,7 @@ from echo_eval.judge import dialogue_session_mos as session_mos
 from echo_eval.judge.dialogue_reply_tail import mos_input
 from echo_eval.judge.dialogue_table import write_table
 from echo_eval.judge.dialogue_wer import late_asr_note
-from echo_eval.judge.dialogue_evidence import asr_score, caption_index, final_reply, read_json, reply_clip, turn_directories
+from echo_eval.judge.dialogue_evidence import asr_score, caption_index, final_reply, read_json, scored_clip, turn_directories
 from echo_eval.judge.model_config import DEFAULT_MODEL_PATH, ModelConfigError, load_vl_eval_config
 from echo_eval.judge.voice_first_sound import write_atomic
 
@@ -157,6 +158,16 @@ def score_session(directories, records, model, dest, cached):
     return result
 
 
+def is_inferred(r,key):
+    if key=="asr":
+        return bool(r["asr"].get("ownership"))
+    if key=="asr_first_ms":
+        return r["timing"].get("asr_event")=="ASR_FINAL"
+    if key=="first_audio_ms":
+        return "推定" in r["timing"].get("audio_source","")
+    return "推定" in r.get("reply_basis","") or (key=="mos" and "推定" in r["mos"].get("end_basis",""))
+
+
 def publish(out, records, planned, state):
     summary = dict(state=state, planned_rounds=planned, processed_rounds=len(records), asr={})
     summary["asr_ownership_status"] = dict(Counter(r["asr"]["ownership"]["status"] for r in records if r["asr"].get("ownership")))
@@ -184,6 +195,15 @@ def publish(out, records, planned, state):
     summary["e2e_mos_mean"] = sum(scores)/len(scores) if scores else None
     summary["asr_final_proxy_count"] = sum(r["timing"].get("asr_event") == "ASR_FINAL" and
                                            r["timing"].get("asr_first_ms") is not None for r in records)
+    played = [r for r in records if r.get("played")]
+    summary["interim_only_count"] = sum(bool(r["asr"].get("interim_text")) for r in played)
+    summary["coverage"] = {}
+    for key in ("asr","asr_first_ms","first_audio_ms","text","mos"):
+        scored = [r for r in played if (r["timing"].get(key) is not None if key.endswith("_ms")
+                                        else r[key].get("status")=="scored")]
+        inferred = sum(is_inferred(r,key) for r in scored)
+        summary["coverage"][key] = dict(scored=len(scored),total=len(played),inferred=inferred)
+    summary["coverage"]["e2e_mos"] = dict(scored=len(scores),total=len(sessions),inferred=0)
     summary["display_metrics"] = write_table(out, records, summary)
     write_atomic(out/"summary.json",summary)
     return summary
@@ -260,7 +280,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                         metas.append(meta if isinstance(meta,dict) else {})
                     except (OSError,ValueError):
                         metas.append({})
-                ownership = case_reviews(metas,timelines)
+                ownership = supplement(metas,timelines,case_reviews(metas,timelines))
+                prior_bots = set()
                 history = []
                 previous = {}
                 case_start = len(records)
@@ -275,13 +296,27 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     try:
                         meta = dict(meta, asr_ownership=ownership.get(meta.get("turn")))
                         asr = asr_score(meta,events)
+                        if asr["status"]!="scored":
+                            partial = partial_text(meta,events)
+                            if partial:
+                                asr["interim_text"] = partial
+                                asr["reason"] = "仅有中间识别文本，未计入正式准确率"
+                    except (OSError,ValueError,TypeError,KeyError):
+                        asr = missing("无法解析本轮识别证据")
+                    try:
                         # Current captures have a case-end attribution review. Legacy
                         # captures keep their existing event-based reply association.
                         reviewed = meta.get("match_status") is not None
                         attributed = meta.get("match_status") == "matched" and meta.get("question_playback_completed")
                         reply = final_reply(meta,events,index) if not reviewed or attributed else ""
+                        reply_basis = "首播关联字幕" if reply else ""
+                        if not reply:
+                            reply,reply_basis = window_reply(meta,events,prior_bots)
+                            meta["independent_reply"] = bool(reply)
+                        prior_bots.update((e.get("session_id"),e.get("turn")) for e in events
+                                          if e.get("event")=="TTS_TEXT")
                     except (OSError,ValueError,TypeError,KeyError):
-                        meta,asr,reply = {},missing("缺少完整的本轮证据"),""
+                        reply,reply_basis = "",""
                     diagnostic = "" if meta.get("attribution") else late_asr_note(previous, meta)
                     if diagnostic:
                         asr["note"] = "；".join(filter(None, (asr.get("note") or asr.get("reason"), diagnostic)))
@@ -289,13 +324,16 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     case = meta.get("case_id") or d.relative_to(batch).parts[0]
                     turn = meta.get("turn") or (int(d.name[5:]) if d.name.startswith("turn-") else 1)
                     r = dict(case_id=case,turn=turn,question=meta.get("expected_text") or "",reply=reply,asr=asr)
+                    r["played"] = bool(meta.get("question_playback_completed"))
+                    r["reply_basis"] = reply_basis
                     r["timing"] = turn_timing(d, meta, events)
                     if report_only:
                         if old and (old.get("case_id"),old.get("turn")) != (case,turn):
                             raise ValueError(f"{d} 与已保存评分的轮次不符")
                         for name in ("mos", "text"):
-                            r[name] = old.get(name) or missing("待评")
-                        write_atomic(path, dict(old or r, timing=r["timing"], asr=asr))
+                            same = old.get("question")==r["question"] and old.get("reply")==reply
+                            r[name] = (old.get(name) if same else None) or missing("待评")
+                        write_atomic(path, r)
                         records.append(r)
                         continue
                     if reply and r["question"]:
@@ -313,7 +351,7 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                         r["mos"] = missing("缺少可归属的最终播报字幕")
                     else:
                         try:
-                            wav,bounds = reply_clip(d,meta)
+                            wav,bounds = scored_clip(d,meta,r["timing"])
                             clip_path = dest/"reply.wav"
                             with NamedTemporaryFile("wb",dir=dest,delete=False) as tmp:
                                 tmp.write(wav)

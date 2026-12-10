@@ -45,7 +45,7 @@ def asr_score(meta, events):
         if ownership["status"] != "corrected":
             return dict(info,status="skipped",reason="ASR 文本归属待复核："+ownership["basis"])
     review = meta.get("attribution") or {}
-    if review.get("status") in ("uncertain", "empty_in_window"):
+    if review.get("status")=="empty_in_window" or (review.get("status")=="uncertain" and not ownership.get("inferred")):
         return dict(info,status="skipped",reason=meta.get("wer_note") or meta.get("note") or "ASR 归属待确认")
     if not meta.get("question_playback_completed") or not units(ref, language) or not meta.get("transcript_reliable", True):
         return dict(info, status="skipped", reason="未完整播放或无可靠参考转写")
@@ -211,3 +211,24 @@ def reply_clip(directory: Path, meta):
         dest.writeframes(raw)
     return buf.getvalue(), dict(start_ms=start*10, end_ms=end*10, source="microphone.wav",
                                 end_basis="本轮排空与录音静音" if estimated else "端侧播放结束")
+
+
+def scored_clip(directory, meta, timing):
+    """Use the legacy path for linked outputs, otherwise require isolated local speech."""
+    if meta.get("match_status")=="matched" and meta.get("tts_first_output"):
+        return reply_clip(directory,meta)
+    start,end = timing.get("acoustic_onset_ms"),timing.get("acoustic_end_ms")
+    if not meta.get("independent_reply") or start is None or end is None or end<=start:
+        raise ValueError("缺少可独立分离的本轮播报音频")
+    media = directory/"steps" if (directory/"steps").is_dir() else directory
+    buf = io.BytesIO()
+    with wave.open(str(media/"microphone.wav"),"rb") as src:
+        if src.getnchannels()!=1 or src.getsampwidth()!=2:
+            raise ValueError("需要单声道 PCM16 录音")
+        rate = src.getframerate()
+        src.setpos(start*rate//1000)
+        raw = src.readframes(end*rate//1000-start*rate//1000)
+    with wave.open(buf,"wb") as dst:
+        dst.setparams((1,2,rate,0,"NONE",""))
+        dst.writeframes(raw)
+    return buf.getvalue(),dict(start_ms=start,end_ms=end,source="microphone.wav",end_basis="推定·录音独立切分")

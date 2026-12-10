@@ -9,7 +9,7 @@ import wave
 
 from echo_eval.judge.dialogue_evidence import read_json
 from echo_eval.judge.voice_first_sound import (
-    align_question, descriptor, microphone_tail, quantile, read_levels, recording_token, reply_guide, speech_bounds,
+    align_question, descriptor, microphone_tail, quantile, read_levels, recording_token, speech_bounds,
 )
 from echo_eval.runner.dialogue_voice import CONFIRMED_WAKE_TRANSCRIPTS, WAKE_FORMS, normalized, request_scope
 
@@ -39,6 +39,11 @@ def first_text(meta, events, earliest_ms):
              and normalized(s.get("text") or "") not in wake_words}
     if meta.get("asr_turn"):
         turns.add(meta["asr_turn"])
+    decision = meta.get("asr_ownership") or {}
+    if decision.get("inferred"):
+        from echo_eval.judge.dialogue_independent import owned_text_events
+        events = owned_text_events(meta,events)
+        turns = {decision["evidence"]["turn"]}
     candidates = []
     for e in events[index:]:
         kind = e.get("event")
@@ -125,6 +130,53 @@ def material_mark(value):
     return value if math.isfinite(value) else None
 
 
+def aligned_tail(ref,mic,first,last,lag,projected_ms,result):
+    try:
+        return microphone_tail(mic, projected_ms)
+    except ValueError:
+        # The PC2 capture driver gates quiet tails; its measured drop can
+        # precede the reference tail. Verify both ends of the question first.
+        reverse, _ = align_question(ref[::-1], mic[::-1], len(ref)-last, len(ref)-first)
+        reverse_lag = (len(mic)-len(ref))*10-reverse
+        if abs(reverse_lag-lag) > 50:
+            raise
+        projected = last+round(reverse_lag/10)
+        left,right = max(first+lag//10,projected-65), min(len(mic),projected+16)
+        noise=max(18.,quantile(mic,.15)*4)
+        sustained = [i for i in range(left+4,right) if mic[i]>=noise and
+                     sum(x>=noise for x in mic[i-4:i+1])>=3]
+        if not sustained or right-sustained[-1]<13:
+            raise
+        last_voice=sustained[-1]
+        if any(x>=noise*4 for x in mic[last_voice+4:right]):
+            raise
+        result["tail_source"] = "独立首尾对齐后录音进入静音"
+        return (last_voice+1)*10
+
+
+def _local_reply_allowed(meta):
+    owner = meta.get("attribution") or {}
+    return (meta.get("question_playback_completed")
+            and meta.get("match_status") != "empty_asr"
+            and meta.get("match_exclusion") not in ("previous_turn_only", "mixed_final")
+            and not owner.get("reply_reassigned") and not owner.get("reply_source_turns")
+            and all(o.get("source_turn") == meta.get("turn") for o in owner.get("outputs", [])))
+
+
+def _first_reply_onset(path, mic, tail):
+    """Search from the recorded tail, never from a projected device timestamp."""
+    onset = clear_speech_start(path, mic, tail)
+    if onset is None or not 180 <= onset - tail <= 20000:
+        return None
+    gate = max(18., quantile(mic, .15)*4)
+    gap = mic[tail//10:onset//10]
+    # Reject overlap and earlier sustained sounds instead of picking a later phrase.
+    if max(gap[-12:]) >= gate or any(
+            sum(x >= gate for x in gap[i:i+10]) >= 6 for i in range(len(gap))):
+        return None
+    return onset
+
+
 def measure_owned_audio(directory, meta):
     """Measure the question on its recording; an attributed S50 event can arrive in a later file."""
     result = {}
@@ -149,7 +201,7 @@ def measure_owned_audio(directory, meta):
         if lo >= 0:
             result[name] = round((lo+hi)/2)
             result[name+"_range"] = [lo,hi]
-    attribution = meta["attribution"]
+    attribution = meta.get("attribution") or {}
     text = attribution.get("first_asr_observed") or {}
     if numeric(text.get("device_ms")):
         measure("asr_observed_ms", text["device_ms"], head)
@@ -162,50 +214,23 @@ def measure_owned_audio(directory, meta):
     stamp = e["output_ms"]
     measure("tts_from_question_ms", stamp, head)
     try:
-        tail = microphone_tail(mic, lag+last*10)
+        tail = aligned_tail(ref,mic,first,last,lag,lag+last*10,result)
     except ValueError:
-        # The PC2 capture driver gates quiet tails; its measured drop can
-        # precede the reference tail. Verify both ends of the question first.
-        try:
-            reverse, _ = align_question(ref[::-1], mic[::-1], len(ref)-last, len(ref)-first)
-        except ValueError:
-            return result
-        reverse_lag = (len(mic)-len(ref))*10-reverse
-        if abs(reverse_lag-lag) > 50:
-            return result
-        projected = last+round(reverse_lag/10)
-        left,right = max(first+lag//10,projected-65), min(len(mic),projected+16)
-        noise=max(18.,quantile(mic,.15)*4)
-        sustained = [i for i in range(left+4,right) if mic[i]>=noise and
-                     sum(x>=noise for x in mic[i-4:i+1])>=3]
-        if not sustained or right-sustained[-1]<13:
-            return result
-        last_voice=sustained[-1]
-        if any(x>=noise*4 for x in mic[last_voice+4:right]):
-            return result
-        tail = (last_voice+1)*10
-        result["tail_source"] = "独立首尾对齐后录音进入静音"
+        return result
     result["question_tail_ms"] = tail
     measure("first_output_from_tail_ms", stamp, tail)
-    if e.get("source_turn") != meta["turn"]:
-        return result
-    start, stop = max(tail, int(stamp-bounds[1]-100)), int(stamp-bounds[0]+1200)
-    if start >= stop or start < 0 or stop > len(mic)*10:
+    if not _local_reply_allowed(meta):
         return result
     try:
-        onset = clear_speech_start(media/"microphone.wav", mic[:stop//10+25], start)
-        gate = max(18., quantile(mic,.15)*4)
-        earlier_phrase = onset is not None and any(
-            sum(v >= gate for v in mic[i:i+12]) >= 10 for i in range(tail//10+8,onset//10-16))
-        if onset is not None and onset <= stop and not earlier_phrase and any(
-                max(mic[i:i+12]) < gate for i in range(tail//10+1,onset//10-11)):
+        onset = _first_reply_onset(media/"microphone.wav", mic, tail)
+        if onset is not None:
             result.update(first_audio_ms=onset-tail, reply_onset_ms=onset)
     except (EOFError, ValueError, OSError, wave.Error):
         pass
     return result
 
 
-def turn_timing(directory, meta, events):
+def _linked_timing(directory, meta, events):
     result = {"first_audio_ms":None, "asr_first_ms":None, "asr_event":None}
     if meta.get("match_status")=="empty_asr":
         return result
@@ -213,16 +238,21 @@ def turn_timing(directory, meta, events):
     if meta.get("match_status") and metrics.get("version") != 2:
         metrics = measure_owned_audio(directory,meta)
     if metrics:
-        result.update(first_audio_ms=metrics.get("first_audio_ms"), asr_first_ms=metrics.get("asr_observed_ms"),
+        # Legacy capture estimates may start mid-utterance after a clock jump.
+        # Recompute the acoustic latency from the recording even on report replay.
+        result.update(asr_first_ms=metrics.get("asr_observed_ms"),
                       asr_event=metrics.get("asr_event"), asr_range_ms=metrics.get("asr_observed_ms_range"))
     owner = meta.get("attribution") or {}
-    if owner.get("reply_reassigned") or owner.get("reply_source_turns") or owner.get("status") == "uncertain":
+    inferred = (meta.get("asr_ownership") or {}).get("inferred")
+    if inferred:
+        result.update(asr_first_ms=None,asr_event=None,asr_range_ms=None)
+    if owner.get("reply_reassigned") or owner.get("reply_source_turns") or (not inferred and owner.get("status") == "uncertain"):
         return result
     if not meta.get("question_playback_completed"):
         return result
     archive = directory / "timing_measurement.json"
     try:
-        if archive.is_file():
+        if not inferred and archive.is_file():
             saved = read_json(archive)
             if (saved.get("source") == "离线波形回算"
                     and all(saved.get(k) is None or numeric(saved[k]) for k in ("asr_first_ms", "first_audio_ms"))
@@ -269,28 +299,55 @@ def turn_timing(directory, meta, events):
             if low >= 0:
                 result.update(asr_first_ms=round((low+high)/2), asr_event=first_asr[2],
                               asr_range_ms=[round(low),round(high)])
-    if result["first_audio_ms"] is not None or not meta.get("tts_first_output") or not meta.get("audio_in_window"):
-        return result
-    try:
-        offset = material_mark(meta.get("speech_offset_ms"))
-        tail = microphone_tail(mic, lag + (offset if numeric(offset) and 0 < offset <= duration else min(last*10, duration)))
-        # Isolate this reply using its device event or the recorded observation of its playback.
-        index = meta.get("question_event_index")
-        if type(index) is not int or not 0 <= index < len(events):
-            return result
-        stamps = [e for e in events[index:] if e.get("event") == "TTS_FIRST_OUTPUT" and not e.get("suppressed") and e.get("request_turn")
-                  and e["request_turn"] == meta.get("asr_turn") and request_scope(e, meta.get("wake_event")) == "本次请求"]
-        if not stamps:
-            return result
-        if calibrated:
-            at = datetime.strptime(stamps[0]["time"], "%Y-%m-%d %H:%M:%S.%f %z").timestamp()*1000
-            start = int(at-bounds[1]-10)
-        else:
-            start = int(lag + reply_guide(meta["actions"]) - 2200)
-        onset = clear_speech_start(media/"microphone.wav", mic, max(start,tail))
-        gate = max(18.,quantile(mic,.15)*4)
-        if onset is not None and any(max(mic[i:i+12]) < gate for i in range(tail//10+1, onset//10-11)):
-            result.update(first_audio_ms=onset-tail, audio_source="清晰回复声学估算")
-    except (OSError, KeyError, ValueError, EOFError, wave.Error):
-        pass
+    return result
+
+
+def independent_audio(directory, meta, events, result):
+    """Use logs to reject conflicting ownership, not to place the acoustic onset."""
+    from echo_eval.judge.dialogue_independent import window
+    review = meta.get("attribution") or {}
+    if not _local_reply_allowed(meta):
+        return
+    rows = window(meta, events)
+    owners = set(review.get("asr_turns",[]))
+    if meta.get("asr_turn"):
+        owners.add(meta["asr_turn"])
+    outputs = [e for e in rows if e.get("event")=="TTS_FIRST_OUTPUT"]
+    if any(e.get("request_turn") and e["request_turn"] not in owners for e in outputs):
+        return
+    if any(e.get("event")=="ASR_FINAL" and normalized(e.get("text") or "") in WAKE_FORMS+CONFIRMED_WAKE_TRANSCRIPTS
+           for e in rows):
+        return
+    if outputs and not meta.get("tts_first_output") and not meta.get("independent_reply"):
+        return
+    media = directory/"steps" if (directory/"steps").is_dir() else directory
+    ref, duration = read_levels(media/"question.wav")
+    mic, _ = read_levels(media/"microphone.wav")
+    first,last = speech_bounds(ref)
+    lag, confidence = align_question(ref,mic,first,last)
+    offset = material_mark(meta.get("speech_offset_ms"))
+    projected = lag + (offset if offset and 0 < offset <= duration else last*10)
+    tail = aligned_tail(ref,mic,first,last,lag,projected,result)
+    onset = _first_reply_onset(media/"microphone.wav", mic, tail)
+    if onset is None:
+        return
+    gate = max(18.,quantile(mic,.15)*4)
+    result.update(first_audio_ms=onset-tail, audio_source="推定·录音独立定位")
+    result.update(acoustic_onset_ms=onset,question_tail_ms=tail,alignment=confidence)
+    active = [i for i in range(onset//10,len(mic)) if mic[i]>=gate]
+    if (len(active)>=25 and len(mic)-active[-1]>=50
+            and all(b-a<=150 for a,b in zip(active,active[1:]))):
+        result["acoustic_end_ms"] = (active[-1]+1)*10
+
+
+def turn_timing(directory, meta, events):
+    result = _linked_timing(directory,meta,events)
+    if result.get("first_audio_ms") is not None:
+        result.setdefault("audio_source",result.get("source") or "日志辅助录音定位")
+    # Preserve a human mark or a digest-verified offline measurement only.
+    if result.get("first_audio_ms") is None:
+        try:
+            independent_audio(directory,meta,events,result)
+        except (OSError,ValueError,EOFError,wave.Error):
+            pass
     return result

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readDisplayMetrics, voiceAttempt, voiceCaseDir, voiceReports } from "@/lib/cloud-voice-reports";
+import { readCoverage, readDisplayMetrics, voiceAttempt, voiceCaseDir, voiceReports } from "@/lib/cloud-voice-reports";
 import { readVoiceCase, turnMetricNames } from "@/lib/cloud-voice-turns";
 import type { JobMeta } from "@/lib/jobs";
 
@@ -28,9 +28,20 @@ export function CloudVoiceResults({job}: {job: JobMeta}) {
       const files = Object.entries(voiceReports).filter(([, file]) =>
         file.startsWith("quality/") && fs.existsSync(path.join(dir, "batch", file)));
       const metrics = readDisplayMetrics(dir);
+      const coverage = readCoverage(dir);
       return <article key={attempt} className="space-y-3 rounded border p-4">
         <h3 className="font-semibold">第 {attempt} 次执行</h3>
         {metrics.length > 0 ? <MetricGrid values={metrics}/> : <p>暂无已回传的汇总指标</p>}
+        {coverage.length > 0 && <details className="text-sm">
+          <summary className="cursor-pointer">评分覆盖率与推定数量</summary>
+          <p className="my-2 text-muted-foreground">按已处理的播放轮次统计，端到端 MOS 按场统计。推定结果计入均值，ASR 中间文本不计分。</p>
+          <table className="w-full text-left tabular-nums"><thead><tr>
+            <th>指标</th><th>有效 / 总数</th><th>覆盖率</th><th>其中推定</th>
+          </tr></thead><tbody>{coverage.map(row => <tr key={row.label} className="border-t">
+            <td className="py-1">{row.label}</td><td>{row.scored} / {row.total} {row.unit}</td>
+            <td>{row.percent}%</td><td>{row.inferred}</td>
+          </tr>)}</tbody></table>
+        </details>}
         <nav className="flex flex-wrap gap-3 text-sm">{files.map(([name]) =>
           <a className="underline" key={name} href={base + encodeURIComponent(name)} target="_blank" rel="noreferrer">
             {name === "turns.html" ? "查看逐轮评分" : name}
@@ -81,9 +92,19 @@ export function CloudVoiceCaseResults({job, caseId}: {job: JobMeta; caseId: stri
           {turn.scoredAsr && turn.capturedAsr && turn.scoredAsr !== turn.capturedAsr && <>
             <dt>ASR 评分原文</dt><dd className="whitespace-pre-wrap break-words">{turn.scoredAsr}</dd>
           </>}
+          {turn.score?.["ASR 中间文本（未评分）"] && <>
+            <dt>ASR 中间文本（未评分）</dt><dd>{turn.score["ASR 中间文本（未评分）"]}</dd>
+          </>}
           <dt>S50 回复</dt><dd className="whitespace-pre-wrap break-words">{turn.reply || "未取得可归属的回复文本"}</dd>
-          {turn.captions && <><dt>窗口内最终字幕（归属待确认）</dt><dd className="whitespace-pre-wrap break-words">{turn.captions}</dd></>}
+          {turn.captions && <><dt>S50 窗口内最终字幕（归属待确认）</dt><dd className="whitespace-pre-wrap break-words">{turn.captions}</dd></>}
         </dl>
+        <div className="flex flex-wrap gap-2 text-xs">
+          {["ASR 归属", "回复归属", "首音定位", "播报切分"].map(key => {
+            const basis = turn.score?.[key];
+            return basis ? <span key={key} className={basis.includes("推定")
+              ? "rounded border border-amber-500 px-2 py-1" : "rounded border px-2 py-1"}>{key} · {basis}</span> : null;
+          })}
+        </div>
         <MetricGrid values={turnMetricNames.map(label => [label, turn.score?.[label]])}/>
         {turn.note && <p className="text-sm text-muted-foreground">{turn.note}</p>}
         <div className="space-y-1"><h4 className="text-sm font-medium">本轮录音</h4>

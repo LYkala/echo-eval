@@ -27,10 +27,10 @@ def test_six_metrics_agree_across_summary_html_and_csv(tmp_path):
         headers, first, second, third = csv.reader(stream)
     assert headers == ["用例 ID", "轮次", "ASR 字符准确率", "端到端首音时延（ms）", "文本回复质量（百分制）",
                        "端到端 MOS（每场一次，5 分制）", "TTS 播报 MOS（5 分制）", "ASR 首字时延（ms）", "ASR 评分原文", "备注",
-                       "参考问句", "已归属回复原文"]
+                       "参考问句", "已归属回复原文", "ASR 中间文本（未评分）", "ASR 归属", "回复归属", "首音定位", "播报切分"]
     assert list(metrics) == headers[2:8]
     assert first[2:8] == ["100.00%", "1200", "80", "3.5", "4", "0"]
-    assert first[-2:] == ["你好", chinese["reply"]] and third[-1] == ""
+    assert first[10:12] == ["你好", chinese["reply"]] and third[11] == ""
     assert second[2] == "80.00%" and second[5] == ""
     assert third[2:4] == ["", ""] and third[7] == ""
     html = (tmp_path/"turns.html").read_text(encoding="utf8")

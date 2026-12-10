@@ -31,6 +31,14 @@ def character_counts(record):
 def note_for(record):
     asr, mos, text, timing = (record[name] for name in ("asr", "mos", "text", "timing"))
     notes = []
+    if asr.get("status")=="scored":
+        notes.append("ASR 推定归属" if asr.get("ownership") else "ASR 正文终稿")
+    if record.get("reply_basis"):
+        notes.append("回复依据 " + record["reply_basis"])
+    if timing.get("audio_source"):
+        notes.append("首音依据 " + timing["audio_source"])
+    if mos.get("end_basis"):
+        notes.append("播报切分 " + mos["end_basis"])
     if asr.get("note") or asr.get("reason"):
         notes.append(asr.get("note") or asr["reason"])
     if needs_cer_review(asr):
@@ -96,9 +104,12 @@ def write_table(out, records, summary):
     rows = [cells(record, pair) for record, pair in zip(records, counts)]
     with NamedTemporaryFile("w", dir=out, delete=False, encoding="utf-8-sig", newline="") as tmp:
         writer = csv.writer(tmp)
-        writer.writerow([*HEADERS, "参考问句", "已归属回复原文"])
+        writer.writerow([*HEADERS, "参考问句", "已归属回复原文", "ASR 中间文本（未评分）", "ASR 归属", "回复归属", "首音定位", "播报切分"])
         for row, record in zip(rows, records):
-            writer.writerow([*row, record.get("question"), record.get("reply")])
+            asr = record["asr"]
+            basis = ("推定·"+asr["ownership"]["basis"] if asr.get("ownership") else "本轮正文终稿") if asr["status"]=="scored" else ""
+            writer.writerow([*row, record.get("question"), record.get("reply"), asr.get("interim_text"), basis,
+                             record.get("reply_basis"),record["timing"].get("audio_source"),record["mos"].get("end_basis")])
     Path(tmp.name).replace(out/"turns.csv")
 
     def html_row(values, tag="td", row_id=None):

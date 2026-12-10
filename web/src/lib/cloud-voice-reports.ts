@@ -15,6 +15,25 @@ export function voiceCaseDir(dir: string, id: string) {
   return path.join(dir,"cases",createHash("sha256").update(id).digest("hex").slice(0,24));
 }
 
+const coverageLabels = {
+  asr: "ASR 字符准确率", asr_first_ms: "ASR 首字时延", first_audio_ms: "端到端首音时延",
+  text: "文本回复质量", mos: "TTS 播报 MOS", e2e_mos: "端到端 MOS",
+};
+
+export function readCoverage(dir: string) {
+  try {
+    const { coverage } = JSON.parse(fs.readFileSync(path.join(dir, "batch", "quality", "summary.json"), "utf8"));
+    return Object.entries(coverageLabels).flatMap(([key, label]) => {
+      const row = coverage?.[key];
+      if (!row || ![row.total, row.scored, row.inferred].every(Number.isSafeInteger) || row.total <= 0) return [];
+      return [{ label, total: row.total, scored: row.scored, inferred: row.inferred,
+        unit: key === "e2e_mos" ? "场" : "轮", percent: (row.scored * 100 / row.total).toFixed(1) }];
+    });
+  } catch {
+    return [];
+  }
+}
+
 export function readDisplayMetrics(dir: string): [string, string][] {
   try {
     const file = path.join(dir, "batch", "quality", "summary.json");
