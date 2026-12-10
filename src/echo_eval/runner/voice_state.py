@@ -36,7 +36,7 @@ def state_event(line):
 
 
 def readiness(events, wake):
-    """Follow the admitted attempt through finish and both wake-service ready signals."""
+    """Accept normal completion or an inactive snapshot followed by fresh listening."""
     if wake and wake.get("event") == "WAKE_DETECTED":
         # No new admission is expected in an already-listening session. Anchor the
         # boundary to this detection and require its subsequent finish/ready cycle.
@@ -92,9 +92,25 @@ def readiness(events, wake):
             continue
         if e["device_pid"] != pid:
             return dict(proof, status="进程已切换")
-        if wake and name == "WAKE_DETECTED" and proof.get("finished_at"):
+        if wake and name in ("WAKE_DETECTED", "WAKE_REQUESTED") and (
+                proof.get("finished_at") or proof.get("inactive_at")):
             return dict(proof, status="已检测到其他唤醒")
-        if name == "round_finished" and (e["attempt"] == attempt or (not wake and attempt is None)):
+        if name == "interaction" and wake:
+            fields = e.get("fields") or {}
+            # Bind the fallback to the admitted generation, never an old idle snapshot.
+            if (fields.get("stage") == "interaction" and fields.get("lifecycle") == "INACTIVE"
+                    and wake.get("generation") is not None
+                    and str(fields.get("generation")) == str(wake["generation"])
+                    and fields.get("admitted") != "true" and fields.get("playback", "IDLE") == "IDLE"
+                    and fields.get("reusable") != "false"):
+                proof["inactive_at"] = e["log_time"]
+            else:
+                proof.pop("inactive_at", None)
+                if proof.get("recovery") == "inactive_listening":
+                    proof.pop("recovery")
+                    proof.pop("listening_at", None)
+                    proof["status"] = "未见完整就绪信号"
+        elif name == "round_finished" and (e["attempt"] == attempt or (not wake and attempt is None)):
             proof["finished_at"] = e["log_time"]
             proof["attempt"] = e["attempt"]
         elif name == "listen_ready" and proof.get("finished_at"):
@@ -102,7 +118,11 @@ def readiness(events, wake):
         elif name == "service_state":
             if e["state"] == "LISTENING" and proof.get("listen_ready_at"):
                 proof.update(status="已就绪", listening_at=e["log_time"])
+            elif e["state"] == "LISTENING" and proof.get("inactive_at"):
+                proof.update(status="已就绪", listening_at=e["log_time"], recovery="inactive_listening")
             elif e["state"] != "LISTENING":
+                proof.pop("inactive_at", None)
+                proof.pop("recovery", None)
                 proof.update(status="未见完整就绪信号")
                 proof.pop("listen_ready_at", None)
                 proof.pop("listening_at", None)
