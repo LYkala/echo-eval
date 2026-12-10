@@ -12,13 +12,17 @@ export function formatExecutionTime(iso?: string) {
   return Number.isFinite(time) ? <time dateTime={iso}>{formatBeijingTime(time)}</time> : "—";
 }
 
+export function CasePathBadge({ label }: { label: string }) {
+  return <Badge variant="outline" className={pathBadgeColors.get(label)}>{label}</Badge>;
+}
+
 export function CasePathLabels({ pathLabels }: { pathLabels?: string[] }) {
   if (!pathLabels?.length) return null;
 
   return (
     <ul className="flex flex-wrap gap-1.5" aria-label="语料用例分类">
       {pathLabels.map((label) => (
-        <li key={label}><Badge variant="outline" className={pathBadgeColors.get(label)}>{label}</Badge></li>
+        <li key={label}><CasePathBadge label={label} /></li>
       ))}
     </ul>
   );
@@ -29,7 +33,7 @@ export function CaseActualPaths({ paths }: { paths: Array<"fast" | "slow"> }) {
     <span className="inline-flex flex-wrap items-center gap-1.5 text-xs" aria-label="实际执行类型">
       {paths.length ? paths.map((path) => {
         const label = path === "fast" ? "快路径" : "慢路径";
-        return <Badge key={path} variant="outline" className={pathBadgeColors.get(label)}>{label}</Badge>;
+        return <CasePathBadge key={path} label={label} />;
       }) : <span className="text-muted-foreground">未确认</span>}
     </span>
   );

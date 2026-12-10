@@ -3,12 +3,12 @@ import { notFound } from "next/navigation";
 import { ArrowLeft, Camera, ClipboardCheck, FileText, ListChecks, Target } from "lucide-react";
 import { formatBeijingLog } from "@/lib/beijing-time";
 import { getCaseDetail, readJob } from "@/lib/jobs";
-import { loadJobPathLabels } from "@/lib/job-case-metadata";
+import { loadJobPathLabels, loadJobUtterancePathLabels } from "@/lib/job-case-metadata";
 import { getJobCaseStatus, getManualCaseVerdict } from "@/lib/job-case-status";
 import { caseListHref, parseCaseListQuery, type CaseListQuery } from "@/lib/run-case-list-query";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { CaseExecutionError, CaseExecutionTimes, CasePathLabels } from "@/components/case-execution-details";
+import { CaseExecutionError, CaseExecutionTimes, CasePathBadge, CasePathLabels } from "@/components/case-execution-details";
 import { CaseMedia } from "@/components/case-media";
 import { CloudVoiceCaseResults } from "@/components/cloud-voice-results";
 import { VoiceCaseRefresh } from "@/components/voice-case-refresh";
@@ -51,12 +51,16 @@ export default async function CaseDetailPage({
 
   const storedCase = detail.caseJson as {
     steps?: { text: string; wait_sec: number }[];
+    rounds?: { utterances: string[]; category?: string | null }[];
     input_mode?: string;
     expected?: string;
     exceptions?: string[];
   } | null;
   const steps = storedCase?.steps || [];
   const textMode = storedCase?.input_mode === "text";
+  const utterancePaths = textMode
+    ? await loadJobUtterancePathLabels(detail.job, detail.result.case_id, steps.map((step) => step.text), storedCase?.rounds)
+    : [];
   const expected = storedCase?.expected || storedCase?.exceptions?.join("\n");
   const evaluation = detail.evaluation as {
     result_parsed?: { expectation?: string; result?: string; reason?: string }[];
@@ -132,6 +136,12 @@ export default async function CaseDetailPage({
                 {steps.map((s, i) => (
                   <li key={i} className="flex flex-wrap items-baseline gap-x-2 gap-y-1 px-3 py-2.5">
                     <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{i + 1}. {s.text}</span>
+                    {textMode ? (
+                      <div className="shrink-0" title="评测集标注的路径">
+                        <span className="sr-only">语料分类 </span>
+                        {utterancePaths[i] ? <CasePathBadge label={utterancePaths[i]} /> : <span className="text-xs text-muted-foreground">未标注</span>}
+                      </div>
+                    ) : null}
                     <span className="shrink-0 text-xs text-muted-foreground">等待 {s.wait_sec}s</span>
                   </li>
                 ))}
