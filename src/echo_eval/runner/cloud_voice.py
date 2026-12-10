@@ -34,6 +34,7 @@ def main():
     cfg = load_config(args.config)
     args.serial, args.adb = cfg.adb.resolved_serial, cfg.adb.adb_path
     args.case_video = cfg.capture.dialogue_case_video
+    args.auto_disable_mic_effects = cfg.capture.dialogue_auto_disable_mic_effects
     print(f"主对话唤醒模式：{args.wake_mode}", flush=True)
     if args.case_video:
         enable_recorder_interrupt()

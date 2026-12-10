@@ -250,7 +250,7 @@ export default async function RunDetailPage({ params, searchParams }: {
       {job.remote && job.note ? <p role="status" className="text-sm text-muted-foreground">{job.note}</p> : null}
       {audioBlocked ? (
         <div role="alert" className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-          <p className="font-semibold">麦克风音频增强已开启，已停止采集</p>
+          <p className="font-semibold">麦克风音频增强检查未通过，已停止采集</p>
           <p>{job.progress?.phase_label}</p>
           <p>{running ? "正在保存已有结果。" : "已完成的用例保留原结果，其余用例未执行。"}</p>
         </div>

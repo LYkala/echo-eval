@@ -8,6 +8,8 @@ adb:
   connect_timeout_sec: 15
 
 capture:
+  # 仅主对话语音。在专用测试机设为 true 时会关闭默认麦克风的系统增强，任务结束后保持关闭。
+  dialogue_auto_disable_mic_effects: false
   dialogue_case_video: true
   dialogue_reply_quiet_sec: 5
   duration_sec: 15

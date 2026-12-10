@@ -2444,6 +2444,7 @@ def run(args):
     stopped = ""
     pid_timeout = False
     audio_checks = []
+    auto_disable_mic = getattr(args, "auto_disable_mic_effects", False) is True
     audio_blocked = False
     timeout = getattr(args, "ready_timeout", 90)
     if type(timeout) is not int or timeout <= 0:
@@ -2463,7 +2464,7 @@ def run(args):
         return 2
 
     try:
-        check_input_effects(audio_checks)
+        check_input_effects(audio_checks, auto_disable=auto_disable_mic)
     except AudioEnhancementsEnabled as exc:
         return report_audio_block(str(exc))
     save_summary(batch, cases, records, stopped, audio_checks=audio_checks)
@@ -2556,7 +2557,7 @@ def run(args):
                         stopped = "未确认上一轮已退出并恢复待唤醒：" + proof["status"]
                         break
                 # Waiting for a previous session or a pause can outlast a settings change.
-                check_input_effects(audio_checks, case.case_id)
+                check_input_effects(audio_checks, case.case_id, auto_disable=auto_disable_mic)
                 print(f"[{i}/{len(cases)}] {case.case_id}  {case.rounds[0].input_text}", flush=True)
                 video = nullcontext()
                 if getattr(args, "case_video", False):
@@ -2650,6 +2651,8 @@ def main():
     parser.add_argument("--quality-model-config", type=Path, help="后台语音指标评测使用的 model.yaml")
     parser.add_argument("--no-quality", action="store_true", help="仅采集，之后可独立启动指标评测")
     parser.add_argument("--case-video", action="store_true", help="每个用例额外录制带现场声音的回看视频")
+    parser.add_argument("--auto-disable-mic-effects", action="store_true",
+                        help="批次及每例开始前自动关闭默认麦克风的 Windows 音频增强，结束后保持关闭")
     parser.add_argument("--serial")
     parser.add_argument("--adb")
     parser.add_argument("--wake", type=Path)

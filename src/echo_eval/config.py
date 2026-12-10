@@ -174,6 +174,7 @@ class CaptureConfig:
     backend: str = "scrcpy"
     dialogue_case_video: bool = True
     dialogue_reply_quiet_sec: int = 5
+    dialogue_auto_disable_mic_effects: bool = False
     scrcpy_path: str = ""
     # Huawei Android 12: default opus fails; AAC works in puncture
     scrcpy_audio_codec: str = "aac"
@@ -432,11 +433,17 @@ def load_config(path: Path | str | None = None) -> AppConfig:
     elif isinstance(extra_raw, str) and extra_raw.strip():
         extra_args = [extra_raw.strip()]
     threshold_raw = cap_raw.get("judge_frame_change_threshold_pct")
+    # This can change Windows device settings. Only the local Agent config
+    # opts in, never a job override or a truthy string such as "false".
+    auto_disable_mic = cap_raw.get("dialogue_auto_disable_mic_effects", False)
+    if type(auto_disable_mic) is not bool:
+        raise ValueError("主对话自动关闭麦克风增强开关必须是 true 或 false")
     capture = CaptureConfig(
         judge_frame_change_threshold_pct=_frame_change_threshold_pct(
             CaptureConfig.judge_frame_change_threshold_pct if threshold_raw is None else threshold_raw
         ),
         dialogue_case_video=dialogue_video_enabled(cap_raw.get("dialogue_case_video", True)),
+        dialogue_auto_disable_mic_effects=auto_disable_mic,
         dialogue_reply_quiet_sec=dialogue_quiet_seconds(cap_raw.get("dialogue_reply_quiet_sec", 5)),
         duration_sec=int(cap_raw.get("duration_sec") or 15),
         remote_dir=str(cap_raw.get("remote_dir") or "/sdcard/echo_eval"),
@@ -870,6 +877,7 @@ def export_config_dict(cfg: AppConfig) -> dict[str, Any]:
             "ffmpeg_path": cfg.capture.ffmpeg_path,
             "backend": cfg.capture.backend,
             "dialogue_case_video": cfg.capture.dialogue_case_video,
+            "dialogue_auto_disable_mic_effects": cfg.capture.dialogue_auto_disable_mic_effects,
             "dialogue_reply_quiet_sec": cfg.capture.dialogue_reply_quiet_sec,
             "scrcpy_path": cfg.capture.scrcpy_path,
             "scrcpy_audio_codec": cfg.capture.scrcpy_audio_codec,
