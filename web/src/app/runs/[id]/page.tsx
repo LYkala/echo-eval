@@ -1,14 +1,18 @@
 import { CloudVoiceResults } from "@/components/cloud-voice-results";
+import Form from "next/form";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { AlertTriangle, ArrowLeft, AudioLines, CircleCheck, CircleX, ClipboardList, ListFilter, Timer, Waves, type LucideIcon } from "lucide-react";
-import { readJob } from "@/lib/jobs";
+import { Suspense } from "react";
+import { AlertTriangle, ArrowLeft, AudioLines, CircleCheck, CircleX, ClipboardList, ListFilter, Search, Timer, Waves, type LucideIcon } from "lucide-react";
+import { readJob, type JobMeta } from "@/lib/jobs";
 import { loadJobPathLabels } from "@/lib/job-case-metadata";
 import { getJobCaseStatus, getManualCaseVerdict, type JobCaseStatus } from "@/lib/job-case-status";
+import { readJobPathLatency, type JobPathLatency } from "@/lib/job-path-latency";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import { caseListHref, caseListSearch, categoryLabels, pageSizes, parseCaseListQuery, resultLabels, type CaseListQuery } from "@/lib/run-case-list-query";
-import { buttonVariants } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { PageHeading } from "@/components/page-heading";
 import { getCloudAgent } from "@/lib/cloud-agent-config";
 import { RunCaseRow } from "@/components/run-case-row";
@@ -18,12 +22,13 @@ import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls"
 
 export const dynamic = "force-dynamic";
 
-function MetricTile({ label, value, Icon, color, count }: {
+function MetricTile({ label, value, Icon, color, count, countUnit = "条" }: {
   label: string;
   value: string | number;
   Icon: LucideIcon;
   color: string;
   count?: number;
+  countUnit?: string;
 }) {
   return (
     <Card className="px-3 py-3.5 sm:px-4 sm:py-4">
@@ -33,10 +38,41 @@ function MetricTile({ label, value, Icon, color, count }: {
       <p className="mt-2.5 text-xs font-medium text-muted-foreground">{label}</p>
       <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
         <span className="text-xl font-bold tracking-tight tabular-nums sm:text-2xl">{value}</span>
-        {count ? <span className="text-xs text-muted-foreground">{count} 条</span> : null}
+        {count ? <span className="text-xs text-muted-foreground">{count} {countUnit}</span> : null}
       </div>
     </Card>
   );
+}
+
+const pathLatencyTiles = [
+  { path: "fast", label: "实测快路径平均时延", color: "bg-emerald-50 text-emerald-700" },
+  { path: "medium", label: "实测中路径平均时延", color: "bg-amber-50 text-amber-800" },
+  { path: "slow", label: "实测慢路径平均时延", color: "bg-orange-50 text-orange-800" },
+] as const;
+
+function PathLatencyTiles({ metrics }: { metrics?: JobPathLatency }) {
+  return (
+    <section aria-label="按实测路径统计平均时延" aria-busy={!metrics} className="grid grid-cols-3 gap-2 sm:gap-3">
+      {pathLatencyTiles.map(({ path, label, color }) => {
+        const metric = metrics?.[path];
+        return (
+          <MetricTile
+            key={path}
+            label={label}
+            value={metric?.meanMs != null ? `${(metric.meanMs / 1000).toFixed(3)}s` : metrics ? "—" : "…"}
+            count={metric?.count}
+            countUnit="句"
+            Icon={Timer}
+            color={color}
+          />
+        );
+      })}
+    </section>
+  );
+}
+
+async function RunPathLatency({ job }: { job: JobMeta }) {
+  return <PathLatencyTiles metrics={await readJobPathLatency(job)} />;
 }
 
 function countResults(cases: { status: JobCaseStatus }[]) {
@@ -55,7 +91,7 @@ export default async function RunDetailPage({ params, searchParams }: {
   const agentId = job.remote?.targetAgentId ?? job.remote?.agentId;
   const agentName = agentId ? getCloudAgent(agentId)?.name : undefined;
 
-  const { result: activeResult, category: activeCategory, pageSize, page: requestedPage } = parseCaseListQuery(query);
+  const { result: activeResult, category: activeCategory, pageSize, page: requestedPage, q } = parseCaseListQuery(query);
   const agg = aggregateJobMetrics(job.results || []);
   const progressCases = job.progress?.cases || [];
   const resultById = new Map((job.results || []).map((r) => [r.case_id, r]));
@@ -100,20 +136,24 @@ export default async function RunDetailPage({ params, searchParams }: {
     return { caseId, r, c, automaticStatus, manualVerdict, status: manualVerdict ?? automaticStatus, currentResult };
   });
   const resultCounts = countResults(cases);
+  const keyword = q.normalize("NFKC").toLowerCase();
   let pathLabelsById = new Map<string, string[]>();
-  let casesByCategory = cases;
-  if (activeCategory !== "all") {
+  let matchingCases = keyword ? cases.filter(({ caseId, c, r }) =>
+    caseId.normalize("NFKC").toLowerCase().includes(keyword) ||
+    (c?.name || r?.name || "").normalize("NFKC").toLowerCase().includes(keyword),
+  ) : cases;
+  if (activeCategory !== "all" && matchingCases.length) {
     const categoryLabel = categoryLabels.get(activeCategory) ?? "";
     pathLabelsById = await loadJobPathLabels(job);
-    casesByCategory = cases.filter(({ caseId, c, r, currentResult }) => {
+    matchingCases = matchingCases.filter(({ caseId, c, r, currentResult }) => {
       const corpusPaths = c?.path_labels ?? r?.path_labels ?? pathLabelsById.get(caseId);
       const actualPaths = currentResult?.metrics?.actual_paths;
       return corpusPaths?.includes(categoryLabel) || actualPaths?.some((path) => path === activeCategory);
     });
   }
-  const filterCounts = activeCategory === "all" ? resultCounts : countResults(casesByCategory);
-  const filteredCases = activeResult === "all" ? casesByCategory : casesByCategory.filter((row) => row.status === activeResult);
-  const listQuery = { result: activeResult, category: activeCategory, pageSize };
+  const filterCounts = matchingCases === cases ? resultCounts : countResults(matchingCases);
+  const filteredCases = activeResult === "all" ? matchingCases : matchingCases.filter((row) => row.status === activeResult);
+  const listQuery = { result: activeResult, category: activeCategory, pageSize, q };
   const totalPages = Math.max(1, Math.ceil(filteredCases.length / pageSize));
   const page = Math.min(totalPages, requestedPage);
   const detailSearch = caseListSearch({ ...listQuery, page });
@@ -146,14 +186,14 @@ export default async function RunDetailPage({ params, searchParams }: {
     };
   });
 
-  const hasMetrics = Boolean(agg.asr_n || agg.latency_n || agg.mos_n);
+  const hasQualityMetrics = Boolean(agg.asr_n || agg.mos_n);
   return (
     <div className="animate-rise space-y-6">
       <PageHeading
         icon={ClipboardList}
         title="任务详情"
         description={job.id}
-        actions={<RunStatusBadge status={job.status} completed={job.completed} pauseState={job.pauseState} />}
+        actions={<RunStatusBadge status={job.status} completed={job.completed} pauseState={job.pauseState} recoveryState={job.recoveryState} />}
       >
         <Link href="/runs" className="inline-flex items-center gap-2 text-sm font-medium text-muted-foreground hover:text-primary">
           <ArrowLeft className="size-4" aria-hidden="true" /> 历史任务
@@ -173,7 +213,7 @@ export default async function RunDetailPage({ params, searchParams }: {
         </div>
         {running && !job.demo ? (
           <RunTaskControls
-            job={{ id: job.id, pauseState: job.pauseState, pauseSupported: job.pauseSupported }}
+            job={{ id: job.id, pauseState: job.pauseState, pauseSupported: job.pauseSupported, recoveryState: job.recoveryState }}
             phase={job.progress?.phase}
           />
         ) : null}
@@ -181,25 +221,31 @@ export default async function RunDetailPage({ params, searchParams }: {
           <div className="flex min-w-0 flex-wrap items-start gap-2">
             <RunRerunControls jobId={job.id} mode="failed" disabled={!resultCounts.get("failed")} />
             <RunRerunControls jobId={job.id} mode="error" disabled={!resultCounts.get("error")} />
+            <RunRerunControls jobId={job.id} mode="pending" />
             <RunRerunControls jobId={job.id} />
-            {job.taskType === "dialogue-voice" && <RunRerunControls jobId={job.id} mode="pending" />}
             {job.taskType !== "dialogue-voice" && <RunExportButton jobId={job.id} />}
           </div>
         ) : null}
       </Card>
 
-      {job.taskType === "dialogue-voice" ? <CloudVoiceResults job={job} /> : <div className={hasMetrics ? "grid grid-cols-3 gap-2 sm:gap-3 xl:grid-cols-6" : "grid grid-cols-3 gap-2 sm:gap-3"}>
-        <MetricTile label="GUI 通过" value={resultCounts.get("passed") ?? 0} Icon={CircleCheck} color="bg-emerald-50 text-emerald-700" />
-        <MetricTile label="GUI 失败" value={resultCounts.get("failed") ?? 0} Icon={CircleX} color="bg-rose-50 text-rose-700" />
-        <MetricTile label="错误" value={resultCounts.get("error") ?? 0} Icon={AlertTriangle} color="bg-amber-50 text-amber-800" />
-        {hasMetrics ? (
-          <>
-            <MetricTile label="平均 ASR 准确率" value={agg.asr_mean != null ? `${(agg.asr_mean * 100).toFixed(0)}%` : "—"} count={agg.asr_n} Icon={AudioLines} color="bg-blue-50 text-blue-700" />
-            <MetricTile label="平均时延" value={agg.latency_mean_sec != null ? `${agg.latency_mean_sec.toFixed(3)}s` : "—"} count={agg.latency_n} Icon={Timer} color="bg-violet-50 text-violet-700" />
-            <MetricTile label="平均 MOS" value={agg.mos_mean != null ? agg.mos_mean.toFixed(1) : "—"} count={agg.mos_n} Icon={Waves} color="bg-cyan-50 text-cyan-800" />
-          </>
-        ) : null}
-      </div>}
+      {job.taskType === "dialogue-voice" ? <CloudVoiceResults job={job} /> : (
+        <>
+          <div className={hasQualityMetrics ? "grid grid-cols-3 gap-2 sm:gap-3 xl:grid-cols-5" : "grid grid-cols-3 gap-2 sm:gap-3"}>
+            <MetricTile label="GUI 通过" value={resultCounts.get("passed") ?? 0} Icon={CircleCheck} color="bg-emerald-50 text-emerald-700" />
+            <MetricTile label="GUI 失败" value={resultCounts.get("failed") ?? 0} Icon={CircleX} color="bg-rose-50 text-rose-700" />
+            <MetricTile label="错误" value={resultCounts.get("error") ?? 0} Icon={AlertTriangle} color="bg-amber-50 text-amber-800" />
+            {hasQualityMetrics ? (
+              <>
+                <MetricTile label="平均 ASR 准确率" value={agg.asr_mean != null ? `${(agg.asr_mean * 100).toFixed(0)}%` : "—"} count={agg.asr_n} Icon={AudioLines} color="bg-blue-50 text-blue-700" />
+                <MetricTile label="平均 MOS" value={agg.mos_mean != null ? agg.mos_mean.toFixed(1) : "—"} count={agg.mos_n} Icon={Waves} color="bg-cyan-50 text-cyan-800" />
+              </>
+            ) : null}
+          </div>
+          <Suspense fallback={<PathLatencyTiles />}>
+            <RunPathLatency job={job} />
+          </Suspense>
+        </>
+      )}
 
       {job.remote && job.note ? <p role="status" className="text-sm text-muted-foreground">{job.note}</p> : null}
       {audioBlocked ? (
@@ -212,7 +258,7 @@ export default async function RunDetailPage({ params, searchParams }: {
         <div role="alert" className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800">
           <p className="font-semibold">ADB 查询超时，批次采集已中断</p>
           <p>{job.progress?.phase_label}</p>
-          <p>请检查 PC2 与 S50 的 ADB 连接。{running ? "正在收尾并保存已采集的结果。" : "恢复连接后，可重跑全部非成功用例，或只重跑未执行用例。"}</p>
+          <p>请检查 PC2 与 S50 的 ADB 连接。{running ? "正在收尾并保存已采集的结果。" : "恢复连接后，可重跑全部非成功用例，或选择重跑未执行用例。"}</p>
         </div>
       ) : !job.completed && job.error ? <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 [overflow-wrap:anywhere]">{job.error}</p> : null}
 
@@ -224,6 +270,22 @@ export default async function RunDetailPage({ params, searchParams }: {
               {visibleRows.length ? `第 ${offset + 1}–${offset + visibleRows.length} 条，共 ${filteredCases.length} 条` : "当前筛选没有匹配的用例。"}
             </p>
           </div>
+          <Form action={`/runs/${encodeURIComponent(job.id)}`} prefetch={false} scroll={false}
+            role="search" aria-label="搜索用例" className="mb-3 flex w-full max-w-xl min-w-0 items-center gap-2">
+            {activeResult !== "all" && <input type="hidden" name="result" value={activeResult} />}
+            {activeCategory !== "all" && <input type="hidden" name="category" value={activeCategory} />}
+            {pageSize !== pageSizes[0] && <input type="hidden" name="pageSize" value={pageSize} />}
+            <Input key={q} type="search" name="q" defaultValue={q} aria-label="用例 ID 或名称"
+              placeholder="搜索用例 ID 或名称" className="h-9 min-w-0 flex-1" />
+            <Button type="submit" variant="outline" size="sm" className="h-9 shrink-0">
+              <Search className="size-4" aria-hidden="true" />搜索
+            </Button>
+            {q && (
+              <Button asChild variant="ghost" size="sm" className="h-9 shrink-0">
+                <Link href={caseListHref(job.id, { ...listQuery, q: "" })} prefetch={false} scroll={false}>清除</Link>
+              </Button>
+            )}
+          </Form>
           <nav className="flex flex-wrap items-center gap-2" aria-label="按执行结果筛选">
             {Array.from(resultLabels, ([result, label]) => (
               <Link

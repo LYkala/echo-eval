@@ -3,6 +3,9 @@
 import { Badge } from "@/components/ui/badge";
 import { AudioLines, Timer, Waves } from "lucide-react";
 import { CaseActualPaths } from "@/components/case-execution-details";
+import { SecPerfCloudStatus } from "@/components/secperf-cloud-status";
+import { formatBeijingLog, formatBeijingTime, parseBeijingTimestamp } from "@/lib/beijing-time";
+import type { CloudSecperfEvidence } from "@/lib/secperf-cloud-types";
 
 type AsrUtterance = {
   index?: number;
@@ -22,6 +25,7 @@ type LatencyUtterance = {
   start_at?: string;
   action_started_at?: string;
   error?: string;
+  cloud?: CloudSecperfEvidence | null;
 };
 
 type MosUtterance = {
@@ -51,11 +55,6 @@ type LatencySummary = {
   utterances?: LatencyUtterance[];
 };
 
-const secperfTime = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit",
-  fractionalSecondDigits: 3, hourCycle: "h23",
-});
-
 const latencyStatuses: Record<string, string> = {
   action_before_start: "动作早于起点",
   no_trace: "未匹配到语料日志",
@@ -66,8 +65,12 @@ const latencyStatuses: Record<string, string> = {
 };
 
 function displayLatencyTime(iso?: string) {
-  const ms = iso ? Date.parse(iso) : NaN;
-  return Number.isFinite(ms) ? <time dateTime={iso} title={iso}>{secperfTime.format(ms)}</time> : "—";
+  if (!Number.isFinite(parseBeijingTimestamp(iso))) return "—";
+  return (
+    <time dateTime={iso} title={`${formatBeijingTime(iso, { milliseconds: true, preserveFraction: true })}（北京时间）`}>
+      {formatBeijingTime(iso, { date: false, milliseconds: true })}
+    </time>
+  );
 }
 
 type MosSummary = {
@@ -109,6 +112,12 @@ export function CaseMetricsPanels({
   const showAsr = asr && (asr.enabled !== false || (asr.total ?? 0) > 0);
   const showLat = latency && (latency.enabled !== false || (latency.total ?? 0) > 0);
   const fromSecperf = latency?.mode === "secperf";
+  const startsBeforeBroadcast = latency?.start_event === "text_broadcast_start";
+  const startsAfterBroadcast = latency?.start_event === "text_broadcast_return";
+  const textBroadcast = startsBeforeBroadcast || startsAfterBroadcast;
+  const latencyReference = textBroadcast
+    ? `广播${startsBeforeBroadcast ? "发送前" : "返回后"}读取 S50 时间 → ${fromSecperf ? "目标动作开始（北京时间）" : "画面首变"}`
+    : fromSecperf ? "S50 SecPerf · 北京时间" : "说完 → 画面首变（忽略底部文字）";
   const showMos = mos && (mos.enabled !== false || (mos.total ?? 0) > 0);
   if (!showAsr && !showLat && !showMos) {
     return (
@@ -178,12 +187,10 @@ export function CaseMetricsPanels({
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="flex items-center gap-2 text-base font-semibold">
               <Timer className="size-4 text-primary" aria-hidden="true" />
-              {fromSecperf ? "时延与实际执行类型" : latency.start_event === "text_broadcast_return" ? "文字指令时延" : "端到端时延"}
+              {fromSecperf ? "时延与实际执行类型" : textBroadcast ? "文字指令时延" : "端到端时延"}
             </h2>
             <span className="text-xs text-muted-foreground">
-              {fromSecperf ? "S50 SecPerf · 北京时间" : latency.start_event === "text_broadcast_return"
-                ? "广播返回后读取 S50 时间 → 画面首变"
-                : "说完 → 画面首变（忽略底部文字）"}
+              {latencyReference}
             </span>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -220,9 +227,10 @@ export function CaseMetricsPanels({
                   <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
                     <span>起点 {displayLatencyTime(u.start_at)}</span>
                     <span>终点 {displayLatencyTime(u.action_started_at)}</span>
-                    {u.error ? <span className="break-all">{u.error}</span> : null}
+                    {u.error ? <span className="break-all">{formatBeijingLog(u.error)}</span> : null}
                   </div>
                 ) : null}
+                {u.cloud && <div className="mt-2"><SecPerfCloudStatus evidence={u.cloud} /></div>}
                 {u.action_frame ? (
                   <div className="mt-0.5 text-xs text-muted-foreground">首变帧：{u.action_frame}</div>
                 ) : null}

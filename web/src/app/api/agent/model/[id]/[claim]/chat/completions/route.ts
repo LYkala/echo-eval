@@ -5,6 +5,7 @@ import { isAgentBridgeRequest } from "@/lib/agent-bridge";
 import { readJob } from "@/lib/jobs";
 import { repoRoot } from "@/lib/paths";
 import { pythonChildEnv } from "@/lib/python-env";
+import { allowsWakeOnlyModel } from "@/lib/run-wake-check";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,8 +19,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string; cl
   if (!agentId || !/^job_[0-9A-Za-z_-]+$/.test(id)) {
     return NextResponse.json({ error: "Agent 认证失败" }, { status: 401 });
   }
-  const job = readJob(id);
-  if (job?.status !== "running" || job.remote?.agentId !== agentId || job.remote.claimId !== claim || job.backend === "mock") {
+  const job = readJob(id, { includeAgentTasks: true });
+  if (job?.status !== "running" || job.remote?.agentId !== agentId || job.remote.claimId !== claim || (job.backend === "mock" && !allowsWakeOnlyModel(job))) {
     return NextResponse.json({ error: "任务或模型评判领用无效" }, { status: 409 });
   }
   const reader = req.body?.getReader();
@@ -41,8 +42,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string; cl
   try {
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     messages = body.messages;
-    if (body.profile === "audio_mos") profile = "audio_mos";
+    if (body.profile === "audio_mos" || body.profile === "wake") profile = body.profile;
   } catch { /* error below */ }
+  if (job.backend === "mock" && profile !== "wake") {
+    return NextResponse.json({ error: "此任务仅启用唤醒确认模型" }, { status: 409 });
+  }
+  if (profile === "wake") profile = "vl_eval";
   if (profile === "audio_mos" && job.taskType !== "dialogue-voice")
     return NextResponse.json({error:"音频评分需要主对话任务"}, {status:400});
   if (!Array.isArray(messages) || !messages.length) {

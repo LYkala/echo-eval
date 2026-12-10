@@ -10,10 +10,18 @@ from echo_eval.runner import progress as progress_mod
 def test_init_progress_keeps_siblings_on_partial_rerun(tmp_path: Path, monkeypatch):
     path = tmp_path / "progress.json"
     monkeypatch.setenv("ECHO_EVAL_PROGRESS_FILE", str(path))
+    start = "2026-12-10T10:00:00+08:00"
+    finish = "2026-12-10T10:00:08+08:00"
+    retry_start = "2026-12-10T10:10:00+08:00"
+    retry_finish = "2026-12-10T10:10:06+08:00"
 
     progress_mod.init_progress(
         [("case_a", "A"), ("case_b", "B"), ("case_c", "C")]
     )
+    monkeypatch.setattr(progress_mod, "_now", lambda: start)
+    progress_mod.update_case(index=1, case_id="case_a", name="A", device_status="running")
+    progress_mod.update_case(index=2, case_id="case_b", name="B", device_status="running")
+    monkeypatch.setattr(progress_mod, "_now", lambda: finish)
     progress_mod.update_case(
         index=1,
         case_id="case_a",
@@ -54,10 +62,15 @@ def test_init_progress_keeps_siblings_on_partial_rerun(tmp_path: Path, monkeypat
     assert by_id["case_b"]["status"] == "pending"
     assert by_id["case_b"]["device_status"] == "pending"
     assert "run_dir" not in by_id["case_b"]
+    assert "started_at" not in by_id["case_b"]
+    assert "finished_at" not in by_id["case_b"]
     assert data["total"] == 3
 
     # Runner passes batch-local index=1 for the only rerun case; must update B,
     # not sibling A which still has progress index 1.
+    monkeypatch.setattr(progress_mod, "_now", lambda: retry_start)
+    progress_mod.update_case(index=1, case_id="case_b", name="B", status="running", device_status="running")
+    monkeypatch.setattr(progress_mod, "_now", lambda: retry_finish)
     progress_mod.update_case(
         index=1,
         case_id="case_b",
@@ -71,9 +84,13 @@ def test_init_progress_keeps_siblings_on_partial_rerun(tmp_path: Path, monkeypat
     by_id2 = {c["case_id"]: c for c in data2["cases"]}
     assert by_id2["case_a"]["status"] == "passed"
     assert by_id2["case_a"]["device_status"] == "done"
+    assert by_id2["case_a"]["started_at"] == start
+    assert by_id2["case_a"]["finished_at"] == finish
     assert by_id2["case_b"]["status"] == "error"
     assert by_id2["case_b"]["device_status"] == "error"
     assert by_id2["case_b"]["judge_status"] == "skipped"
+    assert by_id2["case_b"]["started_at"] == retry_start
+    assert by_id2["case_b"]["finished_at"] == retry_finish
     assert by_id2["case_c"]["status"] == "passed"
 
 

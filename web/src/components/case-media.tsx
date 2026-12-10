@@ -8,13 +8,17 @@ export function CaseMedia({
   audios,
   frames,
   video,
+  modelFrames,
 }: {
   audios: { name: string; url: string }[];
   frames: string[];
   video?: { name: string; url: string } | null;
+  modelFrames?: string[];
 }) {
   const [idx, setIdx] = useState(0);
   const frame = frames[idx] || frames[0];
+  const frameName = frame ? new URLSearchParams(frame.split("?")[1]).get("file")?.split("/").at(-1) : undefined;
+  const submittedFrame = frameName != null && modelFrames?.includes(frameName);
 
   return (
     <div className="space-y-4">
@@ -37,8 +41,12 @@ export function CaseMedia({
         ) : null}
         {frame ? (
           <div className="min-w-0 overflow-hidden rounded-xl border bg-muted/50">
-            <div className="flex items-center justify-between gap-2 px-3 py-2.5 text-sm">
-              <span className="inline-flex items-center gap-2 font-medium"><Images className="size-4 text-primary" aria-hidden="true" />截帧</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="inline-flex items-center gap-2 font-medium"><Images className="size-4 text-primary" aria-hidden="true" />截帧</span>
+                {modelFrames && <span className="text-xs text-muted-foreground">送模 {modelFrames.length}/{frames.length} 张</span>}
+                {submittedFrame && <span className="text-xs font-medium text-primary">当前帧已送模</span>}
+              </div>
               {frames.length > 1 ? (
                 <div className="flex items-center gap-1">
                   <Button type="button" size="sm" variant="ghost" aria-label="上一帧" className="size-7 p-0" disabled={idx === 0} onClick={() => setIdx((v) => Math.max(0, v - 1))}>

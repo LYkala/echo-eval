@@ -7,9 +7,15 @@ umask 077
 
 public_mode=
 public_ip=
+background=0
+service_unit=echo-eval-cloud.service
 usage() {
-    printf '%s\n' 'Usage: ./start-cloud.sh [--local | --public-http PUBLIC_IPV4 | --public-https PUBLIC_IPV4]'
+    printf '%s\n' 'Usage: ./start-cloud.sh [--background] [--local | --public-http PUBLIC_IPV4 | --public-https PUBLIC_IPV4]'
 }
+if [ "${1:-}" = --background ]; then
+    background=1
+    shift
+fi
 case "$#" in
     0) ;;
     1)
@@ -30,6 +36,19 @@ case "$#" in
         ;;
     *) usage >&2; exit 2 ;;
 esac
+
+if [ "$background" = 0 ] && [ -z "${INVOCATION_ID:-}" ] && command -v systemctl >/dev/null 2>&1; then
+    service_root=$(systemctl show --property=WorkingDirectory --value "$service_unit" 2>/dev/null || :)
+    if [ "$service_root" = "$project_root" ]; then
+        service_state=$(systemctl show --property=ActiveState --value "$service_unit" 2>/dev/null || :)
+        case "$service_state" in
+            active|activating|reloading|deactivating)
+                printf '%s\n' 'Echo Eval is already managed by systemd. Run ./start-cloud.sh --background to redeploy it.' >&2
+                exit 1
+                ;;
+        esac
+    fi
+fi
 
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
     printf '%s\n' 'Python 3.9 or newer is required. On Huawei Cloud EulerOS 2.0, install python3-pip.' >&2
@@ -163,6 +182,47 @@ elif [ "$public_mode" = https ]; then
     export ECHO_EVAL_PUBLIC_IP="$public_ip" ECHO_EVAL_WEB_PORT="$port" ECHO_EVAL_CADDY_ADMIN=off
 fi
 
+if [ "$background" = 1 ]; then
+    if ! command -v systemctl >/dev/null 2>&1 || ! command -v systemd-run >/dev/null 2>&1; then
+        printf '%s\n' 'Background mode requires a Linux systemd service manager.' >&2
+        exit 1
+    fi
+    service_state=$(systemctl show --property=LoadState --value "$service_unit")
+    if [ "$service_state" != not-found ]; then
+        service_root=$(systemctl show --property=WorkingDirectory --value "$service_unit")
+        service_transient=$(systemctl show --property=Transient --value "$service_unit")
+        if [ "$service_root" != "$project_root" ] || [ "$service_transient" != yes ]; then
+            printf 'Service %s already exists outside this checkout or is managed separately.\n' "$service_unit" >&2
+            exit 1
+        fi
+        systemctl stop "$service_unit"
+        for delay in 0 1 1 1 1; do
+            sleep "$delay"
+            service_state=$(systemctl show --property=LoadState --value "$service_unit")
+            [ "$service_state" != not-found ] || break
+        done
+        if [ "$service_state" != not-found ]; then
+            printf 'Stopped service %s is still loaded by systemd. Retry once it has been released.\n' "$service_unit" >&2
+            exit 1
+        fi
+    fi
+    # A new deployment builds once. Restarts of this unit reuse that build.
+    deployment_id="$(date +%s%N)-$$"
+    case "$public_mode" in
+        local) set -- --local ;;
+        http|https) set -- "--public-$public_mode" "$public_ip" ;;
+    esac
+    systemd-run --collect --unit="$service_unit" \
+        --property="WorkingDirectory=$project_root" --property=Type=exec \
+        --property=Restart=always --property=RestartSec=10s \
+        --property=StartLimitIntervalSec=300 --property=StartLimitBurst=3 \
+        --setenv="PATH=$PATH" --setenv="ECHO_EVAL_WEB_PORT=$port" \
+        --setenv="ECHO_EVAL_CLOUD_DEPLOYMENT_ID=$deployment_id" \
+        -- "$project_root/start-cloud.sh" "$@"
+    printf 'Watch startup and exit logs with: journalctl -fu %s\n' "$service_unit"
+    exit 0
+fi
+
 export ECHO_EVAL_PYTHON="$project_root/.venv/bin/python"
 mkdir -p .runtime
 # The shell and the new Node process share this startup lock until it listens.
@@ -199,11 +259,22 @@ node -e '
 ' -- "$bind_host" "$port" 9>&-
 
 cd web
-if [ ! -x node_modules/.bin/next ] || ! cmp -s package-lock.json node_modules/.echo-eval-lock.json; then
-    npm ci --include=dev --no-fund --no-audit 9>&-
-    cp package-lock.json node_modules/.echo-eval-lock.json
+deployment_id=${ECHO_EVAL_CLOUD_DEPLOYMENT_ID:-}
+build_stamp="$project_root/.runtime/cloud-build-id"
+if [ -n "$deployment_id" ] && [ -s .next/BUILD_ID ] &&
+   [ -f "$build_stamp" ] && [ "$(cat "$build_stamp")" = "$deployment_id" ]; then
+    printf '%s\n' 'Reusing the existing Echo Eval production build.'
+else
+    rm -f -- "$build_stamp"
+    if [ ! -x node_modules/.bin/next ] || ! cmp -s package-lock.json node_modules/.echo-eval-lock.json; then
+        npm ci --include=dev --no-fund --no-audit 9>&-
+        cp package-lock.json node_modules/.echo-eval-lock.json
+    fi
+    npm run build 9>&-
+    if [ -n "$deployment_id" ]; then
+        printf '%s\n' "$deployment_id" > "$build_stamp"
+    fi
 fi
-npm run build 9>&-
 
 if [ "$public_mode" = http ]; then
     printf 'Public HTTP URL: %s\n' "$ECHO_EVAL_PUBLIC_ORIGIN"

@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+
+from echo_eval.time_display import beijing_iso
 
 StepStatus = Literal["untested", "passed", "failed", "stale"]
 
@@ -79,7 +80,7 @@ class PreconditionCache:
     def save(self) -> None:
         with self._lock:
             payload = {
-                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": beijing_iso(),
                 "steps": [e.to_dict() for e in self._entries.values()],
             }
             self.path.write_text(
@@ -90,7 +91,7 @@ class PreconditionCache:
         return self._entries.get(key)
 
     def upsert(self, entry: StepCacheEntry) -> None:
-        entry.updated_at = datetime.now(timezone.utc).isoformat()
+        entry.updated_at = beijing_iso()
         with self._lock:
             existing = self._entries.get(entry.key)
             if existing and entry.case_ids:

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { beijingIsoTimestamp } from "@/lib/beijing-time";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import path from "node:path";
@@ -39,7 +40,7 @@ export async function GET(request: Request) {
     return JSON.parse(await fs.readFile(path.join(file, "meta.json"), "utf8")) as Recording;
   }));
   const items = results.flatMap((item) => item.status === "fulfilled" ? [item.value] : []);
-  return NextResponse.json({ items: items.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt)) });
+  return NextResponse.json({ items: items.sort((a, b) => Date.parse(b.uploadedAt) - Date.parse(a.uploadedAt)) });
 }
 
 export async function POST(request: Request) {
@@ -71,7 +72,7 @@ export async function POST(request: Request) {
     });
     const duration = Number(stdout.trim());
     if (!Number.isFinite(duration) || duration <= 0) throw new Error("无法读取录音时长");
-    const item = { id, name: file.name, duration, uploadedAt: new Date().toISOString() };
+    const item = { id, name: file.name, duration, uploadedAt: beijingIsoTimestamp() };
     await fs.writeFile(path.join(staging, "meta.json"), JSON.stringify(item));
     await fs.unlink(source);
     await fs.rename(staging, path.join(root(), id));

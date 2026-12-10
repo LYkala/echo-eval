@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_left
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote_plus
 
+from echo_eval.device.secperf_cloud import SecPerfEvent, summarize_cloud
+from echo_eval.time_display import beijing_iso
 
-_FIELD = re.compile(r"(?:^|\s)([A-Za-z]\w*)=(\S+)")
+
+_FIELD = re.compile(r"(?:^|\s)([A-Za-z]\w*)=(\[[^\]]*\]|\S+)")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ONE_MICROSECOND = timedelta(microseconds=1)
+_LOCAL_PLANS = ("turn_", "plan_is_")
 
 
 def _read_time(value: str | None) -> datetime | None:
@@ -33,10 +38,11 @@ def _normalize(text: str) -> str:
     return re.sub(r"[\s,，、。!！?？]", "", text)
 
 
-def _target_actions(events: list[tuple[int, dict[str, str]]]) -> list[tuple[int, str, str]]:
+def _target_actions(events: list[SecPerfEvent]) -> list[tuple[int, str, str]]:
     plan = ""
     actions = []
-    for epoch_ms, fields in events:
+    for entry in events:
+        fields = entry.fields
         stage, event = fields.get("stage"), fields.get("event")
         if stage == "CONTROL":
             if event == "START":
@@ -45,11 +51,74 @@ def _target_actions(events: list[tuple[int, dict[str, str]]]) -> list[tuple[int,
                 plan = ""
         elif stage == "ACTION" and event == "START":
             action = fields.get("action", "")
-            # direct_ screenshots prepare cloud fallback. A screenshot matched
-            # as an explicit turn_ operation can itself be the target action.
-            if action and (action != "gui_screenshot" or plan.startswith("turn_")):
-                actions.append((epoch_ms, action, plan))
+            # Preparation screenshots use separate plans. A screenshot matched
+            # by a local intent rule can itself be the target action.
+            if action and (action != "gui_screenshot" or plan.startswith(_LOCAL_PLANS)):
+                actions.append((entry.epoch_ms, action, plan))
     return actions
+
+
+def _is_intent_start(fields: dict[str, str]) -> bool:
+    return fields.get("stage") == "INTENT" and fields.get("event") == "START"
+
+
+def _match_compact_step(
+    events: list[SecPerfEvent], intent_deadline: int, text: str, later_events: tuple[SecPerfEvent, ...],
+) -> tuple[dict[str, Any], list[tuple[int, str, str]]]:
+    intent_indices = [
+        i for i, entry in enumerate(events)
+        if entry.epoch_ms < intent_deadline and _is_intent_start(entry.fields)
+    ]
+    if len(intent_indices) > 1:
+        return {"status": "ambiguous_trace"}, []
+    if not intent_indices:
+        return {}, []
+    intent_index = intent_indices[0]
+    intent_entry = events[intent_index]
+    intent = intent_entry.fields
+    # Android's String.length() counts UTF-16 code units.
+    if intent.get("textLen") != str(len(text.encode("utf-16-le")) // 2):
+        return {}, []
+
+    result = {
+        "status": "no_action",
+        "match_source": "intent_window",
+        "intent_started_at": beijing_iso(_EPOCH + timedelta(milliseconds=intent_entry.epoch_ms)),
+    }
+    # A later intent can start outside the text broadcast bracket but within
+    # this observation window. Its actions must never fill this utterance.
+    next_intent = next(
+        (i for i in range(intent_index + 1, len(events)) if _is_intent_start(events[i].fields)),
+        len(events),
+    )
+    following = events[intent_index + 1:next_intent]
+    control_thread = intent.get("thread")
+    local_events = [entry for entry in following if entry.fields.get("thread") == control_thread]
+    intent_end = next(
+        (i for i, entry in enumerate(local_events)
+         if entry.fields.get("stage") == "INTENT" and entry.fields.get("event") == "END"),
+        None,
+    )
+    input_events = (intent_entry, local_events[intent_end]) if intent_end is not None else (intent_entry,)
+    cloud, cloud_plan = summarize_cloud(
+        following, later_replies=(*events[next_intent:], *later_events), input_events=input_events,
+    )
+    if cloud:
+        result["cloud"] = cloud
+    if intent_end is None:
+        return result, []
+    resolved = local_events[intent_end].fields
+    resolved_actions = {action.strip() for action in resolved.get("actions", "").strip("[]").split(",")}
+    actions = _target_actions(local_events[intent_end + 1:])
+    # A single utterance can execute a local command and then use the cloud
+    # for its remaining intent. Keep the log order of the accepted actions.
+    return result, [
+        action for action in actions
+        if action[2] == cloud_plan or (
+            action[2].startswith(_LOCAL_PLANS)
+            and resolved.get("matched") == "true" and action[1] in resolved_actions
+        )
+    ]
 
 
 def summarize_secperf(
@@ -61,46 +130,69 @@ def summarize_secperf(
     window_sec: float,
     read_error: str = "",
 ) -> dict[str, Any]:
-    """Set step latency evidence and return the case summary, with UTC instants."""
+    """Set step latency evidence and return the case summary in Beijing time."""
     before_key = "broadcast_started_at" if text_mode else "play_started_at"
-    start_key = "latency_started_at" if text_mode else "play_ended_at"
+    start_event = "text_broadcast_start" if text_mode else "voice_playback_end"
     inputs = [_read_time(step.get(before_key)) for step in steps]
     floor = _epoch_ms(first) if (first := next((value for value in inputs if value), None)) else 0
-    traces: dict[str, list[tuple[int, dict[str, str]]]] = defaultdict(list)
+    traces: dict[str, list[SecPerfEvent]] = defaultdict(list)
     entries: dict[str, list[tuple[int, str]]] = defaultdict(list)
-    for line in raw.splitlines():
+    compact_events: list[SecPerfEvent] = []
+    for line_number, line in enumerate(raw.splitlines(), start=1):
         fields = dict(_FIELD.findall(line))
-        trace = fields.get("trace")
-        if not trace or trace == "-" or not fields.get("epochMs", "").isdigit():
-            continue
-        epoch_ms = int(fields["epochMs"])
+        timestamp = fields.get("epochMs", "")
+        if timestamp.isdigit():
+            epoch_ms = int(timestamp)
+        else:
+            parsed = _read_time(fields.get("ts"))
+            if parsed is None:
+                continue
+            epoch_ms = _epoch_ms(parsed)
         if epoch_ms < floor:
             continue
-        traces[trace].append((epoch_ms, fields))
+        event = SecPerfEvent(epoch_ms, fields, line_number, line)
+        trace = fields.get("trace")
+        if not trace or trace == "-":
+            if fields.get("stage") in {"INTENT", "CONTROL", "ACTION", "CLOUD"}:
+                compact_events.append(event)
+            continue
+        traces[trace].append(event)
         if fields.get("stage") == "ASR" and fields.get("event") == "ENTRY":
             request_id = fields.get("requestId", "")
             if not request_id or request_id.startswith("adb-asr-") == text_mode:
                 key = _normalize(unquote_plus(fields.get("text", "")))
                 entries[key].append((epoch_ms, trace))
 
+    compact_events.sort(key=lambda event: event.epoch_ms)
+    compact_times = [event.epoch_ms for event in compact_events]
     utterances = []
     measured = []
     used_traces = set()
     for i, step in enumerate(steps):
-        input_at, start = inputs[i], _read_time(step.get(start_key))
+        input_at = inputs[i]
+        if text_mode:
+            start = input_at
+            # Keep the end of the broadcast as the log-correlation bracket and
+            # observation-window origin. Older timelines stored it as the start.
+            observation_start = _read_time(step.get("broadcast_returned_at") or step.get("latency_started_at"))
+        else:
+            start = observation_start = _read_time(step.get("play_ended_at"))
         next_input = inputs[i + 1] if i + 1 < len(inputs) else None
         row: dict[str, Any] = {
             "mode": "secperf",
             "status": "no_trace",
-            "start_at": start.isoformat() if start else None,
+            "start_event": start_event,
+            "start_at": beijing_iso(start) if start else None,
             "action_started_at": None,
             "latency_sec": None,
             "actual_path": None,
         }
         if read_error:
             row.update(status="log_unavailable", error=read_error)
-        elif input_at and start and start >= input_at:
-            stop_at = _epoch_ms(start) + int(1000 * max(window_sec, float(step.get("wait_sec") or 0))) + 1
+        elif input_at and start and observation_start and observation_start >= input_at:
+            observation_ms = _epoch_ms(observation_start)
+            reply_stop_at = observation_ms + int(1000 * max(window_sec, float(step.get("wait_sec") or 0))) + 1
+            stop_at = reply_stop_at
             if next_input:
                 stop_at = min(stop_at, _epoch_ms(next_input))
             input_ms = _epoch_ms(input_at)
@@ -108,29 +200,50 @@ def summarize_secperf(
                 trace for epoch_ms, trace in entries[_normalize(step["text"])]
                 if input_ms <= epoch_ms < stop_at and trace not in used_traces
             }
+            actions = []
             if len(candidates) == 1:
                 trace = candidates.pop()
                 used_traces.add(trace)
                 # Cloud replies can arrive after the next utterance was sent.
                 # The trace, rather than the next input boundary, owns its actions.
-                actions = _target_actions(sorted(traces[trace], key=lambda item: item[0]))
+                trace_events = sorted(traces[trace], key=lambda event: event.epoch_ms)
+                actions = _target_actions(trace_events)
                 row.update(trace=trace, status="no_action")
-                if actions:
-                    epoch_ms, action, plan = actions[0]
-                    end = _EPOCH + timedelta(milliseconds=epoch_ms)
-                    path = "slow" if any(p.startswith("cloud_") for _, _, p in actions) else (
-                        "fast" if plan.startswith("turn_") else None
+                input_events = tuple(
+                    event for event in trace_events
+                    if event.fields.get("stage") == "INTENT" or (
+                        event.fields.get("stage") == "ASR" and event.fields.get("event") == "ENTRY"
                     )
-                    row.update(action_started_at=end.isoformat(), action=action, plan=plan, actual_path=path)
-                    elapsed = (end - start).total_seconds()
-                    row.update(
-                        status=("action_before_start" if elapsed < 0 else "measured") if enabled else "skipped",
-                        latency_sec=elapsed if enabled else None,
-                    )
-                    if enabled and elapsed >= 0:
-                        measured.append(elapsed)
+                )
+                cloud, _ = summarize_cloud(trace_events, traced=True, input_events=input_events)
+                if cloud:
+                    row["cloud"] = cloud
             elif candidates:
                 row["status"] = "ambiguous_trace"
+            elif compact_events:
+                first = bisect_left(compact_times, input_ms)
+                last = bisect_left(compact_times, stop_at)
+                reply_stop = bisect_left(compact_times, reply_stop_at)
+                bracket_end = observation_ms + 1 if text_mode else stop_at
+                evidence, actions = _match_compact_step(
+                    compact_events[first:last], bracket_end, step["text"], tuple(compact_events[last:reply_stop]),
+                )
+                row.update(evidence)
+
+            if actions:
+                epoch_ms, action, plan = actions[0]
+                end = _EPOCH + timedelta(milliseconds=epoch_ms)
+                path = "slow" if any(p.startswith("cloud_") for _, _, p in actions) else (
+                    "fast" if plan.startswith(_LOCAL_PLANS) else None
+                )
+                row.update(action_started_at=beijing_iso(end), action=action, plan=plan, actual_path=path)
+                elapsed = (end - start).total_seconds()
+                row.update(
+                    status=("action_before_start" if elapsed < 0 else "measured") if enabled else "skipped",
+                    latency_sec=elapsed if enabled else None,
+                )
+                if enabled and elapsed >= 0:
+                    measured.append(elapsed)
         else:
             row["status"] = "invalid_clock"
 
@@ -140,7 +253,7 @@ def summarize_secperf(
     return {
         "enabled": enabled,
         "mode": "secperf",
-        "start_event": "text_broadcast_return" if text_mode else "voice_playback_end",
+        "start_event": start_event,
         "total": len(utterances),
         "measured": len(measured),
         "no_action": sum(row["status"] == "no_action" for row in utterances),

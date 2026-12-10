@@ -2,7 +2,7 @@
 
 主对话语音任务可以从云端导入带 WAV 的 ZIP，交给 Windows 现场 Agent 执行，在任务详情中收听实测录音、查看逐轮评分。[主对话部署与首次验收](docs/CLOUD_DIALOGUE.md)
 
-在 Linux 云主机的项目目录运行 `./start-cloud.sh` 启动上云版。再次运行会先停止同一项目目录的旧服务，再构建并启动。脚本优先读取已有配置，未配置公网地址时会尝试读取 ECS 的弹性公网 IP。公网 HTTP 默认使用 `8780`，脚本会打印浏览器和 Windows 现场 Agent 的连接地址。在云端「设备管理」登记笔记本并生成令牌，再在笔记本双击 `EchoEvalAgent.exe` 打开图形界面。Agent 上线后可在云端查看它上报的 S50 IP，并在「开始测试」选择执行设备。 [云端部署说明](docs/CLOUD_DEPLOYMENT.md)
+在 Linux 云主机的项目目录运行 `./start-cloud.sh --background`，由 systemd 托管云端服务。再次运行会停止同目录旧实例，重新构建并启动。用 `journalctl -fu echo-eval-cloud.service` 查看启动日志。脚本优先读取已有配置，未配置公网地址时会尝试读取 ECS 的弹性公网 IP。公网 HTTP 默认使用 `8780`，脚本会打印浏览器和 Windows 现场 Agent 的连接地址。在云端「设备管理」登记笔记本并生成令牌，再在笔记本双击 `EchoEvalAgent.exe` 打开图形界面。Agent 上线后可在云端查看它上报的 S50 IP，并在「开始测试」选择执行设备。 [云端部署说明](docs/CLOUD_DEPLOYMENT.md)
 
 Echo Eval 在 Windows 笔记本上运行，通过无线 ADB 连接 S50，批量评测语音助手的「可见即可说」功能。平台从 Excel 或 CSV 读取用例，执行预置条件，通过语音外放或 ADB 文字接口下发指令，再对录屏抽帧、评判执行结果并保留证据。
 
@@ -46,7 +46,7 @@ python -m venv .venv
 | --- | --- |
 | GUI 成功率 | 开启模型评判后，提交录屏抽帧、预置条件、逐轮语料和预期结果给视觉模型。音量、亮度和静音优先根据截图判断，截图证据不足时参考该轮执行前后的 ADB 读数。 |
 | ASR 准确率 | 语音外放模式下，从界面识别字幕中提取 S50 的识别结果，与文本语料比较。 |
-| 时延 | 语音播完或 ADB 广播返回后立即读取 S50 系统时间作为起点。终点取 SecPerf 中目标动作的开始时间，逐句记录实测快慢路径。 |
+| 时延 | 语音播完后或调用 ADB 文字接口前读取 S50 系统时间作为起点。终点取 SecPerf 中目标动作的开始时间，逐句记录实测快慢路径。 |
 | MOS | 「TTS MOS」默认关闭，可按本次测试勾选。开启后从 scrcpy 录屏音轨或笔记本麦克风提取设备回复，估算语音流畅度。无有效语音时显示 N/A。 |
 
 上传的数据集和任务日志分别保存在 `artifacts/web/datasets/` 和 `artifacts/web/jobs/`。用例产物默认位于 `artifacts/` 下的各用例目录，包含 `capture.mp4`、`frames/`、`timeline.json`、`evaluation.json` 和 `report.md`。各指标的产物随对应评判项生成。

@@ -1,6 +1,9 @@
+import json
 from pathlib import Path
 
-from echo_eval.config import load_config
+import pytest
+
+from echo_eval.config import apply_runtime_overrides, export_config_dict, load_config, public_run_defaults
 
 
 def test_load_device_yaml(tmp_path: Path):
@@ -102,3 +105,18 @@ precondition:
     assert cfg.precondition.step_settle_sec == 1.5
     assert cfg.precondition.step_settle_overrides["打开爱奇艺"] == 8.0
     assert cfg.precondition.step_settle_overrides["打开设置"] == 2.0
+
+
+def test_gui_frame_change_threshold_survives_cloud_job_settings(tmp_path: Path):
+    device = tmp_path / "device.yaml"
+    device.write_text("capture:\n  judge_frame_change_threshold_pct: 12.5\n", encoding="utf-8")
+    cfg = load_config(device)
+    assert public_run_defaults(cfg)["judge_frame_change_threshold_pct"] == 12.5
+
+    apply_runtime_overrides(cfg, {"judge_frame_change_threshold_pct": 0})
+    worker = tmp_path / "worker.json"
+    worker.write_text(json.dumps(export_config_dict(cfg)), encoding="utf-8")
+    assert load_config(worker).capture.judge_frame_change_threshold_pct == 0
+
+    with pytest.raises(ValueError, match=r"0–100"):
+        apply_runtime_overrides(cfg, {"judge_frame_change_threshold_pct": 101})

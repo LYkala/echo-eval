@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from echo_eval.judge.client import JudgeClientError, chat_vision
+from echo_eval.judge.frame_selection import FrameFilterOptions, select_changed_frames
 from echo_eval.judge.model_config import load_vl_eval_config
 from echo_eval.judge.schema import (
     normalize_gui_poll_evidence_refs,
@@ -68,6 +69,7 @@ def evaluate_gui_poll_images(
     progress_cb: ProgressCb | None = None,
     model_cfg: dict[str, Any] | None = None,
     case_context: dict[str, Any] | None = None,
+    frame_filter: FrameFilterOptions | None = None,
 ) -> dict[str, Any]:
     """
     E1: main VL call + JSON parse + local normalize/placeholder rules.
@@ -78,7 +80,16 @@ def evaluate_gui_poll_images(
         return {"raw": "", "parsed": None, "images": []}
 
     _emit(progress_cb, "vl_prepare", 35, "准备截图评判")
-    selected = subsample_image_paths(paths, max_images=16)
+    image_selection = None
+    selection = None
+    if frame_filter is not None and frame_filter.threshold_pct > 0:
+        selection = select_changed_frames(paths, frame_filter, max_images=16)
+        image_selection = {"method": "uniform_fallback", "threshold_pct": frame_filter.threshold_pct}
+        if selection is not None:
+            selected, candidates = selection
+            image_selection.update(method="visual_change", image_count_after_filter=candidates)
+    if selection is None:
+        selected = subsample_image_paths(paths, max_images=16)
     cfg = model_cfg or load_vl_eval_config()
     base_timeout = float(
         cfg.get("timeout_sec")
@@ -106,7 +117,7 @@ def evaluate_gui_poll_images(
 """
     prompt = f"""
 你是一个严格的 GUI 任务评判员。下面按时间顺序给出任务执行过程中的 gui_poll 截图
-（共提供 {len(selected)} 张，标记为 图1…图{len(selected)}；若有抽样会保留首尾与中间关键帧）。
+（共提供 {len(selected)} 张，标记为 图1…图{len(selected)}，包含首尾和按画面或时间选出的中间帧）。
 请先查看**全部**截图，对照 exceptions 逐条判断。音量、亮度和静音仅在截图证据不足时参考设备读数。
 默认从严：不确定、证据不足、只完成一半流程时，一律判 failed。
 
@@ -200,4 +211,5 @@ def evaluate_gui_poll_images(
         "images": names,
         "image_count_total": len(paths),
         "image_count_used": len(selected),
+        "image_selection": image_selection,
     }

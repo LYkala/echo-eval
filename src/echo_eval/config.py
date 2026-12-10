@@ -182,6 +182,7 @@ class CaptureConfig:
     scrcpy_video_bit_rate: str = "8M"
     scrcpy_require_audio: bool = True
     scrcpy_extra_args: list[str] = field(default_factory=list)
+    judge_frame_change_threshold_pct: float = 5.0
 
     @property
     def remote_path(self) -> str:
@@ -243,11 +244,12 @@ class RunConfig:
     judge_parallel: int = 3
     # 正式步骤前播一句唤醒词（不参与 ASR/GUI/时延/MOS 评判）
     wake_enabled: bool = True
+    wake_check_enabled: bool | None = None
     wake_text: str = "小翼管家"
     wake_wait_sec: float = 3.0
     skip_launch_ads: bool = False
     use_text_interface: bool = False
-    mute_after_case: bool = False
+    mute_after_case: bool = True
 
 
 @dataclass
@@ -282,7 +284,7 @@ class LatencyConfig:
     # Legacy image-analysis helpers still consume these camera parameters.
     fps: float = 10.0
     # Minimum wait after dispatch when latency measurement is enabled.
-    window_sec: float = 12.0
+    window_sec: float = 8.0
     bottom_band_ratio: float = 0.22
     # 上半屏灰度指纹平均绝对差阈值
     change_threshold: float = 6.0
@@ -429,7 +431,11 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         extra_args = [str(x).strip() for x in extra_raw if str(x).strip()]
     elif isinstance(extra_raw, str) and extra_raw.strip():
         extra_args = [extra_raw.strip()]
+    threshold_raw = cap_raw.get("judge_frame_change_threshold_pct")
     capture = CaptureConfig(
+        judge_frame_change_threshold_pct=_frame_change_threshold_pct(
+            CaptureConfig.judge_frame_change_threshold_pct if threshold_raw is None else threshold_raw
+        ),
         dialogue_case_video=dialogue_video_enabled(cap_raw.get("dialogue_case_video", True)),
         dialogue_reply_quiet_sec=dialogue_quiet_seconds(cap_raw.get("dialogue_reply_quiet_sec", 5)),
         duration_sec=int(cap_raw.get("duration_sec") or 15),
@@ -496,6 +502,9 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         wake_enabled = bool(run_raw.get("wake_enabled"))
     else:
         wake_enabled = True
+    wake_check_enabled = run_raw.get("wake_check_enabled")
+    if wake_check_enabled is not None and not isinstance(wake_check_enabled, bool):
+        raise ValueError("run.wake_check_enabled 须为开关值")
     run = RunConfig(
         step_wait_sec=float(
             run_raw.get("step_wait_sec") if run_raw.get("step_wait_sec") is not None else 3.0
@@ -520,9 +529,10 @@ def load_config(path: Path | str | None = None) -> AppConfig:
             ),
         ),
         wake_enabled=wake_enabled,
+        wake_check_enabled=wake_check_enabled,
         skip_launch_ads=bool(run_raw.get("skip_launch_ads", False)),
         use_text_interface=bool(run_raw.get("use_text_interface", False)),
-        mute_after_case=bool(run_raw.get("mute_after_case", False)),
+        mute_after_case=bool(run_raw.get("mute_after_case", RunConfig.mute_after_case)),
         wake_text=str(run_raw.get("wake_text") or "小翼管家").strip() or "小翼管家",
         wake_wait_sec=float(
             run_raw.get("wake_wait_sec")
@@ -626,7 +636,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         enabled=lat_enabled,
         fps=float(lat_raw.get("fps") if lat_raw.get("fps") is not None else 10.0),
         window_sec=float(
-            lat_raw.get("window_sec") if lat_raw.get("window_sec") is not None else 12.0
+            lat_raw.get("window_sec") if lat_raw.get("window_sec") is not None else LatencyConfig.window_sec
         ),
         bottom_band_ratio=min(
             0.5,
@@ -717,6 +727,7 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
         "head_delay_sec": float(c.run.head_delay_sec),
         "tail_sec": float(c.run.tail_sec),
         "fps": float(c.capture.fps),
+        "judge_frame_change_threshold_pct": c.capture.judge_frame_change_threshold_pct,
         "max_retries": int(c.precondition.max_retries),
         "step_settle_sec": float(c.precondition.step_settle_sec),
         "asr_enabled": bool(c.asr.enabled),
@@ -730,6 +741,7 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
         "mos_window_sec": float(c.mos.window_sec),
         "mos_input_device": str(c.mos.input_device or ""),
         "wake_enabled": bool(c.run.wake_enabled),
+        "wake_check_enabled": c.run.wake_check_enabled is not False,
         "skip_launch_ads": bool(c.run.skip_launch_ads),
         "use_text_interface": bool(c.run.use_text_interface),
         "mute_after_case": bool(c.run.mute_after_case),
@@ -740,6 +752,13 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
         "tts_prefer_library": bool(c.tts.prefer_library),
         "tts_library_dir": str(c.tts.library_dir or "assets/tts_library"),
     }
+
+
+def _frame_change_threshold_pct(value: Any) -> float:
+    threshold = float(value)
+    if not 0.0 <= threshold <= 100.0:
+        raise ValueError("capture.judge_frame_change_threshold_pct 须在 0–100 之间")
+    return threshold
 
 
 def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) -> AppConfig:
@@ -754,6 +773,10 @@ def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) ->
         cfg.run.tail_sec = max(0.0, float(overrides["tail_sec"]))
     if overrides.get("fps") is not None:
         cfg.capture.fps = max(0.0, float(overrides["fps"]))
+    if overrides.get("judge_frame_change_threshold_pct") is not None:
+        cfg.capture.judge_frame_change_threshold_pct = _frame_change_threshold_pct(
+            overrides["judge_frame_change_threshold_pct"]
+        )
     if overrides.get("max_retries") is not None:
         cfg.precondition.max_retries = max(1, int(overrides["max_retries"]))
     if overrides.get("step_settle_sec") is not None:
@@ -796,6 +819,8 @@ def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) ->
             cfg.capture.backend = "scrcpy" if backend == "scrcpy_audio" else backend
     if overrides.get("wake_enabled") is not None:
         cfg.run.wake_enabled = bool(overrides["wake_enabled"])
+    if isinstance(wake_check_enabled := overrides.get("wake_check_enabled"), bool):
+        cfg.run.wake_check_enabled = wake_check_enabled
     if overrides.get("skip_launch_ads") is not None:
         cfg.run.skip_launch_ads = bool(overrides["skip_launch_ads"])
     if overrides.get("use_text_interface") is not None:
@@ -841,6 +866,7 @@ def export_config_dict(cfg: AppConfig) -> dict[str, Any]:
             "remote_filename": cfg.capture.remote_filename,
             "local_dir": cfg.capture.local_dir,
             "fps": cfg.capture.fps,
+            "judge_frame_change_threshold_pct": cfg.capture.judge_frame_change_threshold_pct,
             "ffmpeg_path": cfg.capture.ffmpeg_path,
             "backend": cfg.capture.backend,
             "dialogue_case_video": cfg.capture.dialogue_case_video,
@@ -878,6 +904,7 @@ def export_config_dict(cfg: AppConfig) -> dict[str, Any]:
             "judge_async": cfg.run.judge_async,
             "judge_parallel": cfg.run.judge_parallel,
             "wake_enabled": cfg.run.wake_enabled,
+            **({"wake_check_enabled": cfg.run.wake_check_enabled} if cfg.run.wake_check_enabled is not None else {}),
             "skip_launch_ads": cfg.run.skip_launch_ads,
             "use_text_interface": cfg.run.use_text_interface,
             "mute_after_case": cfg.run.mute_after_case,

@@ -1,4 +1,5 @@
 import { spawnSync } from "child_process";
+import { beijingIsoTimestamp } from "./beijing-time";
 import fs from "fs";
 import path from "path";
 import { getAgentState } from "./agent-state";
@@ -183,7 +184,7 @@ export function* iterEnvCheck(skipAudioStimulus = false): Generator<EnvProgressE
     demoMode: !cloudMode() && requiredFail.length > 0,
     items,
     serial,
-    checkedAt: new Date().toISOString(),
+    checkedAt: beijingIsoTimestamp(),
     error: fatal,
   };
   yield { type: "done", result };
@@ -198,7 +199,7 @@ export function runEnvCheck(skipAudioStimulus = false): EnvCheckResult {
         ok: false,
         demoMode: true,
         items: [],
-        checkedAt: new Date().toISOString(),
+        checkedAt: beijingIsoTimestamp(),
         error: ev.message,
       };
     }
@@ -208,7 +209,7 @@ export function runEnvCheck(skipAudioStimulus = false): EnvCheckResult {
       ok: false,
       demoMode: true,
       items: [],
-      checkedAt: new Date().toISOString(),
+      checkedAt: beijingIsoTimestamp(),
       error: "环境检查未返回结果",
     }
   );

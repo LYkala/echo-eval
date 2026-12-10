@@ -14,6 +14,14 @@ delete process.env.ECHO_EVAL_STARTUP_LOCK_FD;
 process.env.ECHO_EVAL_AGENT_BRIDGE_KEY = bridgeKey;
 process.env.ECHO_EVAL_AGENT_SERVER_ID = serverId;
 
+function logSignal(signal) {
+  console.info("[cloud] OS signal received", { at: new Date().toISOString(), pid: process.pid, signal });
+}
+
+if (process.platform !== "win32") {
+  process.on("SIGHUP", () => logSignal("SIGHUP"));
+}
+
 const app = next({ dev: false, hostname, port });
 await app.prepare();
 const handle = app.getRequestHandler();
@@ -37,14 +45,16 @@ server.once("error", (error) => {
 server.listen(port, hostname, () => {
   if (ownsStartupLock) closeSync(9);
   console.log(`Echo Eval is listening on ${hostname}:${port}`);
+  console.log(`Echo Eval process ID: ${process.pid}`);
   console.log("Field Agent WebSocket endpoint: /ws/agent");
 });
 
-function shutdown() {
+function shutdown(signal) {
+  logSignal(signal);
   gateway.close();
   server.close(() => process.exit(0));
   server.closeAllConnections();
 }
 
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
+process.once("SIGINT", () => shutdown("SIGINT"));
+process.once("SIGTERM", () => shutdown("SIGTERM"));

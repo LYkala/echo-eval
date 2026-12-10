@@ -9,9 +9,52 @@ from echo_eval.cases.excel_cases import CaseStep, EvalCase
 from echo_eval.config import load_config
 from echo_eval.precondition import deterministic
 from echo_eval.runner import excel_runner
+from echo_eval.time_display import beijing_iso
 
 
-def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypatch):
+def test_beijing_timestamp_preserves_subseconds_across_midnight():
+    instant = datetime(2026, 12, 9, 23, 59, 59, 876543, tzinfo=timezone(timedelta(hours=-5)))
+
+    formatted = beijing_iso(instant)
+
+    assert formatted == "2026-12-10T12:59:59.876543+08:00"
+    assert datetime.fromisoformat(formatted) == instant
+
+
+def test_judge_frame_anchors_use_device_action_and_utterance_offsets():
+    timeline = {
+        "record_started_at": "2026-12-09T00:00:00+00:00",
+        "steps": [
+            {"latency_start_offset_sec": 2.8, "latency": {"action_started_at": "2026-12-09T08:00:01.2+08:00"}},
+            {"play_end_offset_sec": 3.1},
+            {"latency_start_offset_sec": 5, "broadcast_return_offset_sec": 5.1},
+            {"play_end_offset_sec": 30},
+            {"play_end_offset_sec": None},
+        ],
+    }
+
+    assert excel_runner._judge_frame_anchors(timeline, 1, 8) == (2, 4, 6, 7)
+
+
+def test_same_second_capture_retry_does_not_inherit_old_timing(tmp_path, monkeypatch):
+    monkeypatch.setattr(excel_runner, "_run_id", lambda: "20261208_131954")
+    root = tmp_path / "captures"
+    original = excel_runner._new_capture_dir(root, "DEV-001")
+    old_timing = original / "latency_summary.json"
+    old_timing.write_text('{"utterances":[{"start_at":"2026-12-08T13:19:54.900Z"}]}', encoding="utf-8")
+
+    rerun = excel_runner._new_capture_dir(root, "DEV-001")
+
+    assert original.name == "20261208_131954_DEV-001"
+    assert rerun.name.startswith("20261208_131954_")
+    assert rerun.name.endswith("_DEV-001")
+    assert rerun != original
+    assert not any(rerun.iterdir())
+    assert old_timing.is_file()
+
+
+@pytest.mark.parametrize("cloud_assets", [False, True])
+def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypatch, cloud_assets):
     config_path = tmp_path / "device.yaml"
     config_path.write_text("adb:\n  host: test-device\n", encoding="utf-8")
     cfg = load_config(config_path)
@@ -28,6 +71,12 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     events = []
     reference = datetime(2020, 1, 1, tzinfo=timezone.utc)
     timestamps = iter(reference + timedelta(seconds=s) for s in (0, 1.125, 2.875, 4.125, 5))
+
+    def prefetch(case_id, steps, **_):
+        events.append(("prefetch", case_id, list(steps)))
+
+    library = SimpleNamespace(prepare=prefetch) if cloud_assets else None
+    monkeypatch.setattr(excel_runner, "task_tts_library", lambda _: library)
 
     def read_clock():
         events.append("device clock")
@@ -91,7 +140,8 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     )
     capture = excel_runner.capture_one_case(case, cfg, case_index=1, case_total=1)
 
-    assert events == [
+    prefetch_events = [("prefetch", "DEV-001", [(1, "first"), (2, "second")])] if cloud_assets else []
+    assert events == prefetch_events + [
         "device clock", "record",
         "device state", "device clock", "first.wav", "device clock", ("wait", 2.0), "device state",
         "device state", "device clock", "second.wav", "device clock", ("wait", 2.0), "device state",
@@ -101,10 +151,10 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     assert timeline["tail_sec"] == 0
     assert timeline["recording_stop"]["requested"] is True
     assert timeline["clock_source"] == "s50_adb"
-    assert timeline["record_started_at"] == reference.isoformat()
+    assert timeline["record_started_at"] == beijing_iso(reference)
     assert [step["play_offset_sec"] for step in timeline["steps"]] == [1.125, 4.125]
     assert [step["play_end_offset_sec"] for step in timeline["steps"]] == [2.875, 5]
-    assert timeline["steps"][0]["play_ended_at"] == "2020-01-01T00:00:02.875000+00:00"
+    assert timeline["steps"][0]["play_ended_at"] == "2020-01-01T08:00:02.875000+08:00"
     first, second = (step["device_state"] for step in timeline["steps"])
     assert first["before"]["media_volume"]["index"] == 6
     assert first["after"]["media_volume"]["index"] == 7
@@ -112,7 +162,7 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     assert second["after"]["screen_brightness"]["value"] == 128
 
 
-def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monkeypatch):
+def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkeypatch):
     config_path = tmp_path / "device.yaml"
     config_path.write_text("adb:\n  host: test-device\nrun:\n  use_text_interface: true\n", encoding="utf-8")
     cfg = load_config(config_path)
@@ -131,8 +181,8 @@ def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monk
     adb.device_state.return_value = SimpleNamespace(ok=True)
     adb.read_secperf_log.return_value = "\n".join([
         "epochMs=1577836800600 trace=first stage=ASR event=ENTRY requestId=adb-asr-one text=滑动到播客",
-        "epochMs=1577836800800 trace=first stage=CONTROL event=START plan=turn_one",
-        "epochMs=1577836801050 trace=first stage=ACTION event=START action=gui_scroll",
+        "epochMs=1577836800650 trace=first stage=CONTROL event=START plan=turn_one",
+        "epochMs=1577836800700 trace=first stage=ACTION event=START action=gui_scroll",
         "epochMs=1577836803050 trace=second stage=ASR event=ENTRY requestId=adb-asr-two text=返回",
         "epochMs=1577836803200 trace=second stage=CONTROL event=START plan=turn_two",
         "epochMs=1577836803525 trace=second stage=ACTION event=START action=sys_back",
@@ -180,7 +230,11 @@ def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monk
     timeline = json.loads((capture.run_dir / "timeline.json").read_text(encoding="utf-8"))
     assert timeline["input_mode"] == "text"
     assert timeline["wake"] is None
-    assert timeline["steps"][0]["latency_started_at"] == "2020-01-01T00:00:00.750000+00:00"
+    step = timeline["steps"][0]
+    assert step["broadcast_started_at"] == step["latency_started_at"] == "2020-01-01T08:00:00.250000+08:00"
+    assert step["broadcast_returned_at"] == "2020-01-01T08:00:00.750000+08:00"
+    assert step["broadcast_start_offset_sec"] == step["latency_start_offset_sec"] == 0.25
+    assert step["broadcast_return_offset_sec"] == 0.75
     assert timeline["recording_stop"]["requested"] is True
     assert capture.tts_meta == []
 
@@ -189,11 +243,12 @@ def test_text_broadcast_samples_latency_start_before_any_followup(tmp_path, monk
     assert excel_runner.judge_one_capture(capture, cfg).passed is True
     assert judge.call_args.kwargs["case_context"]["input_mode"] == "text"
     summary = json.loads((capture.run_dir / "latency_summary.json").read_text(encoding="utf-8"))
-    assert summary["start_event"] == "text_broadcast_return"
+    assert summary["start_event"] == "text_broadcast_start"
     assert summary["mode"] == "secperf"
-    assert [row["latency_sec"] for row in summary["utterances"]] == [0.3, 0.4]
+    assert [row["latency_sec"] for row in summary["utterances"]] == [0.45, 0.525]
     assert [row["actual_path"] for row in summary["utterances"]] == ["fast", "fast"]
-    assert summary["utterances"][0]["action_started_at"] == "2020-01-01T00:00:01.050000+00:00"
+    assert summary["utterances"][0]["action_started_at"] == "2020-01-01T08:00:00.700000+08:00"
+    assert "调用接口前读取 S50 时间" in (capture.run_dir / "report.md").read_text(encoding="utf-8")
     adb.read_secperf_log.assert_called_once()
     assert not (capture.run_dir / "asr_summary.json").exists()
 
@@ -289,7 +344,7 @@ def test_scrcpy_reapplies_volume_before_sending_case_text(tmp_path, monkeypatch,
         "recording ready", ("set active volume", 50), ("broadcast", "增大音量"),
     ]
     assert stop.call_count == startup_failures
-    assert capture.timeline["record_started_at"] == started.isoformat()
+    assert capture.timeline["record_started_at"] == beijing_iso(started)
     assert capture.timeline["capture_audio"] is True
     assert capture.timeline["steps"][0]["device_state"] == {
         "before": {"media_volume": {"index": 50}},
@@ -297,3 +352,94 @@ def test_scrcpy_reapplies_volume_before_sending_case_text(tmp_path, monkeypatch,
     }
     precondition = json.loads((capture.run_dir / "precondition.json").read_text(encoding="utf-8"))
     assert precondition["recording_volume_steps"] == [{"text": "音量调到50%", "ok": True, "commands": ["set 50"]}]
+
+@pytest.mark.parametrize("wake_check_enabled", [False, True, None])
+def test_voice_wake_option_controls_verification_and_two_second_wait(tmp_path, monkeypatch, wake_check_enabled):
+    config = tmp_path / "device.json"
+    run = {"wake_enabled": True, "wake_wait_sec": 9, "head_delay_sec": 0, "return_home_after_case": False}
+    if wake_check_enabled is not None:
+        run["wake_check_enabled"] = wake_check_enabled
+    config.write_text(json.dumps({
+        "adb": {"host": "test-device"},
+        "capture": {"local_dir": str(tmp_path / "captures")},
+        "run": run,
+        "asr": {"enabled": False},
+        "latency": {"enabled": False},
+        "mos": {"enabled": False},
+        "precondition": {"enabled": False},
+    }), encoding="utf-8")
+    cfg = load_config(config)
+    elapsed = 0.0
+    played = []
+    reference = datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def sample_device_time():
+        advance(0.125)
+        return reference + timedelta(seconds=elapsed)
+
+    def read_controls(_device):
+        advance(0.375)
+        return {}
+
+    def play(path, **_):
+        played.append((path, elapsed))
+        advance(0.5)
+
+    def record(path, **_):
+        path.touch()
+        return object(), object()
+
+    adb = Mock()
+    adb.device_state.return_value = SimpleNamespace(ok=True)
+    adb.device_system_time.side_effect = sample_device_time
+    adb.read_secperf_log.return_value = ""
+    recording = Mock(side_effect=lambda out: {
+        "path": str(out), "duration_sec": 0.5, "name": "Test", "id": "recording",
+    })
+    check_result = {"ok": True, "status": "ok"}
+    vision = Mock(return_value=check_result)
+    mock_vision = Mock(return_value=check_result)
+
+    monkeypatch.setattr(excel_runner, "time", SimpleNamespace(
+        monotonic=lambda: elapsed, sleep=advance,
+    ))
+    monkeypatch.setattr(excel_runner, "AdbClient", Mock(return_value=adb))
+    monkeypatch.setattr(excel_runner, "read_system_snapshot", read_controls)
+    monkeypatch.setattr(excel_runner, "update_case", Mock())
+    monkeypatch.setattr(excel_runner, "start_scrcpy_record", record)
+    monkeypatch.setattr(excel_runner, "wait_scrcpy_started", Mock())
+    monkeypatch.setattr(excel_runner, "wait_scrcpy_record", Mock(return_value={}))
+    monkeypatch.setattr(excel_runner, "probe_has_audio", Mock(return_value=False))
+    monkeypatch.setattr(excel_runner, "select_wake_audio", recording)
+    monkeypatch.setattr(excel_runner, "evaluate_wake_images", vision)
+    monkeypatch.setattr(excel_runner, "evaluate_wake_images_mock", mock_vision)
+    monkeypatch.setattr(excel_runner, "synthesize_with_library", Mock(return_value=SimpleNamespace(
+        path="first.wav", backend="test", duration_sec=0.5,
+    )))
+    monkeypatch.setattr(excel_runner, "play_audio_file", play)
+
+    case = EvalCase("VOICE-1", "语音唤醒", steps=[CaseStep("第一句", wait_sec=0)])
+    capture = excel_runner.capture_one_case(case, cfg, judge_backend="mock")
+    wake = capture.timeline["wake"]
+    assert [path for path, _ in played] == [wake["wav"], "first.wav"]
+    if wake_check_enabled is False:
+        assert played[1][1] - (played[0][1] + 0.5) == pytest.approx(2.125)
+        assert wake["wait_sec"] == 2.0
+        assert wake["judged"] is False
+        assert wake["ok"] is None
+        assert wake["max_attempts"] == recording.call_count == 1
+        assert not (capture.run_dir / "wake_check").exists()
+        adb.screencap_png.assert_not_called()
+        vision.assert_not_called()
+        mock_vision.assert_not_called()
+    else:
+        assert wake["judged"] is True
+        assert wake["wait_sec"] == 9.0
+        assert wake["max_attempts"] == recording.call_count == 2
+        assert adb.screencap_png.call_count == 3
+        assert vision.call_count == int(wake_check_enabled is True)
+        assert mock_vision.call_count == int(wake_check_enabled is None)

@@ -156,12 +156,12 @@ export default function GuidePage() {
 
           <GuideSection id="results">
             <div className="space-y-4">
-              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。任务结束后可重跑单条用例，也可选择「重跑失败用例」「重跑错误用例」或「重跑全部非成功用例」。批量重跑按任务范围选取用例，重跑结果会覆盖对应的旧结果。</p>
+              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。任务结束后可重跑单条用例，也可重跑失败、错误、未执行或全部非成功用例。批量重跑按原任务范围选取用例，刷新相应用例的结果和执行起止时间。</p>
               <p>任务结束后，可在用例行或用例详情中手工标记通过或失败，也可恢复自动判定。手工标记用于任务详情筛选、统计和导出。</p>
               <dl className="divide-y rounded-xl border bg-secondary/25 [&>div]:grid [&>div]:gap-1 [&>div]:px-3 [&>div]:py-3 sm:[&>div]:grid-cols-[6.75rem_minmax(0,1fr)]">
                 <div><dt className="font-semibold text-primary">GUI 成功率</dt><dd>按预期结果评判界面证据。音量、亮度和静音先看截图，截图不足时参考当前轮次的 ADB 前后读数。</dd></div>
                 <div><dt className="font-semibold text-primary">ASR 准确率</dt><dd>在语音模式下，将 S50 显示的识别结果与正式语料对比。</dd></div>
-                <div><dt className="font-semibold text-primary">时延</dt><dd>语音播放结束或 ADB 广播返回后，立即读取 S50 系统时间作为起点。终点取 SecPerf 记录的目标动作开始时间。用例详情和导出表逐句展示实测快慢路径。</dd></div>
+                <div><dt className="font-semibold text-primary">时延</dt><dd>文字模式在调用接口前读取 S50 系统时间作为起点。语音模式在播放结束后立即读取。终点取 SecPerf 记录的目标动作开始时间。用例详情和导出表逐句展示实测快慢路径。</dd></div>
                 <div><dt className="font-semibold text-primary">MOS</dt><dd>评估设备回复音质。音频可从 scrcpy 录屏或电脑麦克风获得；无有效回复时可显示 N/A。</dd></div>
               </dl>
               <p className="break-words text-muted-foreground">任务日志默认在 <code>artifacts/web/jobs/</code>，用例录屏、时间线和评判内容在各用例的输出目录。清理任务媒体可释放磁盘空间并保留文字评判结果。</p>

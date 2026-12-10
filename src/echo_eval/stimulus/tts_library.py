@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-from datetime import datetime, timezone
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -16,13 +16,14 @@ from echo_eval.stimulus.tts import (
     synthesize,
     wav_duration_sec,
 )
+from echo_eval.time_display import beijing_iso
 
 INDEX_NAME = "index.json"
 DEFAULT_LIBRARY_DIR = "assets/tts_library"
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return beijing_iso()
 
 
 def text_hash(text: str) -> str:
@@ -116,6 +117,64 @@ def entry_key(
     return f"{profile}|{case_id}|{int(step_index)}|{text_hash(text)}"
 
 
+def library_file_path(library_root: Path, name: str) -> Path | None:
+    if not name:
+        return None
+    try:
+        root = library_root.resolve()
+        target = (root / name.replace("\\", "/")).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return target if target.is_relative_to(root) else None
+
+
+def find_index_entry(
+    data: dict[str, Any],
+    *,
+    case_id: str,
+    step_index: int,
+    text: str,
+    profile: str,
+    available: Callable[[str], bool],
+) -> dict[str, Any] | None:
+    key = entry_key(case_id=case_id, step_index=step_index, text=text, profile=profile)
+    th = text_hash(text)
+    step_index = int(step_index)
+    case_matches: list[dict[str, Any]] = []
+    text_matches: list[dict[str, Any]] = []
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        recorded_backend = str(entry.get("synth_backend") or "")
+        if profile.startswith("edge:") and recorded_backend and recorded_backend != "edge":
+            continue
+        rel = entry.get("rel_path")
+        if not isinstance(rel, str) or not rel:
+            continue
+        if entry.get("key") == key:
+            if available(rel):
+                return entry
+            continue
+        if entry.get("voice_profile") != profile or entry.get("text_hash") != th:
+            continue
+        try:
+            same_step = int(entry.get("step_index")) == step_index
+        except (TypeError, ValueError, OverflowError):
+            same_step = False
+        if str(entry.get("case_id") or "") == case_id and same_step:
+            case_matches.append(entry)
+        else:
+            text_matches.append(entry)
+    for candidates in (case_matches, text_matches):
+        for entry in candidates:
+            if available(entry["rel_path"]):
+                return entry
+    return None
+
+
 def find_entry(
     library_root: Path,
     *,
@@ -124,38 +183,15 @@ def find_entry(
     text: str,
     profile: str,
 ) -> dict[str, Any] | None:
-    data = load_index(library_root)
-    key = entry_key(case_id=case_id, step_index=step_index, text=text, profile=profile)
-    th = text_hash(text)
-    soft_case: dict[str, Any] | None = None
-    soft_text: dict[str, Any] | None = None
-    for e in data.get("entries") or []:
-        if not isinstance(e, dict):
-            continue
-        recorded_backend = str(e.get("synth_backend") or "")
-        if profile.startswith("edge:") and recorded_backend and recorded_backend != "edge":
-            continue
-        rel = str(e.get("rel_path") or "")
-        if not rel or not (library_root / rel).is_file():
-            continue
-        if e.get("key") == key:
-            return e
-        same_profile = str(e.get("voice_profile") or "") == profile
-        if not same_profile:
-            continue
-        # Soft match: same case/step/profile and text hash
-        if (
-            soft_case is None
-            and str(e.get("case_id") or "") == case_id
-            and int(e.get("step_index") or -1) == int(step_index)
-            and str(e.get("text_hash") or "") == th
-        ):
-            soft_case = e
-        # Custom / cross-case: same profile + text (e.g. UI-added utterance)
-        if soft_text is None and str(e.get("text_hash") or "") == th:
-            soft_text = e
-    return soft_case or soft_text
+    def available(name: str) -> bool:
+        target = library_file_path(library_root, name)
+        return target is not None and target.is_file()
 
+    return find_index_entry(
+        load_index(library_root),
+        case_id=case_id, step_index=step_index, text=text, profile=profile,
+        available=available,
+    )
 
 def resolve_wav(
     library_root: Path,
@@ -174,8 +210,8 @@ def resolve_wav(
     )
     if not e:
         return None
-    p = library_root / str(e.get("rel_path") or "")
-    return p if p.is_file() else None
+    p = library_file_path(library_root, e["rel_path"])
+    return p if p is not None and p.is_file() else None
 
 
 def _upsert_entry(data: dict[str, Any], entry: dict[str, Any]) -> None:

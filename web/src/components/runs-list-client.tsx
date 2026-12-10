@@ -4,9 +4,13 @@ import Link from "next/link";
 import { ArrowUpRight, Eraser } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { formatExecutionTime } from "@/components/case-execution-details";
+import { EvaluationLabelFilter, type EvaluationLabelFilterValue } from "@/components/evaluation-label-filter";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { RunStatusBadge } from "@/components/run-task-controls";
+import { parseBeijingTimestamp } from "@/lib/beijing-time";
+import { evaluationLabels } from "@/lib/evaluation-label";
 import type { JobPathLatency } from "@/lib/job-path-latency";
 import type { JobPathSuccess } from "@/lib/job-path-success";
 import type { JobSummary } from "@/lib/jobs";
@@ -21,7 +25,7 @@ const successRateFormat = new Intl.NumberFormat("zh-CN", { style: "percent", max
 const successRateMethod = "通过用例数 ÷（通过 + 失败 + 错误用例数）";
 const utteranceSuccessMethod = "已获得逐句评判或已记录执行错误的语料中，通过语料的比例。人工标注优先。";
 const pathSuccessMethod = `按语料分类统计。${utteranceSuccessMethod}`;
-const pathLatencyMethod = "按数据集中的语料分类汇总。每句时延为终点减起点，仅统计有有效时延的语料。";
+const pathLatencyMethod = "按 S50 实测执行路径汇总。每句时延为终点减起点，仅统计有实测路径及起止时间的语料。";
 
 type PathLatencyState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathLatency> };
 type PathSuccessState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathSuccess> };
@@ -34,7 +38,7 @@ function formatMediaGb(bytes: number) {
 
 function formatElapsedTime(startedAt?: string, finishedAt?: string) {
   if (!startedAt || !finishedAt) return null;
-  const seconds = Math.floor((Date.parse(finishedAt) - Date.parse(startedAt)) / 1000);
+  const seconds = Math.floor((parseBeijingTimestamp(finishedAt) - parseBeijingTimestamp(startedAt)) / 1000);
   if (!Number.isFinite(seconds) || seconds < 0) return null;
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor(seconds / 60) % 60;
@@ -45,6 +49,7 @@ function formatElapsedTime(startedAt?: string, finishedAt?: string) {
 
 export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
   const [jobs, setJobs] = useState(initialJobs);
+  const [labelFilter, setLabelFilter] = useState<EvaluationLabelFilterValue>("all");
   const [busyJob, setBusyJob] = useState<{ id: string; action: "purge" | "delete" } | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [msg, setMsg] = useState("");
@@ -56,6 +61,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
   const [mediaRefresh, setMediaRefresh] = useState(0);
   const operationsBusy = batchBusy || busyJob !== null;
   const hasJobs = jobs.length > 0;
+  const visibleJobs = labelFilter === "all" ? jobs : jobs.filter((job) => job.evaluationLabel === labelFilter);
   const emptySuccess = pathSuccess.status === "loading" ? "…" : pathSuccess.status === "error" ? "待重试" : "—";
 
   const refresh = useCallback(async () => {
@@ -221,19 +227,22 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
     <Card>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-4 sm:px-6">
         <div>
-          <h2 className="text-base font-semibold">任务记录 <span className="ml-1 text-sm font-medium text-muted-foreground">{jobs.length}</span></h2>
+          <h2 className="text-base font-semibold">任务记录 <span className="ml-1 text-sm font-medium text-muted-foreground">{visibleJobs.length}</span></h2>
           <p className="mt-1 text-xs text-muted-foreground">清理媒体可释放磁盘空间，保留任务与评判结果。</p>
         </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={operationsBusy}
-          onClick={() => void purgeAll()}
-        >
-          <Eraser className="size-4" aria-hidden="true" />
-          {batchBusy ? "清理中…" : "清理全部历史媒体"}
-        </Button>
+        <div className="flex flex-wrap items-center gap-3">
+          <EvaluationLabelFilter value={labelFilter} onChange={setLabelFilter} />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={operationsBusy}
+            onClick={() => void purgeAll()}
+          >
+            <Eraser className="size-4" aria-hidden="true" />
+            {batchBusy ? "清理中…" : "清理全部历史媒体"}
+          </Button>
+        </div>
       </div>
       {msg ? <p role="status" className="border-b bg-accent/50 px-4 py-3 text-sm text-muted-foreground [overflow-wrap:anywhere] sm:px-6">{msg}</p> : null}
       {hasJobs && pathLatency.status === "error" ? (
@@ -254,9 +263,13 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
           <Button type="button" size="sm" variant="outline" onClick={() => setMediaRefresh((revision) => revision + 1)}>重试</Button>
         </div>
       ) : null}
-      {jobs.length === 0 ? <p className="px-6 py-10 text-center text-sm text-muted-foreground">暂无任务记录</p> : null}
+      {visibleJobs.length === 0 ? (
+        <p className="px-6 py-10 text-center text-sm text-muted-foreground">
+          {hasJobs ? "暂无符合筛选条件的任务" : "暂无任务记录"}
+        </p>
+      ) : null}
       <ul className="divide-y">
-        {jobs.map((j) => {
+        {visibleJobs.map((j) => {
           const active = j.status === "running" || j.status === "queued";
           const deletable = !j.demo && ["passed", "failed", "error", "cancelled"].includes(j.status);
           const elapsedTime = formatElapsedTime(j.startedAt, j.finishedAt);
@@ -275,7 +288,8 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
                     <span className="min-w-0 [overflow-wrap:anywhere]">{j.datasetName}</span>
                     <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   </Link>
-                  <RunStatusBadge status={j.status} completed={j.completed} pauseState={j.pauseState} />
+                  <Badge variant="secondary">{evaluationLabels[j.evaluationLabel]}</Badge>
+                  <RunStatusBadge status={j.status} completed={j.completed} pauseState={j.pauseState} recoveryState={j.recoveryState} />
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   <span className="font-mono">{j.id}</span> · {j.backend}{j.demo ? " · 演示" : ""}{j.mediaPurged ? " · 媒体已清理" : ""}
@@ -376,7 +390,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
                           </dd>
                         </div>
                         <div className="flex flex-wrap items-baseline justify-between gap-x-2" title={pathLatencyMethod}>
-                          <dt className="text-xs text-muted-foreground">平均时延 <span className="sr-only">{pathLatencyMethod}</span></dt>
+                          <dt className="text-xs text-muted-foreground">实测平均时延 <span className="sr-only">{pathLatencyMethod}</span></dt>
                           <dd className="flex flex-wrap items-baseline gap-x-1.5 font-semibold">
                             {latency?.meanMs != null ? `${(latency.meanMs / 1000).toFixed(3)} 秒` : pathLatency.status === "loading" ? "…" : "—"}
                             {latency?.count ? <span className="text-[11px] font-normal text-muted-foreground">{latency.count} 句</span> : null}

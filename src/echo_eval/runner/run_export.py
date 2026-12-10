@@ -14,14 +14,33 @@ from pathlib import Path
 from typing import Any, Union
 
 from echo_eval.cases.excel_cases import EvalCase, _expected_chunks_from_cell, _rows_from_csv, parse_cases_file
+from echo_eval.time_display import beijing_iso
 
 
-HEADERS = ("执行结果", "评判摘要", "时延起点", "时延终点", "时延", "实际执行类型")
+EVIDENCE_HEADERS = ("时延起点", "时延终点", "时延", "实际执行类型", "截图上传", "业务报文", "云侧回包", "云控执行")
+HEADERS = ("执行结果", "评判摘要", *EVIDENCE_HEADERS)
 STATUS_TEXT = {
     "passed": "通过", "failed": "失败", "error": "错误",
     "skipped": "已跳过", "cancelled": "已停止", "pending": "未执行",
 }
-DISPLAY_TIMEZONE = timezone(timedelta(hours=8))
+CLOUD_STAGE_TEXT = {
+    "screenshot_status": {
+        "uploaded": "上传成功", "failed": "上传失败", "not_started": "未开始上传",
+        "not_observed": "未观察到上传结果",
+    },
+    "request_status": {
+        "sent_with_image": "已发出（带图）", "sent_without_image": "已发出（未带图）",
+        "sent_image_unverified": "已发出（图片引用未核对）", "not_observed": "未观察到报文发出",
+    },
+    "reply_status": {"received": "已收到回包", "not_observed": "未观察到回包"},
+    "execution_status": {
+        "succeeded": "云控执行成功", "failed": "云控执行失败", "started": "已开始执行",
+        "not_observed": "未观察到云控执行",
+    },
+}
+CLOUD_SESSION_TEXT = {
+    "unavailable": "云会话不可用", "ambiguous": "云链路归属不明确", "unconfirmed": "云会话未确认",
+}
 CellValue = Union[str, float, None]
 
 
@@ -132,8 +151,8 @@ def _datetime(value: Any) -> datetime | None:
 def _timestamp(reference: datetime | None, offset: float | None, *, exact: bool = False) -> str | None:
     if reference is None or offset is None:
         return None
-    stamp = (reference + timedelta(seconds=offset)).astimezone(DISPLAY_TIMEZONE)
-    return stamp.isoformat(timespec="microseconds" if exact and stamp.microsecond % 1000 else "milliseconds")
+    stamp = reference + timedelta(seconds=offset)
+    return beijing_iso(stamp, timespec="microseconds" if exact and stamp.microsecond % 1000 else "milliseconds")
 
 
 def _step_latency(step: dict, fallback: dict, recording_start: datetime | None) -> tuple[CellValue, ...]:
@@ -170,7 +189,23 @@ def _step_latency(step: dict, fallback: dict, recording_start: datetime | None) 
     return start, end, seconds, None
 
 
-def _round_latencies(case: EvalCase, timeline: dict, summary: dict) -> dict[int, list[tuple[CellValue, ...]]]:
+def _cloud_results(step: dict, fallback: dict) -> tuple[CellValue, ...]:
+    cloud = (step.get("latency") or {}).get("cloud") or fallback.get("cloud")
+    if not isinstance(cloud, dict):
+        return (None,) * len(CLOUD_STAGE_TEXT)
+
+    screenshot, request, reply, execution = (
+        labels.get(cloud.get(field)) for field, labels in CLOUD_STAGE_TEXT.items()
+    )
+    if cloud.get("screenshot_status") in ("failed", "not_started"):
+        if isinstance(reason := cloud.get("screenshot_reason"), str) and reason.strip():
+            screenshot = f"{screenshot}（{reason.strip()}）"
+    elif cloud.get("screenshot_status") in (None, "not_observed"):
+        screenshot = CLOUD_SESSION_TEXT.get(cloud.get("session_status"), screenshot)
+    return screenshot, request, reply, execution
+
+
+def _round_evidence(case: EvalCase, timeline: dict, summary: dict) -> dict[int, list[tuple[CellValue, ...]]]:
     expected_rows = [round_.source_row for round_ in case.rounds for _ in round_.utterances]
     source_rows = set(expected_rows)
     recording_start = _datetime(timeline.get("record_started_at"))
@@ -185,13 +220,17 @@ def _round_latencies(case: EvalCase, timeline: dict, summary: dict) -> dict[int,
     by_row: dict[int, list[tuple[CellValue, ...]]] = defaultdict(list)
     for index, source_row in enumerate(expected_rows, 1):
         step = timeline_steps.get(index) or {}
+        fallback = summary_steps.get(index) or {}
         actual_source_row = _integer(step.get("source_row")) or source_row
         if actual_source_row in source_rows:
-            by_row[actual_source_row].append(_step_latency(step, summary_steps.get(index) or {}, recording_start))
+            by_row[actual_source_row].append((
+                *_step_latency(step, fallback, recording_start),
+                *_cloud_results(step, fallback),
+            ))
     return by_row
 
 
-def _combine_latency(values: list[CellValue]) -> CellValue:
+def _combine_evidence(values: list[CellValue]) -> CellValue:
     if not any(value is not None for value in values):
         return None
     if len(values) == 1:
@@ -210,7 +249,7 @@ def _result_rows(source: Path, cases: list[dict], artifacts_root: Path) -> dict[
         meta = evidence.get("run_meta") or {}
         evaluation = evidence.get("evaluation") or meta.get("evaluation") or {}
         judgments, overall = step_judgments(case, evaluation)
-        measures = _round_latencies(
+        measures = _round_evidence(
             case, evidence.get("timeline") or {}, evidence.get("latency_summary") or meta.get("latency") or {},
         )
         for round_ in case.rounds:
@@ -229,9 +268,12 @@ def _result_rows(source: Path, cases: list[dict], artifacts_root: Path) -> dict[
                 summary = f"整例手工标记：{STATUS_TEXT[row_status]}"
             elif items and status in ("passed", "failed"):
                 row_status = "passed" if all(item.get("result") == "success" for item in items) else "failed"
-            latencies = measures.get(row, [])
-            start, end, elapsed, actual_path = (_combine_latency([values[i] for values in latencies]) for i in range(4))
-            rows[row] = (STATUS_TEXT.get(row_status, str(row_status)), summary or None, start, end, elapsed, actual_path)
+            measurements = measures.get(row, [])
+            evidence_values = (
+                _combine_evidence([values[index] for values in measurements])
+                for index in range(len(EVIDENCE_HEADERS))
+            )
+            rows[row] = (STATUS_TEXT.get(row_status, str(row_status)), summary or None, *evidence_values)
     return rows
 
 
@@ -265,7 +307,7 @@ def _export_xlsx(source: Path, output: Path, results: dict[int, tuple[CellValue,
     try:
         sheet = book.active
         source_width = sheet.max_column
-        for offset, width in enumerate((14, 55, 37, 37, 14, 18), 1):
+        for offset, width in enumerate((14, 55, 37, 37, 14, 18, 38, 25, 22, 22), 1):
             column = get_column_letter(source_width + offset)
             sheet.column_dimensions[column].width = width
         for row, values in [(1, HEADERS), *results.items()]:

@@ -9,6 +9,9 @@ export type AgentState = {
   onlineAt: string;
   deviceOk: boolean;
   envCheckSupported?: boolean;
+  agentTask?: boolean;
+  agentTaskCoverage?: boolean;
+  wakeCheckControl?: boolean;
   s50Ip?: string | null;
   detail: string;
   connectionId?: string;
@@ -16,7 +19,8 @@ export type AgentState = {
 
 type StoredAgentState = AgentState & { disconnected?: boolean; disconnectedAt?: string };
 type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
-  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "s50Ip" | "detail">>;
+  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "agentTask" | "agentTaskCoverage" | "wakeCheckControl" | "s50Ip" | "detail">>;
+type DeviceWithCapabilities = CloudAgentDevice & { agentTask: boolean };
 const statePath = () => path.join(webDataRoot(), "agent.json");
 const heartbeatTimeoutMs = 60_000;
 
@@ -34,6 +38,9 @@ function isState(value: unknown): value is StoredAgentState {
   return validAgentId(state.agentId) && typeof state.onlineAt === "string" && Number.isFinite(Date.parse(state.onlineAt)) &&
     typeof state.deviceOk === "boolean" && typeof state.detail === "string" &&
     (state.envCheckSupported === undefined || typeof state.envCheckSupported === "boolean") &&
+    (state.agentTask === undefined || typeof state.agentTask === "boolean") &&
+    (state.agentTaskCoverage === undefined || typeof state.agentTaskCoverage === "boolean") &&
+    (state.wakeCheckControl === undefined || typeof state.wakeCheckControl === "boolean") &&
     (state.s50Ip === undefined || state.s50Ip === null || validS50Ip(state.s50Ip)) &&
     (state.connectionId === undefined || typeof state.connectionId === "string") &&
     (state.disconnected === undefined || typeof state.disconnected === "boolean");
@@ -78,6 +85,9 @@ export function updateAgentState(state: AgentStateUpdate): boolean {
   states.set(state.agentId, {
     ...state, deviceOk, s50Ip, detail: state.detail ?? previous?.detail ?? "",
     envCheckSupported: state.envCheckSupported ?? previous?.envCheckSupported,
+    agentTask: state.agentTask ?? previous?.agentTask,
+    agentTaskCoverage: state.agentTaskCoverage ?? previous?.agentTaskCoverage,
+    wakeCheckControl: state.wakeCheckControl ?? previous?.wakeCheckControl,
   });
   writeStates(states);
   return true;
@@ -116,7 +126,7 @@ function isOnline(agent: CloudAgentRegistration, state?: StoredAgentState): bool
     (!agent.authorizationChangedAt || lastSeen > Date.parse(agent.authorizationChangedAt));
 }
 
-function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): CloudAgentDevice {
+function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): DeviceWithCapabilities {
   const state = registeredState(agent, previous);
   const online = isOnline(agent, state);
   return {
@@ -128,29 +138,47 @@ function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): C
     online,
     deviceOk: state?.deviceOk ?? null,
     envCheckSupported: online && state?.envCheckSupported === true,
+    agentTask: online && state?.agentTask === true,
+    agentTaskCoverage: online && state?.agentTask === true && state.agentTaskCoverage === true,
+    wakeCheckControl: online && state?.wakeCheckControl === true,
     s50Ip: online && state?.deviceOk ? state.s50Ip ?? null : null,
     lastSeenAt: state?.onlineAt ?? null,
     detail: state?.detail ?? "",
   };
 }
 
-export function cloudAgentDevice(agent: CloudAgentRegistration): CloudAgentDevice {
+export function cloudAgentDevice(agent: CloudAgentRegistration): DeviceWithCapabilities {
   return toDevice(agent, readStates().get(agent.agentId));
 }
 
-export function listCloudAgentDevices(): CloudAgentDevice[] {
+export function listCloudAgentDevices(): DeviceWithCapabilities[] {
   const states = readStates();
   return listCloudAgents().map((agent) => toDevice(agent, states.get(agent.agentId)));
 }
 
-export function selectReadyCloudAgent(agentId?: string): string {
-  const ready = listCloudAgentDevices().filter((agent) => agent.enabled && agent.online && agent.deviceOk);
+export function selectReadyCloudAgent(
+  agentId?: string,
+  { agentTask = false, agentTaskCoverage = false, wakeCheckControl = false } = {},
+): string {
+  const connected = listCloudAgentDevices().filter((agent) => agent.enabled && agent.online && agent.deviceOk);
+  const ready = connected.filter((agent) =>
+    (!agentTask || agent.agentTask) && (!agentTaskCoverage || agent.agentTaskCoverage) &&
+    (!wakeCheckControl || agent.wakeCheckControl),
+  );
   if (agentId) {
     if (ready.some((agent) => agent.agentId === agentId)) return agentId;
+    if (wakeCheckControl && connected.some((agent) => agent.agentId === agentId)) {
+      throw new Error("选定的现场 Agent 不支持所选唤醒确认方式，请更新 Agent");
+    }
+    if ((agentTask || agentTaskCoverage) && connected.some((agent) => agent.agentId === agentId)) {
+      throw new Error("选定的现场 Agent 不支持任务式评测，请更新 Agent");
+    }
     throw new Error("选定的现场 Agent 不在线或未连接 S50，请检查设备后重试");
   }
   if (ready.length === 1) return ready[0].agentId;
   if (ready.length > 1) throw new Error("有多个可用的现场 Agent，请选择要执行任务的设备");
+  if (wakeCheckControl && connected.length) throw new Error("在线的现场 Agent 不支持所选唤醒确认方式，请更新 Agent");
+  if ((agentTask || agentTaskCoverage) && connected.length) throw new Error("在线的现场 Agent 暂不支持任务式评测，请更新 Agent");
   throw new Error("没有在线且已连接 S50 的现场 Agent");
 }
 

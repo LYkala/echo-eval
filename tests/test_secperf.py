@@ -27,11 +27,13 @@ def operation(ms, trace, plan, action):
 
 
 def text_step(index, text, before, after):
+    start = (BASE + timedelta(milliseconds=before)).isoformat()
     return {
         "index": index,
         "text": text,
-        "broadcast_started_at": (BASE + timedelta(milliseconds=before)).isoformat(),
-        "latency_started_at": (BASE + timedelta(milliseconds=after)).isoformat(),
+        "broadcast_started_at": start,
+        "broadcast_returned_at": (BASE + timedelta(milliseconds=after)).isoformat(),
+        "latency_started_at": start,
     }
 
 
@@ -50,9 +52,13 @@ def test_same_utterance_uses_its_own_trace_and_ignores_preparation_screenshot():
     rows = summary["utterances"]
     assert [row["trace"] for row in rows] == ["cloud", "local"]
     assert [row["actual_path"] for row in rows] == ["slow", "fast"]
-    assert [row["latency_sec"] for row in rows] == [8.95, 0.05]
-    assert rows[0]["action_started_at"] == "2026-12-02T06:00:09.600000+00:00"
-    assert summary["mean_sec"] == 4.5
+    assert [row["latency_sec"] for row in rows] == [9.1, 0.2]
+    assert rows[0]["action_started_at"] == "2026-12-02T14:00:09.600000+08:00"
+    assert summary["mean_sec"] == 4.65
+    assert rows[0]["cloud"]["raw_log_lines"] == [
+        entry(600, "cloud", "点击播放"),
+        *operation(9600, "cloud", "cloud_click", "gui_click_by_point"),
+    ]
 
     types_only = summarize_secperf(raw, steps, text_mode=True, enabled=False, window_sec=12)
     assert [row["actual_path"] for row in types_only["utterances"]] == ["slow", "fast"]
@@ -73,7 +79,7 @@ def test_voice_mixed_timezones_and_early_action_retains_signed_delta():
     summary = summarize_secperf(raw, [step], text_mode=False, enabled=True, window_sec=12)
 
     row = summary["utterances"][0]
-    assert row["start_at"] == "2026-12-02T06:00:00.356345+00:00"
+    assert row["start_at"] == "2026-12-02T14:00:00.356345+08:00"
     assert row["actual_path"] == "fast"
     assert row["status"] == "action_before_start"
     assert row["latency_sec"] == -0.006345
@@ -97,3 +103,216 @@ def test_missing_and_ambiguous_event_data_does_not_invent_latency_or_path():
     inaccessible = summarize_secperf("", steps, text_mode=True, enabled=True, window_sec=12, read_error="run-as failed")
     assert inaccessible["utterances"][0]["status"] == "log_unavailable"
     assert inaccessible["utterances"][0]["error"] == "run-as failed"
+
+
+def compact_intent(ms, text_len, actions="[]"):
+    return [
+        event(ms, "-", "INTENT", "START", f"thread=agent textLen={text_len}"),
+        event(ms + 1, "-", "INTENT", "END",
+              f"thread=agent matched={'false' if actions == '[]' else 'true'} actions={actions}"),
+    ]
+
+
+def compact_operation(ms, plan, action):
+    return [line + " thread=agent" for line in operation(ms, "-", plan, action)]
+
+
+def compact_cloud(ms, reply_session="session-1"):
+    return [
+        event(ms, "-", "CLOUD", "SCREENSHOT_UPLOAD_OK", "clientSessionId=session-1 fileUUID=image-1"),
+        event(ms + 100, "-", "CLOUD", "TX_WRITTEN",
+              "clientSessionId=session-1 fileUUID=image-1 messageType=TaskAssignment"),
+        event(ms + 500, "-", "CLOUD", "RX_RECEIVED",
+              f"clientSessionId={reply_session} messageType=UserOutput streamStatus=Completed"),
+    ]
+
+
+def test_compact_text_log_matches_fast_and_cloud_actions_when_trace_is_absent():
+    raw = "\n".join([
+        *compact_intent(150, 4, "[sys_volume_up, sys_volume_down]"),
+        *compact_operation(172, "plan_is_123_1", "sys_volume_up"),
+        *compact_intent(1050, 4),
+        *compact_operation(1070, "plan_123_2", "gui_screenshot"),
+        *compact_cloud(1200),
+        *compact_operation(1720, "cloud_command", "gui_click_by_point"),
+    ])
+    steps = [text_step(1, "调高音量", 100, 240), text_step(2, "点击播放", 1000, 1140)]
+    summary = summarize_secperf(raw, steps, text_mode=True, enabled=True, window_sec=8)
+
+    fast, slow = summary["utterances"]
+    assert summary["start_event"] == "text_broadcast_start"
+    assert fast["start_event"] == "text_broadcast_start"
+    assert fast["status"] == "measured"
+    assert fast["start_at"] == "2026-12-02T14:00:00.100000+08:00"
+    assert fast["action_started_at"] == "2026-12-02T14:00:00.172000+08:00"
+    assert fast["latency_sec"] == 0.072
+    assert slow["status"] == "measured"
+    assert slow["action_started_at"] == "2026-12-02T14:00:01.720000+08:00"
+    assert slow["latency_sec"] == 0.72
+    assert [fast["actual_path"], slow["actual_path"]] == ["fast", "slow"]
+    assert [fast["match_source"], slow["match_source"]] == ["intent_window", "intent_window"]
+    assert slow["intent_started_at"] == "2026-12-02T14:00:01.050000+08:00"
+    assert "cloud" not in fast
+    assert slow["cloud"]["client_session_id"] == "session-1"
+    assert slow["cloud"]["screenshot_status"] == "uploaded"
+    assert slow["cloud"]["request_status"] == "sent_with_image"
+    assert slow["cloud"]["reply_status"] == "received"
+    assert slow["cloud"]["execution_status"] == "succeeded"
+    assert slow["cloud"]["raw_log_lines"] == [
+        *compact_intent(1050, 4),
+        *compact_cloud(1200),
+        *compact_operation(1720, "cloud_command", "gui_click_by_point"),
+    ]
+
+
+def test_reprocessing_legacy_text_timeline_preserves_broadcast_bracket():
+    step = text_step(1, "调高音量", 100, 240)
+    step["latency_started_at"] = step.pop("broadcast_returned_at")
+    raw = "\n".join([
+        *compact_intent(150, 4, "[sys_volume_up]"),
+        *compact_operation(172, "plan_is_123_1", "sys_volume_up"),
+    ])
+
+    summary = summarize_secperf(raw, [step], text_mode=True, enabled=True, window_sec=8)
+
+    assert summary["utterances"][0]["latency_sec"] == 0.072
+    assert summary["utterances"][0]["status"] == "measured"
+
+
+def test_compact_log_does_not_use_an_ambiguous_intent_or_an_unrelated_cloud_reply():
+    raw = "\n".join([
+        *compact_intent(150, 4),
+        *compact_operation(164, "plan_123_2", "gui_screenshot"),
+        *compact_cloud(175, reply_session="other-session"),
+        *compact_operation(690, "cloud_unrelated", "gui_click_by_point"),
+        *compact_intent(1040, 4, "[sys_volume_down]"),
+        *compact_intent(1050, 4, "[sys_volume_up]"),
+        *compact_operation(1070, "plan_is_123_3", "sys_volume_up"),
+        *compact_intent(2040, 2, "[sys_volume_up]"),
+        *compact_operation(2070, "plan_is_123_4", "sys_volume_up"),
+    ])
+    steps = [
+        text_step(1, "点击播放", 100, 250),
+        text_step(2, "调高音量", 1000, 1150),
+        text_step(3, "调高音量", 2000, 2150),
+    ]
+    summary = summarize_secperf(raw, steps, text_mode=True, enabled=True, window_sec=8)
+
+    assert [row["status"] for row in summary["utterances"]] == ["no_action", "ambiguous_trace", "no_trace"]
+    assert all(row["action_started_at"] is None for row in summary["utterances"])
+    assert summary["utterances"][0]["cloud"]["reply_status"] == "not_observed"
+    assert summary["utterances"][0]["cloud"]["execution_status"] == "not_observed"
+    raw_log = "\n".join(summary["utterances"][0]["cloud"]["raw_log_lines"])
+    assert "other-session" not in raw_log
+    assert "cloud_unrelated" not in raw_log
+
+
+def test_failed_upload_can_send_without_image_and_run_cloud_action():
+    raw = "\n".join([
+        *compact_intent(150, 4),
+        event(200, "-", "CLOUD", "SCREENSHOT_UPLOAD_FAILED",
+              "clientSessionId=slow-1 reason=UPLOAD_TRANSPORT_NETWORK jpegBytes=93634"),
+        event(225, "-", "CLOUD", "TX_WRITTEN",
+              "clientSessionId=slow-1 messageType=TaskAssignment fileUUID=-"),
+        event(400, "-", "CLOUD", "RX_RECEIVED",
+              "clientSessionId=slow-1 messageType=UserOutput streamStatus=Running taskId=cloud-1"),
+        event(500, "-", "CLOUD", "RX_RECEIVED",
+              "clientSessionId=slow-1 messageType=UserOutput streamStatus=Completed taskId=cloud-1"),
+        *compact_operation(530, "cloud_command", "sys_volume_up"),
+    ]).replace("plan=cloud_command success=true", "plan=cloud_command success=false")
+    [row] = summarize_secperf(
+        raw, [text_step(1, "调高音量", 100, 250)], text_mode=True, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert row["actual_path"] == "slow"
+    assert row["action_started_at"] == "2026-12-02T14:00:00.530000+08:00"
+    cloud = row["cloud"]
+    assert cloud["screenshot_status"] == "failed"
+    assert cloud["screenshot_reason"] == "UPLOAD_TRANSPORT_NETWORK"
+    assert cloud["screenshot_bytes"] == 93634
+    assert cloud["request_status"] == "sent_without_image"
+    assert cloud["reply_status"] == "received"
+    assert cloud["reply_at"] == "2026-12-02T14:00:00.400000+08:00"
+    assert cloud["execution_status"] == "failed"
+
+
+def test_late_business_reply_uses_its_session_without_borrowing_an_older_plan():
+    raw = "\n".join([
+        *compact_intent(150, 4),
+        event(190, "-", "CLOUD", "SCREENSHOT_UPLOAD_NOT_STARTED",
+              "clientSessionId=slow-1 reason=CAPTURE_RETURNED_WITHOUT_POST"),
+        *compact_operation(200, "cloud_previous", "sys_volume_up"),
+        event(225, "-", "CLOUD", "TX_WRITTEN",
+              "clientSessionId=slow-1 messageType=TaskAssignment fileUUID=-"),
+        *compact_intent(550, 4),
+        event(585, "-", "CLOUD", "SESSION_UNAVAILABLE", "thread=agent"),
+        event(700, "-", "CLOUD", "RX_RECEIVED",
+              "clientSessionId=slow-1 messageType=UserOutput streamStatus=-"),
+    ])
+    first, second = summarize_secperf(
+        raw, [text_step(1, "点击播放", 100, 250), text_step(2, "点击收藏", 500, 600)],
+        text_mode=True, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert first["cloud"]["screenshot_status"] == "not_started"
+    assert first["cloud"]["request_status"] == "sent_without_image"
+    assert first["cloud"]["reply_status"] == "received"
+    assert first["cloud"]["execution_status"] == "not_observed"
+    assert first["action_started_at"] is None
+    assert second["cloud"]["session_status"] == "unavailable"
+    assert second["cloud"]["reply_status"] == "not_observed"
+    first_intent = compact_intent(150, 4)
+    assert first["cloud"]["raw_log_lines"] == [
+        line for line in raw.splitlines() if line in first_intent or "clientSessionId=slow-1" in line
+    ]
+    assert "SESSION_UNAVAILABLE" in second["cloud"]["raw_log_lines"][-1]
+
+
+def test_cloud_task_completion_and_an_unverified_file_reference_are_independent():
+    raw = "\n".join([
+        *compact_intent(150, 4),
+        event(200, "-", "CLOUD", "SCREENSHOT_UPLOAD_OK", "clientSessionId=slow-1 fileUUID=image-1"),
+        event(240, "-", "CLOUD", "TX_WRITTEN",
+              "clientSessionId=slow-1 messageType=TaskAssignment fileUUID=image-2"),
+        event(400, "-", "CLOUD", "RX_RECEIVED",
+              "clientSessionId=slow-1 messageType=TaskStatusReport taskStatus=TaskCompleted"),
+    ])
+    [row] = summarize_secperf(
+        raw, [text_step(1, "点击播放", 100, 250)], text_mode=True, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert row["cloud"]["screenshot_status"] == "uploaded"
+    assert row["cloud"]["request_status"] == "sent_image_unverified"
+    assert row["cloud"]["reply_status"] == "received"
+    assert row["cloud"]["execution_status"] == "not_observed"
+    assert row["actual_path"] is None
+
+
+def test_raw_cloud_log_keeps_order_and_bounds_streaming_records():
+    intent = compact_intent(150, 4)
+    cloud = compact_cloud(200)
+    # A device log can contain an original timestamp in a different zone.
+    cloud[0] = cloud[0].replace("14:00:00.200000+08:00", "06:00:00.200000+00:00")
+    streaming = [
+        event(
+            ms, "-", "CLOUD", "RX_RECEIVED",
+            "clientSessionId=session-1 messageType=UserOutput streamStatus=Running",
+        )
+        for ms in range(320, 420)
+    ]
+    actions = compact_operation(750, "cloud_command", "gui_click_by_point")
+    other_action = event(751, "-", "ACTION", "END", "thread=other seq=0 action=sys_volume_up")
+    all_lines = [*intent, *cloud[:2], *streaming, cloud[-1], *actions[:-1], other_action, actions[-1]]
+    [row] = summarize_secperf(
+        "\n".join(all_lines), [text_step(1, "点击播放", 100, 250)],
+        text_mode=True, enabled=True, window_sec=8,
+    )["utterances"]
+
+    evidence = row["cloud"]
+    logs = evidence["raw_log_lines"]
+    assert logs[:4] == [*intent, *cloud[:2]]
+    assert logs[-3:] == actions
+    assert other_action not in logs
+    assert len(logs) == 64
+    assert evidence["raw_log_omitted"] == len(all_lines) - len(logs) - 1
+    assert evidence["screenshot_at"] == "2026-12-02T14:00:00.200000+08:00"

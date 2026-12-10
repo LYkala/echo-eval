@@ -44,7 +44,7 @@ def main() -> int:
 
         signal_windows_capture(int(sys.argv[2]))
         return 0
-    if mode in {"--internal-agent", "--internal-worker", "--internal-voice", "--internal-voice-quality"}:
+    if mode in {"--internal-agent", "--internal-worker", "--internal-voice", "--internal-voice-quality", "--internal-agent-task"}:
         with open(sys.argv[2], "a", encoding="utf-8", buffering=1) as log:
             sys.stdout = sys.stderr = log
             sys.argv[1:3] = []
@@ -60,6 +60,9 @@ def main() -> int:
                 if mode == "--internal-voice-quality":
                     from echo_eval.judge.dialogue_quality import main as quality_main
                     return quality_main()
+                if mode == "--internal-agent-task":
+                    from echo_eval.runner.agent_task import main as task_main
+                    return task_main()
                 from echo_eval.cli import main as worker_main
 
                 return worker_main()

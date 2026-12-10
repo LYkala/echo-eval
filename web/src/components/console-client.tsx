@@ -10,12 +10,16 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { CloudDeviceSelect, selectedCloudDevice, useCloudDevices } from "@/components/cloud-device-select";
+import { EvaluationLabelFilter, type EvaluationLabelFilterValue } from "@/components/evaluation-label-filter";
 import { MetricsChips } from "@/components/case-metrics";
 import { PageHeading } from "@/components/page-heading";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
+import { beijingIsoTimestamp, formatBeijingLog, formatBeijingTime } from "@/lib/beijing-time";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import type { RemoteRun } from "@/lib/cloud-mode";
-import type { JobPauseState } from "@/lib/jobs";
+import { evaluationLabels, isEvaluationLabel, type EvaluationLabel } from "@/lib/evaluation-label";
+import type { JobMeta, JobPauseState } from "@/lib/jobs";
+import { uploadVoice } from "@/lib/upload-voice";
 import { cn } from "@/lib/utils";
 
 type EnvItem = { key: string; label: string; ok: boolean; detail: string; required: boolean };
@@ -27,10 +31,9 @@ type EnvResult = {
   checkedAt: string;
   error?: string;
 };
-import { uploadVoice } from "@/lib/upload-voice";
-
 type Dataset = {
   kind?: string;
+  label?: EvaluationLabel;
   id: string;
   name: string;
   size: number;
@@ -38,20 +41,8 @@ type Dataset = {
   builtin?: boolean;
 };
 
-/** Display upload time in Asia/Shanghai for distinguishing same-named datasets. */
 function formatUploadAt(iso?: string): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "—";
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(d);
+  return formatBeijingTime(iso, { seconds: false });
 }
 
 function formatSize(n: number): string {
@@ -125,6 +116,7 @@ type Job = {
   progress?: JobProgress;
   pauseSupported?: boolean;
   pauseState?: JobPauseState;
+  recoveryState?: JobMeta["recoveryState"];
   remote?: RemoteRun;
 };
 
@@ -186,6 +178,7 @@ type RunParams = {
   mos_window_sec: number;
   mos_input_device: string;
   wake_enabled: boolean;
+  wake_check_enabled: boolean;
   skip_launch_ads: boolean;
   mute_after_case: boolean;
   use_text_interface: boolean;
@@ -238,13 +231,14 @@ const PARAM_FALLBACK: RunParams = {
   asr_interval_sec: 0.3,
   asr_early_stop: false,
   latency_enabled: true,
-  latency_window_sec: 12,
+  latency_window_sec: 8,
   mos_enabled: false,
   mos_window_sec: 5,
   mos_input_device: "",
   wake_enabled: true,
+  wake_check_enabled: true,
   skip_launch_ads: false,
-  mute_after_case: false,
+  mute_after_case: true,
   use_text_interface: false,
   wake_text: "小翼管家",
   wake_wait_sec: 3,
@@ -292,6 +286,7 @@ function blankSteps(): StepRow[] {
 export type ConsoleSection = "env" | "datasets" | "tts" | "calibrate" | "run";
 
 const DATASET_ID_KEY = "echo_eval_dataset_id";
+const DATASET_SELECT_CLASS = "h-9 rounded-md border border-input bg-card px-2.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30";
 
 export function ConsoleClient({ section, cloud = false }: { section: ConsoleSection; cloud?: boolean }) {
   const router = useRouter();
@@ -306,6 +301,9 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const [envProgress, setEnvProgress] = useState("点击开始检查，逐项确认运行环境");
   const [envError, setEnvError] = useState("");
   const [datasets, setDatasets] = useState<Dataset[]>([]);
+  const [datasetLabelFilter, setDatasetLabelFilter] = useState<EvaluationLabelFilterValue>("all");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadLabel, setUploadLabel] = useState<EvaluationLabel>("sec-control");
   const [datasetId, setDatasetId] = useState(() => {
     if (typeof window === "undefined") return "__builtin_v012__";
     return sessionStorage.getItem(DATASET_ID_KEY) || "__builtin_v012__";
@@ -358,9 +356,9 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const datasetFileInput = useRef<HTMLInputElement>(null);
 
   const pushLog = useCallback((line: string) => {
-    const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    const full = `[${stamp}] ${line}`;
-    console.log(`[echo-eval][ui] ${line}`);
+    const stamp = beijingIsoTimestamp();
+    const full = `[${stamp}] ${formatBeijingLog(line)}`;
+    console.log(`[echo-eval][ui] ${full}`);
     setLogs((prev) => [...prev.slice(-80), full]);
   }, []);
 
@@ -418,6 +416,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       key === "mos_enabled" ||
       key === "asr_early_stop" ||
       key === "wake_enabled" ||
+      key === "wake_check_enabled" ||
       key === "mute_after_case" ||
       key === "use_text_interface" ||
       key === "tts_prefer_library"
@@ -755,6 +754,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       | "mos_enabled"
       | "asr_early_stop"
       | "wake_enabled"
+      | "wake_check_enabled"
       | "skip_launch_ads"
       | "mute_after_case"
       | "use_text_interface"
@@ -899,7 +899,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
         demoMode: requiredFail.length > 0,
         items,
         serial,
-        checkedAt: new Date().toISOString(),
+        checkedAt: beijingIsoTimestamp(),
       };
       setEnv(result);
       setEnvProgress(result.ok ? "全部完成：环境就绪" : "全部完成：环境未就绪（可用演示任务）");
@@ -915,7 +915,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
         demoMode: true,
         items,
         serial,
-        checkedAt: new Date().toISOString(),
+        checkedAt: beijingIsoTimestamp(),
         error: message,
       });
     } finally {
@@ -1005,26 +1005,51 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
     return () => clearInterval(t);
   }, [calJob, section]);
 
-  async function onUpload(file: File | null) {
-    if (!file) return;
+  async function onUpload() {
+    if (!uploadFile || busy) return;
     setBusy(true);
     setMsg("");
     try {
-      if (/\.zip$/i.test(file.name)) {
-        const data = await uploadVoice(file);
-        await refreshDatasets();
+      if (/\.zip$/i.test(uploadFile.name)) {
+        const data = await uploadVoice(uploadFile, uploadLabel);
         setDatasetId(data.id);
-        setMsg("主对话语音数据集已导入，" + data.caseCount + " 个用例，" + data.roundCount + " 轮");
-        return;
+        setMsg(`已导入 ${data.name}（${evaluationLabels[uploadLabel]}），${data.caseCount} 个用例，${data.roundCount} 轮。`);
+      } else {
+        const fd = new FormData();
+        fd.append("file", uploadFile);
+        fd.append("label", uploadLabel);
+        const res = await fetch("/api/datasets", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "上传失败");
+        setDatasetId(data.id);
+        setMsg(`已上传 ${data.name}（${evaluationLabels[uploadLabel]}）。`);
       }
-      const fd = new FormData();
-      fd.append("file", file);
-      const res = await fetch("/api/datasets", { method: "POST", body: fd });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "上传失败");
-      setMsg(`已上传：${data.name}`);
+      setUploadFile(null);
       await refreshDatasets();
-      setDatasetId(data.id);
+    } catch (e) {
+      setMsg(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function labelDataset(d: Dataset, label: EvaluationLabel) {
+    if (busy || d.label || d.builtin) return;
+    setBusy(true);
+    setMsg("");
+    try {
+      const res = await fetch(`/api/datasets/${encodeURIComponent(d.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (res.status === 404 || res.status === 409) await refreshDatasets();
+        throw new Error(data.error || "保存标签失败");
+      }
+      setDatasets((items) => items.map((item) => item.id === d.id ? { ...item, label: data.label } : item));
+      setMsg(`已为 ${d.name} 补标为${evaluationLabels[label]}。`);
     } catch (e) {
       setMsg(String(e));
     } finally {
@@ -1080,6 +1105,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const activeAgentId = active?.remote?.targetAgentId ?? active?.remote?.agentId;
   const activeAgentName = agents?.find(({ agentId }) => agentId === activeAgentId)?.name;
   const needsTestDevice = cloud && !selectedAgentId;
+  const visibleDatasets = datasets.filter(({ label }) => {
+    if (datasetLabelFilter === "all") return true;
+    return datasetLabelFilter === "unlabeled" ? !label : label === datasetLabelFilter;
+  });
   const deviceHelp = agentLoadError ? "无法读取设备状态，正在重试。"
     : !agents ? "正在读取设备…"
       : !readyAgents.length ? "暂无在线且已连接 S50 的设备。"
@@ -1164,7 +1193,9 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
 
   function changedRunParams() {
     const keys = Object.keys(params) as (keyof RunParams)[];
-    return Object.fromEntries(keys.filter((key) => params[key] !== paramDefaults.current[key]).map((key) => [key, params[key]]));
+    return Object.fromEntries(keys
+      .filter((key) => key !== "wake_check_enabled" && params[key] !== paramDefaults.current[key])
+      .map((key) => [key, params[key]]));
   }
 
   async function startCalibrate() {
@@ -1250,6 +1281,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 ...(cloud ? { agentId: selectedAgentId } : {}),
                 params: {
                   ...changedRunParams(),
+                  ...(!voiceSelected && !params.use_text_interface ? { wake_enabled: params.wake_enabled } : {}),
+                  ...(!voiceSelected && wakeActive ? { wake_check_enabled: params.wake_check_enabled } : {}),
                   ...(cloud && voiceSelected ? {dialogue_adb_wake: dialogueAdbWake} : {}),
                   ...(cloud && voiceSelected && voiceVideo !== "agent" ? {dialogue_case_video: voiceVideo === "on"} : {}),
                   ...(cloud && voiceSelected && voiceQuiet ? {dialogue_reply_quiet_sec: Number(voiceQuiet)} : {}),
@@ -1404,43 +1437,66 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   <Upload className="size-5" />
                 </span>
                 <div className="min-w-0">
-                  <CardTitle>上传数据集</CardTitle>
-                  <CardDescription id="dataset-file-formats" className="mt-1">支持 XLSX、XLSM、CSV，选中文件后自动上传。</CardDescription>
+                  <CardTitle>上传评测集</CardTitle>
+                  <CardDescription id="dataset-file-formats" className="mt-1">支持 XLSX、XLSM、CSV 和 ZIP。选择文件后确认标签再上传。</CardDescription>
                 </div>
               </div>
-              <input
-                ref={datasetFileInput}
-                type="file"
-                accept=".csv,.xlsx,.xlsm,.zip"
-                hidden
-                disabled={busy}
-                onChange={({ currentTarget }) => {
-                  const file = currentTarget.files?.[0] ?? null;
-                  currentTarget.value = "";
-                  void onUpload(file);
+              <form
+                className="flex flex-wrap items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void onUpload();
                 }}
-              />
-              <Button type="button" aria-describedby="dataset-file-formats" disabled={busy} onClick={() => datasetFileInput.current?.click()}>
-                <Upload className="size-4" aria-hidden="true" />选择文件
-              </Button>
+              >
+                <input
+                  ref={datasetFileInput}
+                  type="file"
+                  accept=".csv,.xlsx,.xlsm,.zip"
+                  hidden
+                  disabled={busy}
+                  onChange={({ currentTarget }) => {
+                    const file = currentTarget.files?.[0];
+                    currentTarget.value = "";
+                    if (!file) return;
+                    setUploadFile(file);
+                    setUploadLabel(/\.zip$/i.test(file.name) ? "dialogue-voice" : "sec-control");
+                    setMsg("");
+                  }}
+                />
+                <Button type="button" variant="outline" aria-describedby="dataset-file-formats" disabled={busy} onClick={() => datasetFileInput.current?.click()}>
+                  选择文件
+                </Button>
+                <Label htmlFor="upload-dataset-label">标签</Label>
+                <select id="upload-dataset-label" className={DATASET_SELECT_CLASS} value={uploadLabel} disabled={busy || !uploadFile}
+                  onChange={(e) => { if (isEvaluationLabel(e.target.value)) setUploadLabel(e.target.value); }}>
+                  {Object.entries(evaluationLabels).map(([label, name]) => <option key={label} value={label}>{name}</option>)}
+                </select>
+                <Button type="submit" disabled={busy || !uploadFile}>
+                  <Upload className="size-4" aria-hidden="true" />上传
+                </Button>
+                {uploadFile ? <p className="w-full truncate text-xs text-muted-foreground" title={uploadFile.name}>{uploadFile.name}</p> : null}
+              </form>
             </div>
             {msg ? <p role="status" className="border-t border-primary/15 px-5 py-3 text-sm text-muted-foreground [overflow-wrap:anywhere]">{msg}</p> : null}
           </Card>
           <Card className="flex flex-1 flex-col overflow-hidden">
             <CardHeader className="flex-row flex-wrap items-start justify-between gap-2">
               <div>
-                <CardTitle>数据集列表</CardTitle>
+                <CardTitle>评测集列表</CardTitle>
                 <CardDescription className="mt-1">选中的数据集供预合成、校准和开测使用。</CardDescription>
               </div>
-              <Badge variant="secondary">{datasets.length} 个数据集</Badge>
+              <div className="flex flex-wrap items-center gap-2">
+                <EvaluationLabelFilter value={datasetLabelFilter} onChange={setDatasetLabelFilter} includeUnlabeled />
+                <Badge variant="secondary">{visibleDatasets.length} 个评测集</Badge>
+              </div>
             </CardHeader>
-            {datasets.length ? (
+            {visibleDatasets.length ? (
               <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1fr)_9.5rem_5rem_9rem] gap-4 border-y bg-muted/55 px-5 py-2.5 text-xs font-semibold text-muted-foreground lg:grid">
                 <span>名称</span><span>上传时间</span><span>大小</span><span className="text-right">操作</span>
               </div>
             ) : null}
-            <ul className="flex-1 divide-y divide-border/75" aria-label="数据集列表">
-              {datasets.length ? datasets.map((d) => {
+            <ul className="flex-1 divide-y divide-border/75" aria-label="评测集列表">
+              {visibleDatasets.length ? visibleDatasets.map((d) => {
                 const selected = datasetId === d.id;
                 return (
                   <li key={d.id} className={cn(
@@ -1455,6 +1511,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                       <span className="min-w-0">
                         <span className="block truncate text-sm font-semibold" title={d.name}>{d.name}</span>
                         <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                          <span className={cn("rounded-full border px-2 py-0.5 font-medium", d.label ? "border-primary/20 bg-primary/10 text-primary" : "border-border")}>{d.label ? evaluationLabels[d.label] : "未标注"}</span>
                           {selected ? <span className="inline-flex items-center gap-1 font-medium text-primary"><CircleCheck className="size-3.5" aria-hidden="true" />已选用</span> : null}
                           {d.builtin ? <span>内置</span> : null}
                           <span className="tabular-nums lg:hidden">{formatUploadAt(d.uploadedAt)}{d.size ? ` · ${formatSize(d.size)}` : ""}</span>
@@ -1474,10 +1531,25 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                         <Trash2 className="size-3.5" aria-hidden="true" /><span className="hidden sm:inline">删除</span>
                       </Button>
                     </div>
+                    {!d.label && !d.builtin ? (
+                      <form className="col-span-full flex flex-wrap items-center gap-2 sm:pl-12" onSubmit={(e) => {
+                        e.preventDefault();
+                        const label = new FormData(e.currentTarget).get("label");
+                        if (isEvaluationLabel(label)) void labelDataset(d, label);
+                      }}>
+                        <select name="label" aria-label={`${d.name} 的标签`} required defaultValue="" disabled={busy} className={DATASET_SELECT_CLASS}>
+                          <option value="" disabled>选择标签</option>
+                          {Object.entries(evaluationLabels).map(([label, name]) => <option key={label} value={label}>{name}</option>)}
+                        </select>
+                        <Button type="submit" variant="outline" size="sm" disabled={busy}>补标</Button>
+                      </form>
+                    ) : null}
                   </li>
                 );
               }) : (
-                <li className="grid min-h-40 place-items-center border-t px-5 py-6 text-sm text-muted-foreground">暂无数据集，请先上传。</li>
+                <li className="grid min-h-40 place-items-center border-t px-5 py-6 text-sm text-muted-foreground">
+                  {datasetLabelFilter === "all" ? "暂无评测集，请先上传。" : "没有符合当前筛选的评测集。"}
+                </li>
               )}
             </ul>
           </Card>
@@ -1809,12 +1881,12 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                     <div className="text-lg font-semibold">{calJob.skipped ?? "—"}</div>
                   </div>
                 </div>
-                {calJob.error ? <p className="text-sm text-rose-700">{calJob.error}</p> : null}
+                {calJob.error ? <p className="text-sm text-rose-700">{formatBeijingLog(calJob.error)}</p> : null}
                 <ul className="max-h-40 space-y-1 overflow-y-auto text-xs">
                   {(calJob.steps || []).slice(-40).map((s, i) => (
                     <li key={`${s.case_id}-${i}`} className="truncate">
                       <span className="font-medium uppercase">{s.status}</span> {s.case_id} · {s.step_text}
-                      {s.error ? ` · ${s.error}` : ""}
+                      {s.error ? ` · ${formatBeijingLog(s.error)}` : ""}
                     </li>
                   ))}
                 </ul>
@@ -1823,7 +1895,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   <pre
                     className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-sidebar p-3 text-xs leading-5 text-sidebar-foreground [overflow-wrap:anywhere]"
                   >
-                    {calJob.logTail || "（等待日志…）"}
+                    {calJob.logTail ? formatBeijingLog(calJob.logTail) : "（等待日志…）"}
                   </pre>
                 </div>
               </div>
@@ -1942,7 +2014,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               </label>
               {params.use_text_interface && (
                 <p className="text-xs text-muted-foreground">
-                  直接下发文本语料，跳过唤醒、语音外放和 ASR。广播返回后立即读取 S50 时间作为时延起点。
+                  直接下发文本语料，跳过唤醒、语音外放和 ASR。发送前读取 S50 系统时间作为时延起点。
                 </p>
               )}
             </div>
@@ -2143,7 +2215,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 />
               </div>
               <div className="grid gap-3 sm:grid-cols-2">
-                <label className="flex items-center gap-2 text-sm">
+                <label className="flex items-center gap-2 text-sm sm:col-span-2">
                   <input
                     type="checkbox"
                     checked={wakeActive}
@@ -2152,17 +2224,36 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   />
                   用例开始前唤醒
                 </label>
-                <div className="space-y-1">
-                  <Label className="text-xs text-muted-foreground">唤醒后等待（秒）</Label>
-                  <Input
-                    type="number"
-                    min={0}
-                    step={0.5}
-                    disabled={!wakeActive}
-                    value={params.wake_wait_sec}
-                    onChange={(e) => setParam("wake_wait_sec", e.target.value)}
-                  />
-                </div>
+                {wakeActive && (
+                  <>
+                    <div className="space-y-1">
+                      <label className="flex items-center gap-2 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={params.wake_check_enabled}
+                          onChange={(e) => setBoolParam("wake_check_enabled", e.target.checked)}
+                          aria-describedby="wake-check-help"
+                        />
+                        使用模型确认唤醒
+                      </label>
+                      <p id="wake-check-help" className="text-xs text-muted-foreground">
+                        取消勾选后，唤醒词播完等待 2 秒，再播放第一句语料。
+                      </p>
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="wake-check-wait" className="text-xs text-muted-foreground">唤醒截图等待（秒）</Label>
+                      <Input
+                        id="wake-check-wait"
+                        type="number"
+                        min={0}
+                        step={0.5}
+                        disabled={!params.wake_check_enabled}
+                        value={params.wake_wait_sec}
+                        onChange={(e) => setParam("wake_wait_sec", e.target.value)}
+                      />
+                    </div>
+                  </>
+                )}
                 <div className="space-y-1 sm:col-span-2">
                   <Label className="text-xs text-muted-foreground">唤醒词（用于识别及 TTS 回退）</Label>
                   <Input
@@ -2248,7 +2339,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
               <CardTitle className="flex items-center gap-2"><Activity className="size-4 text-primary" aria-hidden="true" />当前任务</CardTitle>
-              {active ? <RunStatusBadge status={active.status} completed={active.completed} pauseState={active.pauseState} /> : <Badge variant="outline">空闲</Badge>}
+              {active ? <RunStatusBadge status={active.status} completed={active.completed} pauseState={active.pauseState} recoveryState={active.recoveryState} /> : <Badge variant="outline">空闲</Badge>}
             </div>
             <CardDescription>
               {active

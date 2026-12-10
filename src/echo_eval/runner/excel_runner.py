@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import time
 import uuid
@@ -9,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any, Literal
 
 from echo_eval.capture.frames import extract_frames
@@ -43,6 +45,7 @@ from echo_eval.device.launch_ads import LAUNCH_AD_WINDOW_SEC, launch_app_name, s
 from echo_eval.device.secperf import summarize_secperf
 from echo_eval.device.system_controls import read_system_snapshot, set_media_volume, set_system_volume
 from echo_eval.judge.asr import judge_asr_utterance
+from echo_eval.judge.frame_selection import FrameFilterOptions
 from echo_eval.judge.mos import judge_mos_utterance
 from echo_eval.judge.service import JudgeError, judge_images
 from echo_eval.judge.wake_check import evaluate_wake_images, evaluate_wake_images_mock
@@ -62,10 +65,13 @@ from echo_eval.runner.progress import (
     wait_if_paused,
 )
 from echo_eval.stimulus.audio import play_audio_file
+from echo_eval.stimulus.cloud_tts import CloudTtsLibrary, task_tts_library
 from echo_eval.stimulus.tts import TtsResult, synthesize_with_library, wav_duration_sec
 from echo_eval.stimulus.wake_audio import WakeRecordingUnavailable, select_wake_audio
+from echo_eval.time_display import beijing_iso
 
 JudgeBackend = Literal["auto", "vl", "mock"]
+_WAKE_DIRECT_WAIT_SEC = 2.0
 
 
 class WakeFailed(RuntimeError):
@@ -141,6 +147,18 @@ def _safe_name(s: str) -> str:
 
 def _run_id() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+
+def _new_capture_dir(root: Path, case_id: str) -> Path:
+    attempt_time = _run_id()
+    case_suffix = f"_{_safe_name(case_id)}"
+    directory = root / f"{attempt_time}{case_suffix}"
+    try:
+        directory.mkdir(parents=True)
+    except FileExistsError:
+        # A same-second retry must start with an empty capture directory.
+        return Path(mkdtemp(prefix=f"{attempt_time}_", suffix=case_suffix, dir=root))
+    return directory
 
 
 def _device_posix(path: str) -> str:
@@ -224,11 +242,10 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
 
     lat = payload.get("latency") or {}
     if lat:
-        latency_heading = (
-            "## 文字指令时延（接口返回后读取 S50 时间 → 目标动作开始）"
-            if lat.get("start_event") == "text_broadcast_return"
-            else "## 端到端时延（播放结束后读取 S50 时间 → 目标动作开始）"
-        )
+        latency_heading = {
+            "text_broadcast_start": "## 文字指令时延（调用接口前读取 S50 时间 → 目标动作开始）",
+            "text_broadcast_return": "## 文字指令时延（接口返回后读取 S50 时间 → 目标动作开始）",
+        }.get(lat.get("start_event"), "## 端到端时延（播放结束后读取 S50 时间 → 目标动作开始）")
         lines.extend(
             [
                 "",
@@ -251,6 +268,15 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
                 f"start=`{row.get('start_at') or '—'}` end=`{row.get('action_started_at') or '—'}` "
                 f"path=`{row.get('actual_path') or '—'}` action=`{row.get('action') or '—'}`"
             )
+            cloud = row.get("cloud")
+            if isinstance(cloud, dict):
+                lines.append(
+                    f"  - cloud: session=`{cloud.get('client_session_id') or cloud.get('session_status')}` "
+                    f"screenshot=`{cloud.get('screenshot_status')}` "
+                    f"request=`{cloud.get('request_status')}` reply=`{cloud.get('reply_status')}` "
+                    f"execution=`{cloud.get('execution_status')}`"
+                    + (f" reason=`{cloud['screenshot_reason']}`" if cloud.get("screenshot_reason") else "")
+                )
 
     mos = payload.get("mos") or {}
     if mos:
@@ -417,9 +443,12 @@ def _read_case_device_time(adb: AdbClient, case_id: str, phase: str, *, retry_ti
         raise AdbError(f"读取 S50 系统时间失败（{phase}）：{exc}") from exc
 
 
-def _prepare_wake_attempts(cfg: AppConfig, steps_dir: Path, cache: _WakeAudioCache | None) -> list[dict[str, Any]]:
+def _prepare_wake_attempts(
+    cfg: AppConfig, steps_dir: Path, cache: _WakeAudioCache | None, *, attempts: int = 2,
+    cloud_tts: CloudTtsLibrary | None = None,
+) -> list[dict[str, Any]]:
     recordings = []
-    for attempt in (1, 2):
+    for attempt in range(1, attempts + 1):
         try:
             recording = select_wake_audio(steps_dir / f"wake_{attempt}.wav")
         except WakeRecordingUnavailable:
@@ -428,11 +457,11 @@ def _prepare_wake_attempts(cfg: AppConfig, steps_dir: Path, cache: _WakeAudioCac
             "wav": recording["path"], "duration_sec": recording["duration_sec"], "backend": "recording",
             "source": "recording", "recording_name": recording["name"], "recording_id": recording["id"],
         })
-    if len(recordings) == 2:
+    if len(recordings) == attempts:
         return recordings
     if recordings:
         # A recording selected for the first attempt remains available in this case.
-        return recordings * 2
+        return recordings * attempts
 
     wake_wav = steps_dir / "wake.wav"
     fallback = cache.fallback if cache is not None else None
@@ -442,6 +471,11 @@ def _prepare_wake_attempts(cfg: AppConfig, steps_dir: Path, cache: _WakeAudioCac
         except FileNotFoundError:
             fallback = None
     if fallback is None:
+        if cloud_tts is not None:
+            cloud_tts.prepare(
+                "_wake_", [(0, cfg.run.wake_text)], backend=cfg.tts.backend, voice=cfg.tts.voice,
+                retry_after_failure=False,
+            )
         fallback = synthesize_with_library(
             str(cfg.run.wake_text), wake_wav,
             backend=cfg.tts.backend, voice=cfg.tts.voice, rate=cfg.tts.rate,
@@ -455,7 +489,7 @@ def _prepare_wake_attempts(cfg: AppConfig, steps_dir: Path, cache: _WakeAudioCac
     return [{
         "wav": str(wake_wav), "duration_sec": fallback.duration_sec or wav_duration_sec(wake_wav),
         "backend": fallback.backend, "source": "tts", "voice": fallback.voice,
-    }] * 2
+    }] * attempts
 
 
 def capture_one_case(
@@ -499,7 +533,7 @@ def _capture_one_case(
     judge_backend: JudgeBackend,
     wake_audio_cache: _WakeAudioCache | None,
 ) -> _DeviceCapture:
-    device_started_at = datetime.now(timezone.utc).isoformat()
+    device_started_at = beijing_iso()
     _prog_device(
         case,
         index=case_index,
@@ -518,15 +552,27 @@ def _capture_one_case(
     if not use_scrcpy and not adb.has_screenrecord():
         raise AdbError("设备无 screenrecord（可改 capture.backend: scrcpy）")
 
-    run_dir = cfg.capture.local_root() / f"{_run_id()}_{_safe_name(case.case_id)}"
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = _new_capture_dir(cfg.capture.local_root(), case.case_id)
     steps_dir = run_dir / "steps"
     steps_dir.mkdir(parents=True, exist_ok=True)
     text_mode = cfg.run.use_text_interface
     input_mode = "text" if text_mode else "voice"
     asr_enabled = cfg.asr.enabled and not text_mode
     wake_enabled = cfg.run.wake_enabled and not text_mode
-    wake_recordings = _prepare_wake_attempts(cfg, steps_dir, wake_audio_cache) if wake_enabled else []
+    wake_check_enabled = cfg.run.wake_check_enabled is not False
+    cloud_tts = task_tts_library(cfg.tts.library_dir) if not text_mode and cfg.tts.prefer_library and case.steps else None
+    if cloud_tts is not None:
+        _prog_device(
+            case, index=case_index, total=case_total, device_status="running",
+            device_label=f"同步本用例预合成语音（{case_index}/{case_total}）", status="running",
+        )
+        cloud_tts.prepare(
+            case.case_id, ((i, step.text) for i, step in enumerate(case.steps, 1)),
+            backend=cfg.tts.backend, voice=cfg.tts.voice,
+        )
+    wake_recordings = _prepare_wake_attempts(
+        cfg, steps_dir, wake_audio_cache, attempts=2 if wake_check_enabled else 1, cloud_tts=cloud_tts,
+    ) if wake_enabled else []
 
     case_payload = {
         "case_id": case.case_id,
@@ -667,7 +713,7 @@ def _capture_one_case(
 
     head = float(cfg.run.head_delay_sec)
     tail = float(cfg.run.tail_sec)
-    wake_wait = max(0.0, float(cfg.run.wake_wait_sec))
+    wake_wait = max(0.0, float(cfg.run.wake_wait_sec)) if wake_check_enabled else _WAKE_DIRECT_WAIT_SEC
     wake_dur_est = sum(recording["duration_sec"] + max(2.0, wake_wait) for recording in wake_recordings)
     # Allow time for ADB state reads, volume setup and text broadcasts.
     buffer_sec = 2.0 + (4.0 if text_mode else 2.0) * len(stimulus_steps)
@@ -737,7 +783,7 @@ def _capture_one_case(
         if observed < last_device_time:
             raise AdbError(f"设备系统时间回拨（{phase}），无法对齐指令与录屏")
         last_device_time = observed
-        return observed.isoformat(), round((observed - recording_reference).total_seconds(), 3)
+        return beijing_iso(observed), round((observed - recording_reference).total_seconds(), 3)
 
     try:
         for attempt in range(2 if use_scrcpy else 1):
@@ -779,7 +825,7 @@ def _capture_one_case(
             break
 
         last_device_time = recording_reference
-        timeline["record_started_at"] = recording_reference.isoformat()
+        timeline["record_started_at"] = beijing_iso(recording_reference)
         if recording_volume_settings:
             # scrcpy's output capture can move the media stream to an output
             # with its own volume index. Set the same baseline on that output.
@@ -797,13 +843,15 @@ def _capture_one_case(
                 precondition_path.write_text(
                     json.dumps(pre_info, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
+        wake_ready_at = None
         if wake_enabled:
             wake_dir = run_dir / "wake_check"
-            wake_dir.mkdir(parents=True, exist_ok=True)
+            if wake_check_enabled:
+                wake_dir.mkdir(parents=True, exist_ok=True)
             # At most 2 attempts: initial + one retry on model-declared failure.
             max_wake_attempts = len(wake_recordings)
             wake_ok = False
-            wake_judge_backend = "mock" if judge_backend == "mock" else "vl"
+            use_mock_wake_check = judge_backend == "mock" and cfg.run.wake_check_enabled is None
             for attempt, recording in enumerate(wake_recordings, 1):
                 _prog_device(
                     case,
@@ -817,13 +865,33 @@ def _capture_one_case(
                     status="running",
                 )
                 before = wake_dir / f"attempt{attempt}_before.png"
-                try:
-                    adb.screencap_png(before)
-                except AdbError as e:
-                    print(f"[echo-eval][warn] wake before screencap: {e}", flush=True)
+                if wake_check_enabled:
+                    try:
+                        adb.screencap_png(before)
+                    except AdbError as e:
+                        print(f"[echo-eval][warn] wake before screencap: {e}", flush=True)
                 wake_play_started, wake_offset = sample_device_time(f"第 {attempt} 次唤醒播放前")
                 play_audio_file(recording["wav"], ffmpeg_path=cfg.capture.ffmpeg_path)
+                if not wake_check_enabled:
+                    wake_ready_at = time.monotonic() + _WAKE_DIRECT_WAIT_SEC
                 wake_play_ended, wake_end_offset = sample_device_time(f"第 {attempt} 次唤醒播放后")
+                # Overwrite the wake timeline on a subsequent attempt.
+                wake_record = {
+                    **recording,
+                    "text": str(cfg.run.wake_text),
+                    "wait_sec": wake_wait,
+                    "play_started_at": wake_play_started,
+                    "play_ended_at": wake_play_ended,
+                    "play_offset_sec": wake_offset,
+                    "play_end_offset_sec": wake_end_offset,
+                    "attempt": attempt,
+                    "max_attempts": max_wake_attempts,
+                }
+                timeline["wake"] = wake_record
+                if not wake_check_enabled:
+                    wake_record.update(judged=False, status="unchecked", ok=None)
+                    print("[echo-eval] 已关闭模型确认唤醒，唤醒词播完两秒后继续。", flush=True)
+                    break
                 observe = max(1.5, min(wake_wait, 4.0)) if wake_wait > 0 else 2.0
                 after_paths: list[str] = []
                 # 2 frames in observe window
@@ -841,7 +909,7 @@ def _capture_one_case(
                 remain = max(0.0, wake_wait - observe)
                 if remain > 0:
                     time.sleep(remain)
-                if wake_judge_backend == "mock":
+                if use_mock_wake_check:
                     verdict = evaluate_wake_images_mock(
                         before, after_paths, wake_text=str(cfg.run.wake_text)
                     )
@@ -849,18 +917,8 @@ def _capture_one_case(
                     verdict = evaluate_wake_images(
                         before, after_paths, wake_text=str(cfg.run.wake_text)
                     )
-                # Overwrite previous wake record on retry.
-                timeline["wake"] = {
-                    "text": str(cfg.run.wake_text),
-                    "wait_sec": wake_wait,
-                    **recording,
-                    "play_started_at": wake_play_started,
-                    "play_ended_at": wake_play_ended,
-                    "play_offset_sec": wake_offset,
-                    "play_end_offset_sec": wake_end_offset,
+                wake_record.update({
                     "judged": True,
-                    "attempt": attempt,
-                    "max_attempts": max_wake_attempts,
                     "status": verdict.get("status") or ("ok" if verdict.get("ok") else "failed"),
                     "ok": bool(verdict.get("ok")),
                     "reason": verdict.get("reason") or "",
@@ -869,7 +927,7 @@ def _capture_one_case(
                     "before": str(before),
                     "after": after_paths,
                     "note": "唤醒判定；失败可再试 1 次；最终失败跳过本条语料",
-                }
+                })
                 print(
                     f"[echo-eval] wake attempt={attempt}/{max_wake_attempts} "
                     f"ok={verdict.get('ok')} reason={verdict.get('reason') or ''}",
@@ -884,7 +942,7 @@ def _capture_one_case(
                     f"[echo-eval] wake failed, retry once case={case.case_id}",
                     flush=True,
                 )
-            if not wake_ok:
+            if wake_check_enabled and not wake_ok:
                 raise WakeFailed(
                     str((timeline.get("wake") or {}).get("reason") or "唤醒失败")
                 )
@@ -902,6 +960,10 @@ def _capture_one_case(
             if item["observe_app_launch"]:
                 app_cleanup.begin_foreground_check(adb)
             app_cleanup.remember(item["app_package"])
+            if step_i == 1 and wake_ready_at is not None:
+                remaining = wake_ready_at - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
             action = "文字广播" if text_mode else "语音播放"
             started_at, start_offset = sample_device_time(f"第 {step_i} 条语料{action}前")
             if text_mode:
@@ -914,8 +976,10 @@ def _capture_one_case(
                 timing = {
                     "broadcast_started_at": started_at,
                     "broadcast_start_offset_sec": start_offset,
-                    "latency_started_at": ended_at,
-                    "latency_start_offset_sec": end_offset,
+                    "broadcast_returned_at": ended_at,
+                    "broadcast_return_offset_sec": end_offset,
+                    "latency_started_at": started_at,
+                    "latency_start_offset_sec": start_offset,
                 }
             else:
                 timing = {
@@ -1187,7 +1251,7 @@ def _capture_one_case(
                 step["mos_record"] = rec
                 continue
             try:
-                start = float(step.get("latency_start_offset_sec", step.get("play_end_offset_sec")) or 0.0)
+                start = float(_post_input_offset(step) or 0.0)
                 extract_wav_segment(
                     local_video,
                     mos_wav,
@@ -1276,7 +1340,7 @@ def _capture_one_case(
     timeline["return_home_after_pull"] = home_after_pull
     if cfg.run.mute_after_case:
         timeline["volume_reset_after_case"] = _reset_case_volume(adb, case.case_id)
-    timeline["device_finished_at"] = datetime.now(timezone.utc).isoformat()
+    timeline["device_finished_at"] = beijing_iso()
     (run_dir / "timeline.json").write_text(
         json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -1309,6 +1373,32 @@ def _capture_one_case(
         latency_summary=latency_summary,
         precondition_info=pre_info,
     )
+
+
+def _post_input_offset(step: dict[str, Any]) -> float | None:
+    return step.get("broadcast_return_offset_sec", step.get("latency_start_offset_sec", step.get("play_end_offset_sec")))
+
+
+def _judge_frame_anchors(timeline: dict[str, Any], fps: float, frame_count: int) -> tuple[int, ...]:
+    reference = None
+    try:
+        reference = datetime.fromisoformat(timeline["record_started_at"].replace("Z", "+00:00"))
+    except (KeyError, AttributeError, ValueError):
+        pass
+    anchors = set()
+    for step in timeline.get("steps", []):
+        offset = _post_input_offset(step)
+        action = (step.get("latency") or {}).get("action_started_at")
+        if reference is not None and isinstance(action, str):
+            try:
+                action_offset = (datetime.fromisoformat(action.replace("Z", "+00:00")) - reference).total_seconds()
+                if action_offset >= 0:
+                    offset = action_offset
+            except (TypeError, ValueError):
+                pass
+        if isinstance(offset, (int, float)) and math.isfinite(offset) and offset >= 0:
+            anchors.add(min(frame_count - 1, math.ceil(offset * fps)))
+    return tuple(sorted(anchors))
 
 
 def judge_one_capture(
@@ -1372,8 +1462,15 @@ def judge_one_capture(
                 for step in steps
             ],
         }
+        threshold = cfg.capture.judge_frame_change_threshold_pct
+        frame_filter = FrameFilterOptions(
+            threshold_pct=threshold,
+            protected_indices=_judge_frame_anchors(cap.timeline, cfg.capture.fps, len(frame_paths)),
+            ffmpeg_path=cfg.capture.ffmpeg_path,
+        ) if threshold > 0 and frame_paths else None
         evaluation = judge_images(
-            exceptions=expects, run_dir=cap.run_dir, backend=judge_backend, case_context=case_context
+            exceptions=expects, run_dir=cap.run_dir, backend=judge_backend, case_context=case_context,
+            frame_filter=frame_filter,
         )
         passed = evaluation.get("passed")
 
@@ -1759,7 +1856,7 @@ def run_excel(
     )
     summary = BatchSummary(
         excel=str(Path(excel_path).resolve()),
-        started_at=datetime.now(timezone.utc).isoformat(),
+        started_at=beijing_iso(),
     )
     total = len(cases)
     async_mode = bool(cfg.run.judge_async)
@@ -1954,7 +2051,7 @@ def run_excel(
             summary.results.append(results_by_index[idx])
         finish_batch()
 
-    summary.finished_at = datetime.now(timezone.utc).isoformat()
+    summary.finished_at = beijing_iso()
     out_dir = cfg.capture.local_root() / f"batch_{_run_id()}"
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_path = out_dir / "summary.json"

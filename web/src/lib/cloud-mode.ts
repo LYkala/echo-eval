@@ -6,5 +6,6 @@ export type RemoteRun = {
   targetAgentId?: string;
   agentId?: string;
   claimId?: string;
+  resumableRun?: boolean;
   command?: "pause" | "stop";
 };

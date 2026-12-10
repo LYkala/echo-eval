@@ -3,23 +3,30 @@ import fs from "fs";
 import path from "path";
 import { randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
-import { agentOfflineSince, selectReadyCloudAgent } from "./agent-state";
+import type { AgentEvent, AgentTaskSelection } from "./agent-task-types";
+import { hasActiveAgentTask } from "./agent-tasks";
+import { agentOfflineSince, getAgentState, selectReadyCloudAgent } from "./agent-state";
+import { beijingIsoTimestamp } from "./beijing-time";
 import { getCloudAgent } from "./cloud-agent-config";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
-import { resolveDownload } from "./datasets";
-import { getJobCaseStatus, getManualCaseVerdict, type ManualCaseVerdict } from "./job-case-status";
+import { getDataset, resolveDownload } from "./datasets";
+import { isEvaluationLabel, type EvaluationLabel } from "./evaluation-label";
+import { getJobCaseStatus, getManualCaseVerdict, hasJobCaseStarted, type ManualCaseVerdict } from "./job-case-status";
 import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
 import { pythonChildEnv } from "./python-env";
 import {
   materializeJobConfig,
+  readRunParamDefaults,
   sanitizeOverrides,
   type RunParamOverrides,
 } from "./run-params";
+import { needsWakeCheckControl } from "./run-wake-check";
 
 export { aggregateJobMetrics } from "./metrics-aggregate";
 
 export type JobStatus = "queued" | "running" | "passed" | "failed" | "error" | "cancelled";
 export type JobPauseState = "pausing" | "paused" | "resuming";
+export type JobRecoveryState = "waiting_agent" | "stop_pending";
 export type JobRerunMode = "case" | "non_success" | "pending" | "failed" | "error";
 
 /** Parallel metrics (ASR / latency / MOS) brief for list views. */
@@ -90,7 +97,9 @@ export type JobProgress = {
 };
 
 export type JobMeta = {
-  taskType?: "sec-control" | "dialogue-voice";
+  taskType?: "sec-control" | "dialogue-voice" | "agent-task";
+  evaluationLabel?: EvaluationLabel;
+  agentTask?: { task: string; selection?: AgentTaskSelection; events: AgentEvent[] };
   datasetSha256?: string;
   id: string;
   datasetId: string;
@@ -118,6 +127,7 @@ export type JobMeta = {
   progress?: JobProgress;
   pauseSupported?: boolean;
   pauseState?: JobPauseState;
+  recoveryState?: JobRecoveryState;
   /** Per-job overrides (not written to device.yaml). */
   params?: RunParamOverrides;
   /** Large media (mp4/frames/wav) removed; text results kept. */
@@ -127,6 +137,12 @@ export type JobMeta = {
 };
 
 const live = new Map<string, ChildProcess>();
+const runConfirmationTimeoutMs = 15_000;
+// The cloud scheduler allows one active remote job. A new process or socket
+// must receive a fresh confirmation before the job appears connected again.
+const runConfirmationStore = globalThis as typeof globalThis & {
+  echoEvalRunConfirmation?: { claimId: string; connectionId: string; at: number };
+};
 
 function pythonBin(): string {
   return process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3");
@@ -170,7 +186,7 @@ export function markProgressInterrupted(
   label = "已停止"
 ): JobProgress | undefined {
   if (!progress?.cases?.length) return progress;
-  const interruptedAt = new Date().toISOString();
+  const interruptedAt = beijingIsoTimestamp();
   const cases = progress.cases.map((c) => {
     const deviceBusy = ["pending", "running"].includes(c.device_status || "");
     const judgeBusy = ["pending", "queued", "running", ""].includes(c.judge_status || "");
@@ -199,12 +215,14 @@ export function markProgressInterrupted(
 function reconcileStaleRunningJob(job: JobMeta): void {
   if (job.remote) {
     if (job.status !== "running" || !job.remote.agentId || !job.remote.claimId) return;
+    if (job.remote.resumableRun) return;
     const since = agentOfflineSince(job.remote.agentId, job.startedAt || job.createdAt);
     if (since === null || Date.now() - since < 60_000) return;
     job.status = "cancelled";
     job.completed = false;
-    job.finishedAt = new Date().toISOString();
-    job.note = "现场 Agent 离线超过 60 秒，任务已停止，可选择用例重跑";
+    job.finishedAt = beijingIsoTimestamp();
+    job.note = job.taskType === "agent-task" ? "现场 Agent 离线超过 60 秒，任务已停止"
+      : "现场 Agent 离线超过 60 秒，任务已停止，可选择用例重跑";
     delete job.pauseState;
     job.progress = markProgressInterrupted(readProgress(job.id) || job.progress, job.note);
     if (job.progress) writeProgress(job.id, job.progress);
@@ -219,7 +237,7 @@ function reconcileStaleRunningJob(job: JobMeta): void {
   live.delete(job.id);
   fs.rmSync(pausePath(job.id), { force: true });
   job.status = "cancelled";
-  job.finishedAt = job.finishedAt || new Date().toISOString();
+  job.finishedAt = job.finishedAt || beijingIsoTimestamp();
   job.error = job.error || "进程已退出，任务状态已自动回收（可重新重跑）";
   job.progress = markProgressInterrupted(readProgress(job.id) || job.progress, "已停止（进程退出）");
   if (job.progress) writeProgress(job.id, job.progress);
@@ -281,7 +299,9 @@ export function writeJob(job: JobMeta): void {
   const dir = jobDir(job.id);
   ensureDir(dir);
   const target = path.join(dir, "job.json");
-  fs.writeFileSync(`${target}.tmp`, JSON.stringify(job, null, 2));
+  const snapshot = { ...job };
+  delete snapshot.recoveryState;
+  fs.writeFileSync(`${target}.tmp`, JSON.stringify(snapshot, null, 2));
   fs.renameSync(`${target}.tmp`, target);
   if (cloudMode()) notifyAgentGateway("job");
 }
@@ -641,8 +661,31 @@ function readStoredRunJob(id: string): JobMeta | null {
   return job.kind === "precondition_calibrate" ? null : job;
 }
 
+export function confirmResumableRun(
+  id: string, agentId: string, claimId: string, attempt: number, connectionId: string,
+): { command: NonNullable<RemoteRun["command"]> | null } | null {
+  const job = readStoredRunJob(id);
+  const remote = job?.remote;
+  if (job?.status !== "running" || !remote?.resumableRun || remote.agentId !== agentId ||
+      remote.claimId !== claimId || remote.attempt !== attempt) return null;
+
+  runConfirmationStore.echoEvalRunConfirmation = { claimId, connectionId, at: Date.now() };
+  return { command: remote.command ?? null };
+}
+
+function getRunRecoveryState(job: JobMeta): JobRecoveryState | undefined {
+  const remote = job.remote;
+  if (job.status !== "running" || !remote?.resumableRun || !remote.claimId || !remote.agentId) return;
+  if (remote.command === "stop") return "stop_pending";
+  const confirmation = runConfirmationStore.echoEvalRunConfirmation;
+  if (confirmation?.claimId !== remote.claimId || Date.now() - confirmation.at >= runConfirmationTimeoutMs ||
+      getAgentState(remote.agentId)?.connectionId !== confirmation.connectionId) return "waiting_agent";
+}
+
 function hydrateJob(job: JobMeta, includeMetrics: boolean): JobMeta {
   reconcileStaleRunningJob(job);
+  job.recoveryState = getRunRecoveryState(job);
+  if (job.taskType === "agent-task") return job;
   const progress = readProgress(job.id);
   if (progress) job.progress = progress;
   if (!job.remote && job.pauseSupported && ["queued", "running"].includes(job.status)) {
@@ -673,9 +716,9 @@ function hydrateJob(job: JobMeta, includeMetrics: boolean): JobMeta {
   return job;
 }
 
-export function readJob(id: string): JobMeta | null {
+export function readJob(id: string, { includeAgentTasks = false, includeMetrics = true } = {}): JobMeta | null {
   const job = readStoredRunJob(id);
-  return job ? hydrateJob(job, true) : null;
+  return job && (job.taskType !== "agent-task" || includeAgentTasks) ? hydrateJob(job, includeMetrics) : null;
 }
 
 export function setJobCaseVerdict(id: string, caseId: string, verdict: ManualCaseVerdict | null): boolean {
@@ -733,13 +776,15 @@ function* storedRunJobs(): Generator<JobMeta> {
   }
 }
 
-export function listJobs({ includeMetrics = true }: { includeMetrics?: boolean } = {}): JobMeta[] {
-  const out = Array.from(storedRunJobs(), (job) => hydrateJob(job, includeMetrics));
-  return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+export function listJobs({ includeMetrics = true, includeAgentTasks = false } = {}): JobMeta[] {
+  return Array.from(storedRunJobs())
+    .filter((job) => includeAgentTasks || job.taskType !== "agent-task")
+    .map((job) => hydrateJob(job, includeMetrics))
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
 export function agentHasActiveJob(agentId: string, includeQueued = false): boolean {
-  return listJobs({ includeMetrics: false }).some(({ status, remote }) =>
+  return listJobs({ includeMetrics: false, includeAgentTasks: true }).some(({ status, remote }) =>
     (status === "running" && (remote?.agentId === agentId || remote?.targetAgentId === agentId)) ||
     (includeQueued && status === "queued" && remote?.targetAgentId === agentId)
   );
@@ -767,26 +812,45 @@ function summarizeJobVerdicts(job: JobMeta) {
 }
 
 export function listJobSummaries() {
-  return listJobs({ includeMetrics: false }).map((job) => ({
-    id: job.id,
-    datasetName: job.datasetName,
-    backend: job.backend,
-    status: job.status,
-    completed: job.completed,
-    startedAt: job.startedAt,
-    finishedAt: job.finishedAt,
-    pauseState: job.pauseState,
-    demo: job.demo,
-    ...summarizeJobVerdicts(job),
-    mediaPurged: job.mediaPurged,
-    mediaBytesFreed: job.mediaBytesFreed,
-  }));
+  const datasetLabels = new Map<string, EvaluationLabel | undefined>();
+  return listJobs({ includeMetrics: false }).map((job) => {
+    let evaluationLabel = job.evaluationLabel;
+    if (!isEvaluationLabel(evaluationLabel)) {
+      if (job.datasetId && !datasetLabels.has(job.datasetId)) {
+        let label: unknown;
+        try {
+          label = getDataset(job.datasetId)?.label;
+        } catch {
+          // The saved task type is still available if dataset metadata is unreadable.
+        }
+        datasetLabels.set(job.datasetId, isEvaluationLabel(label) ? label : undefined);
+      }
+      evaluationLabel = datasetLabels.get(job.datasetId) ?? (job.taskType === "dialogue-voice" ? "dialogue-voice" : "sec-control");
+    }
+    return {
+      id: job.id,
+      datasetName: job.datasetName,
+      evaluationLabel,
+      backend: job.backend,
+      status: job.status,
+      completed: job.completed,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      pauseState: job.pauseState,
+      recoveryState: job.recoveryState,
+      demo: job.demo,
+      ...summarizeJobVerdicts(job),
+      mediaPurged: job.mediaPurged,
+      mediaBytesFreed: job.mediaBytesFreed,
+    };
+  });
 }
 
 export type JobSummary = ReturnType<typeof listJobSummaries>[number];
 
-function findActiveRunJob(): JobMeta | null {
+function findActiveRunJob(includeAgentTasks: boolean): JobMeta | null {
   for (const job of storedRunJobs()) {
+    if (!includeAgentTasks && job.taskType === "agent-task") continue;
     reconcileStaleRunningJob(job);
     if (job.status === "queued" || job.status === "running") return job;
   }
@@ -794,12 +858,12 @@ function findActiveRunJob(): JobMeta | null {
 }
 
 export function hasActiveRunJob(): boolean {
-  return findActiveRunJob() !== null;
+  return findActiveRunJob(true) !== null;
 }
 
 export function readActiveRunJob(id?: string): JobMeta | null {
-  const job = id ? readStoredRunJob(id) : findActiveRunJob();
-  if (!job || (job.status !== "queued" && job.status !== "running")) return null;
+  const job = id ? readStoredRunJob(id) : findActiveRunJob(false);
+  if (!job || job.taskType === "agent-task" || (job.status !== "queued" && job.status !== "running")) return null;
   const current = hydrateJob(job, true);
   return current.status === "queued" || current.status === "running" ? current : null;
 }
@@ -808,6 +872,21 @@ function newJobId(): string {
   const d = new Date();
   const stamp = d.toISOString().replace(/[:.]/g, "-");
   return `job_${stamp}${cloudMode() ? `-${randomUUID().slice(0, 8)}` : ""}`;
+}
+
+export function queueCloudAgentTask(task: string, agentId?: string, selection?: AgentTaskSelection): JobMeta {
+  const targetAgentId = selectReadyCloudAgent(agentId, { agentTask: true, agentTaskCoverage: Boolean(selection) });
+  const job: JobMeta = {
+    id: newJobId(), taskType: "agent-task", agentTask: { task, selection, events: [] },
+    datasetId: "", datasetName: "任务式评测", caseId: null, backend: "vl",
+    status: "queued", createdAt: beijingIsoTimestamp(), results: [],
+    remote: { attempt: 1, targetAgentId }, note: "已加入队列，等待指定现场 Agent 领取",
+  };
+  writeJob(job);
+  console.info("[cloud-job] queued", {
+    at: job.createdAt, jobId: job.id, agentId: targetAgentId, attempt: 1, taskType: job.taskType,
+  });
+  return job;
 }
 
 /** Bump when demo fixture set changes so local caches re-seed. */
@@ -964,7 +1043,9 @@ export function createAndStartJob(opts: {
   if (opts.forceDemo || process.env.ECHO_EVAL_DEMO === "1") {
     return ensureDemoJob();
   }
-  const targetAgentId = cloudMode() ? selectReadyCloudAgent(opts.agentId) : undefined;
+  if (!cloudMode() && hasActiveAgentTask()) {
+    throw new Error("任务式评测正在使用 S50，请先停止后再开测");
+  }
 
   // Lazy import to avoid circular init with calibrate-jobs.
   // eslint-disable-next-line @typescript-eslint/no-require-imports -- break jobs↔calibrate-jobs cycle
@@ -977,6 +1058,12 @@ export function createAndStartJob(opts: {
   }
 
   const { meta: ds, absolutePath: datasetPath } = resolveDownload(opts.datasetId);
+  const taskType = ds.kind || "sec-control";
+  const backend = opts.backend || "auto";
+  const params = sanitizeOverrides(opts.params);
+  const targetAgentId = cloudMode()
+    ? selectReadyCloudAgent(opts.agentId, { wakeCheckControl: needsWakeCheckControl({ taskType, backend, params }) })
+    : undefined;
 
   if (ds.kind === "dialogue-voice" && !targetAgentId) throw Error("主对话云端任务需要 Windows Agent");
   const id = newJobId();
@@ -985,20 +1072,23 @@ export function createAndStartJob(opts: {
   const datasetSourcePath = path.join(dir, `dataset${path.extname(datasetPath).toLowerCase()}`);
   fs.copyFileSync(datasetPath, datasetSourcePath);
   const logPath = path.join(dir, "run.log");
-  const params = sanitizeOverrides(opts.params);
   if (ds.kind === "dialogue-voice") params.dialogue_adb_wake ??= true;
+  else if (targetAgentId) {
+    params.judge_frame_change_threshold_pct ??= readRunParamDefaults().judge_frame_change_threshold_pct;
+  }
 
   const job: JobMeta = {
     id,
     datasetId: ds.id,
-    taskType: ds.kind || "sec-control",
+    taskType,
+    evaluationLabel: isEvaluationLabel(ds.label) ? ds.label : undefined,
     datasetSha256: ds.sha256,
     datasetName: ds.name,
     datasetSourcePath,
     caseId: opts.caseId || null,
-    backend: opts.backend || "auto",
+    backend,
     status: "queued",
-    createdAt: new Date().toISOString(),
+    createdAt: beijingIsoTimestamp(),
     logPath,
     results: [],
     params,
@@ -1030,7 +1120,7 @@ export function createAndStartJob(opts: {
   }
 
   job.status = "running";
-  job.startedAt = new Date().toISOString();
+  job.startedAt = beijingIsoTimestamp();
   writeJob(job);
 
   const progressPath = path.join(dir, "progress.json");
@@ -1063,7 +1153,7 @@ export function createAndStartJob(opts: {
     }
     if (latest.pid !== child.pid) return;
     fs.rmSync(pausePath(id), { force: true });
-    latest.finishedAt = new Date().toISOString();
+    latest.finishedAt = beijingIsoTimestamp();
     latest.progress = readProgress(id);
 
     // Parse summary from log or newest batch summary
@@ -1129,13 +1219,18 @@ export function createAndStartJob(opts: {
 
 function rerunTargetAgent(job: JobMeta): string {
   const target = job.remote?.targetAgentId;
-  if (target) {
-    if (getCloudAgent(target)?.enabled) return target;
+  if (target && !getCloudAgent(target)?.enabled) {
     throw new Error(`原任务指定的现场 Agent（${target}）已停用或删除，请恢复该设备后再重跑`);
   }
   const previous = job.remote?.agentId;
-  if (previous && getCloudAgent(previous)?.enabled) return previous;
-  return selectReadyCloudAgent();
+  const agentId = target ?? (previous && getCloudAgent(previous)?.enabled ? previous : undefined);
+  const wakeCheckControl = needsWakeCheckControl(job);
+  if (!agentId) return selectReadyCloudAgent(undefined, { wakeCheckControl });
+  const state = wakeCheckControl ? getAgentState(agentId) : null;
+  if (state && state.wakeCheckControl !== true) {
+    throw new Error("原任务的现场 Agent 不支持所选唤醒确认方式，请更新 Agent");
+  }
+  return agentId;
 }
 
 /**
@@ -1146,6 +1241,9 @@ export function rerunJobOverwrite(
   jobId: string,
   { mode, caseId }: { mode: JobRerunMode; caseId?: string }
 ): JobMeta {
+  if (!cloudMode() && hasActiveAgentTask()) {
+    throw new Error("任务式评测正在使用 S50，请先停止后再重跑");
+  }
   if (!cloudMode() && hasActiveRunJob()) {
     throw new Error("已有测试任务在运行，请先停止");
   }
@@ -1166,6 +1264,8 @@ export function rerunJobOverwrite(
 
   const results = [...(job.results || [])];
   const previousProgress = readProgress(job.id) || job.progress;
+  const resultById = new Map(results.map((row) => [row.case_id, row]));
+  const progressById = new Map((previousProgress?.cases ?? []).map((row) => [row.case_id, row]));
   const originalCaseId = job.caseId;
   const datasetPath = resolveJobDataset(job);
   let caseIds: string[] = [];
@@ -1193,15 +1293,13 @@ export function rerunJobOverwrite(
     }
     const originalIds: string[] = JSON.parse(scope.stdout.trim().split(/\r?\n/).at(-1) ?? "[]");
     if (!originalIds.length) throw new Error("原评测集没有可执行的用例");
-    const resultById = new Map(results.map((row) => [row.case_id, row]));
-    const progressById = new Map((previousProgress?.cases ?? []).map((row) => [row.case_id, row]));
     caseIds = originalIds.filter((id) => {
       const result = resultById.get(id);
       const progress = progressById.get(id);
-      const status = getJobCaseStatus(result, progress, job.status, getManualCaseVerdict(job, id));
       if (mode === "pending") {
-        return status === "pending" && !progress?.started_at && !progress?.run_dir && !result?.started_at && !result?.run_dir;
+        return !hasJobCaseStarted(result, progress) && getJobCaseStatus(result, progress, job.status) === "pending";
       }
+      const status = getJobCaseStatus(result, progress, job.status, getManualCaseVerdict(job, id));
       return mode === "non_success" ? status !== "passed" : status === mode;
     });
     if (!caseIds.length) {
@@ -1221,18 +1319,40 @@ export function rerunJobOverwrite(
   if (datasetPath !== datasetSourcePath) fs.copyFileSync(datasetPath, datasetSourcePath);
   const logPath = job.logPath || path.join(dir, "run.log");
   const rerunIds = new Set(caseIds);
+  const queuedAt = beijingIsoTimestamp();
+  const pendingProgress = mergeProgressForRerun(previousProgress, {
+    total: caseIds.length,
+    done: 0,
+    device_done: 0,
+    judge_done: 0,
+    current_index: 0,
+    current_case_id: "",
+    current_name: "",
+    phase: "queued",
+    phase_label: targetAgentId ? "等待指定现场 Agent 领取" : "排队中（覆盖重跑）",
+    device_phase_label: "设备：等待开始",
+    judge_phase_label: "评判：等待",
+    updated_at: queuedAt,
+    cases: caseIds.map((id, index) => ({
+      index: index + 1,
+      case_id: id,
+      name: progressById.get(id)?.name ?? resultById.get(id)?.name ?? id,
+      status: "pending",
+      phase: "pending",
+      phase_label: "等待设备执行",
+      device_status: "pending",
+      device_label: "等待",
+      judge_status: "pending",
+      judge_label: "等待",
+      path_labels: progressById.get(id)?.path_labels ?? resultById.get(id)?.path_labels ?? [],
+    })),
+  }, caseIds);
   if (job.manualVerdicts) {
     for (const id of rerunIds) delete job.manualVerdicts[id];
   }
   if (targetAgentId) {
-    if (previousProgress) {
-      job.progress = { ...previousProgress, phase: "queued", phase_label: "等待指定现场 Agent 领取",
-        cases: previousProgress.cases.map((row) => rerunIds.has(row.case_id)
-          ? { index: row.index, case_id: row.case_id, name: row.name, path_labels: row.path_labels,
-              status: "pending", device_status: "pending", judge_status: "pending" }
-          : row) };
-      writeProgress(job.id, job.progress);
-    }
+    job.progress = pendingProgress;
+    if (pendingProgress) writeProgress(job.id, pendingProgress);
     recountJob(job, results.filter((row) => !rerunIds.has(row.case_id)));
     job.remote = { attempt: (job.remote?.attempt ?? 0) + 1, caseIds, targetAgentId };
     job.status = "queued";
@@ -1254,17 +1374,19 @@ export function rerunJobOverwrite(
   fs.rmSync(pausePath(job.id), { force: true });
   const selectionPath = path.join(dir, "rerun.case-ids.json");
   fs.writeFileSync(selectionPath, JSON.stringify(caseIds), "utf-8");
+  const remainingResults = results.filter((row) => !rerunIds.has(row.case_id));
 
-  // Keep full history on disk; do not narrow job.caseId to the rerun subset.
+  // Keep the full case scope and clear old evidence for selected cases before starting.
   job.status = "running";
   job.completed = false;
   job.pauseSupported = true;
-  job.startedAt = new Date().toISOString();
+  job.startedAt = queuedAt;
   job.finishedAt = undefined;
   job.error = undefined;
   job.datasetSourcePath = datasetSourcePath;
-  job.results = results;
-  job.progress = previousProgress;
+  recountJob(job, remainingResults);
+  job.progress = pendingProgress;
+  if (pendingProgress) writeProgress(job.id, pendingProgress);
   writeJob(job);
 
   fs.appendFileSync(
@@ -1317,21 +1439,8 @@ export function rerunJobOverwrite(
     }
     if (latest.pid !== child.pid) return;
     fs.rmSync(pausePath(job.id), { force: true });
-    latest.finishedAt = new Date().toISOString();
+    latest.finishedAt = beijingIsoTimestamp();
     latest.caseId = originalCaseId;
-
-    const incomingProgress = readProgress(job.id);
-    const mergedProgress = mergeProgressForRerun(
-      previousProgress,
-      incomingProgress,
-      caseIds
-    );
-    if (mergedProgress) {
-      writeProgress(job.id, mergedProgress);
-      latest.progress = mergedProgress;
-    } else {
-      latest.progress = incomingProgress;
-    }
 
     let newRows: JobCaseResult[] = [];
     let fatalReason: string | undefined;
@@ -1351,9 +1460,25 @@ export function rerunJobOverwrite(
       latest.error = String(e);
     }
 
-    // Always start from the pre-rerun full result list, then overwrite only
-    // the rerun case ids (summary may contain only the subset).
-    const byId = new Map(results.map((r) => [r.case_id, r]));
+    const interrupted = code !== 0 && !newRows.length;
+    const interruptionReason = fatalReason
+      ? `重跑中断，${fatalReason}`
+      : `重跑中断（退出码 ${code ?? "未知"}）。详情见任务日志。`;
+    let incomingProgress = readProgress(job.id) || pendingProgress;
+    if (interrupted && latest.status !== "cancelled" && incomingProgress?.phase === "queued") {
+      incomingProgress = {
+        ...incomingProgress,
+        phase: "error",
+        phase_label: "重跑中断",
+        cases: incomingProgress.cases.map((row) => rerunIds.has(row.case_id) && row.status === "pending"
+          ? { ...row, status: "error", device_status: "error", judge_status: "skipped", error: interruptionReason }
+          : row),
+      };
+    }
+    latest.progress = mergeProgressForRerun(previousProgress, incomingProgress, caseIds);
+    if (latest.progress) writeProgress(job.id, latest.progress);
+
+    const byId = new Map(remainingResults.map((r) => [r.case_id, r]));
     for (const r of latest.results || []) {
       if (r?.case_id && !byId.has(r.case_id)) byId.set(r.case_id, r);
     }
@@ -1394,12 +1519,9 @@ export function rerunJobOverwrite(
       return;
     }
 
-    const interrupted = code !== 0 && !newRows.length;
     latest.status = interrupted ? "error" : statusFromResults(latest, code);
     if (!latest.error && interrupted) {
-      latest.error = fatalReason
-        ? `重跑中断，${fatalReason}`
-        : `重跑中断（退出码 ${code ?? "未知"}）。详情见任务日志。`;
+      latest.error = interruptionReason;
     } else if (!latest.error && code === 2) {
       const rerunErrors = newRows.filter((row) => row.passed === null).length;
       latest.error = `本次重跑已完成，${rerunErrors} 条用例执行出错。可筛选「错误」查看详情。`;
@@ -1537,7 +1659,7 @@ export function purgeJobMedia(id: string): PurgeMediaResult {
   }
 
   job.mediaPurged = true;
-  job.mediaPurgedAt = new Date().toISOString();
+  job.mediaPurgedAt = beijingIsoTimestamp();
   job.mediaBytesFreed = (job.mediaBytesFreed || 0) + bytesFreed;
   writeJob(job);
   return { jobId: id, ok: true, bytesFreed, pathsRemoved, job };
@@ -1572,21 +1694,22 @@ export function formatBytes(n: number): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export function cancelJob(id: string): JobMeta | null {
-  const job = readJob(id);
+export function cancelJob(id: string, options?: { includeAgentTasks?: boolean }): JobMeta | null {
+  const job = readJob(id, options);
   if (!job) return null;
   if (job.demo || !["queued", "running"].includes(job.status)) return job;
   if (job.remote) {
     const alreadyStopping = job.remote.command === "stop";
     if (job.status === "queued") {
       job.status = "cancelled";
-      job.finishedAt = new Date().toISOString();
+      job.finishedAt = beijingIsoTimestamp();
       delete job.note;
     } else {
       job.remote.command = "stop";
       job.note = "已请求停止，等待现场执行端确认";
     }
     delete job.pauseState;
+    job.recoveryState = getRunRecoveryState(job);
     writeJob(job);
     if (!alreadyStopping) {
       const event = job.status === "cancelled" ? "queued job cancelled" : "stop requested";
@@ -1604,7 +1727,7 @@ export function cancelJob(id: string): JobMeta | null {
   const harvested = harvestJobResults(job);
   if (harvested.length) recountJob(job, harvested);
   job.status = "cancelled";
-  job.finishedAt = new Date().toISOString();
+  job.finishedAt = beijingIsoTimestamp();
   job.progress = markProgressInterrupted(job.progress);
   if (job.progress) writeProgress(id, job.progress);
   writeJob(job);
@@ -1641,10 +1764,13 @@ export function setJobPaused(id: string, paused: boolean): JobMeta | null {
 export function getCaseDetail(jobId: string, caseId: string, job = readJob(jobId)) {
   if (!job) return null;
   let row = job.results.find((r) => r.case_id === caseId);
+  const progress = job.progress?.cases?.find((c) => c.case_id === caseId);
   let runDir = (row?.run_dir || "").trim();
   if (!runDir || !fs.existsSync(runDir)) {
-    const fromProgress = job.progress?.cases?.find((c) => c.case_id === caseId)?.run_dir;
-    runDir = (fromProgress || (job.remote ? "" : findCaseRunDir(caseId, job.startedAt || job.createdAt))).trim();
+    const recorded = (progress?.run_dir || "").trim();
+    if (recorded && fs.existsSync(recorded)) runDir = recorded;
+    else if (job.remote || progress?.path_labels !== undefined || row?.path_labels !== undefined) return null;
+    else runDir = findCaseRunDir(caseId, job.startedAt || job.createdAt);
   }
   if (!runDir || !fs.existsSync(runDir)) return null;
   if (!row) {
@@ -1654,7 +1780,7 @@ export function getCaseDetail(jobId: string, caseId: string, job = readJob(jobId
       passed: null,
       run_dir: runDir,
     };
-  } else if (!row.run_dir) {
+  } else if (row.run_dir !== runDir) {
     row = { ...row, run_dir: runDir };
   }
   const readJson = (name: string) => {

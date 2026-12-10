@@ -18,6 +18,9 @@ export type CloudAgentDevice = Omit<CloudAgentRegistration, "authorizationChange
   online: boolean;
   deviceOk: boolean | null;
   envCheckSupported: boolean;
+  agentTask?: boolean;
+  agentTaskCoverage?: boolean;
+  wakeCheckControl?: boolean;
   s50Ip: string | null;
   lastSeenAt: string | null;
   detail: string;

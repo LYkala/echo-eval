@@ -1,19 +1,21 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, Camera, ClipboardCheck, FileText, ListChecks, Target } from "lucide-react";
+import { formatBeijingLog } from "@/lib/beijing-time";
 import { getCaseDetail, readJob } from "@/lib/jobs";
-import { loadJobPathLabels } from "@/lib/job-case-metadata";
+import { loadJobPathLabels, loadJobUtterancePathLabels } from "@/lib/job-case-metadata";
 import { getJobCaseStatus, getManualCaseVerdict } from "@/lib/job-case-status";
 import { caseListHref, parseCaseListQuery, type CaseListQuery } from "@/lib/run-case-list-query";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { CaseExecutionError, CaseExecutionTimes, CasePathLabels } from "@/components/case-execution-details";
+import { CaseExecutionError, CaseExecutionTimes, CasePathBadge, CasePathLabels } from "@/components/case-execution-details";
 import { CaseMedia } from "@/components/case-media";
 import { CloudVoiceCaseResults } from "@/components/cloud-voice-results";
 import { VoiceCaseRefresh } from "@/components/voice-case-refresh";
 import { CaseMetricsPanels } from "@/components/case-metrics";
 import { CaseVerdictControl } from "@/components/case-verdict-control";
 import { PageHeading } from "@/components/page-heading";
+import { RunAutoRefresh } from "@/components/run-task-controls";
 
 export const dynamic = "force-dynamic";
 
@@ -42,31 +44,37 @@ export default async function CaseDetailPage({
   const automaticStatus = getJobCaseStatus(detail.result, progress, detail.job.status);
   const manualVerdict = getManualCaseVerdict(detail.job, detail.result.case_id);
   const status = manualVerdict ?? automaticStatus;
-  const canMark = !detail.job.demo && !["queued", "running"].includes(detail.job.status);
+  const active = detail.job.status === "queued" || detail.job.status === "running";
+  const canMark = !detail.job.demo && !active;
   const pathLabels = progress?.path_labels ?? detail.result.path_labels
     ?? (await loadJobPathLabels(detail.job)).get(detail.result.case_id);
 
   const storedCase = detail.caseJson as {
     steps?: { text: string; wait_sec: number }[];
+    rounds?: { utterances: string[]; category?: string | null }[];
     input_mode?: string;
     expected?: string;
     exceptions?: string[];
   } | null;
   const steps = storedCase?.steps || [];
   const textMode = storedCase?.input_mode === "text";
+  const utterancePaths = textMode
+    ? await loadJobUtterancePathLabels(detail.job, detail.result.case_id, steps.map((step) => step.text), storedCase?.rounds)
+    : [];
   const expected = storedCase?.expected || storedCase?.exceptions?.join("\n");
-  const parsed =
-    (
-      detail.evaluation as {
-        result_parsed?: { expectation?: string; result?: string; reason?: string }[];
-        mode?: string;
-      } | null
-    )?.result_parsed || [];
-  const mode = (detail.evaluation as { mode?: string } | null)?.mode;
+  const evaluation = detail.evaluation as {
+    result_parsed?: { expectation?: string; result?: string; reason?: string }[];
+    mode?: string;
+    backend?: string;
+    images?: string[];
+  } | null;
+  const parsed = evaluation?.result_parsed || [];
+  const mode = evaluation?.mode;
   const badgeLabel = mode === "adb_system_settings" ? "ADB" : mode === "adb_and_gui" ? "ADB / GUI" : "GUI";
 
   return (
     <div className="animate-rise space-y-6">
+      <RunAutoRefresh enabled={active && !detail.job.demo} />
       <PageHeading
         icon={ClipboardCheck}
         title={detail.result.case_id}
@@ -113,7 +121,8 @@ export default async function CaseDetailPage({
               已清理录屏、截帧和步骤音频。评判文字结果仍可查看。
             </p>
           ) : (
-            <CaseMedia audios={detail.audios} frames={detail.frames} video={detail.video} />
+            <CaseMedia audios={detail.audios} frames={detail.frames} video={detail.video}
+              modelFrames={evaluation?.backend === "vl" && Array.isArray(evaluation.images) ? evaluation.images : undefined} />
           )}
         </CardContent>
       </Card>
@@ -127,6 +136,12 @@ export default async function CaseDetailPage({
                 {steps.map((s, i) => (
                   <li key={i} className="flex flex-wrap items-baseline gap-x-2 gap-y-1 px-3 py-2.5">
                     <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{i + 1}. {s.text}</span>
+                    {textMode ? (
+                      <div className="shrink-0" title="评测集标注的路径">
+                        <span className="sr-only">语料分类 </span>
+                        {utterancePaths[i] ? <CasePathBadge label={utterancePaths[i]} /> : <span className="text-xs text-muted-foreground">未标注</span>}
+                      </div>
+                    ) : null}
                     <span className="shrink-0 text-xs text-muted-foreground">等待 {s.wait_sec}s</span>
                   </li>
                 ))}
@@ -183,7 +198,7 @@ export default async function CaseDetailPage({
             <summary className="cursor-pointer px-5 py-4 text-base font-semibold text-foreground marker:text-primary">
               <span className="ml-2 inline-flex items-center gap-2"><FileText className="size-4 text-primary" aria-hidden="true" />运行报告</span>
             </summary>
-            <pre className="mx-5 mb-5 whitespace-pre-wrap rounded-lg border bg-muted/40 p-4 text-sm leading-relaxed [overflow-wrap:anywhere]">{detail.report}</pre>
+            <pre className="mx-5 mb-5 whitespace-pre-wrap rounded-lg border bg-muted/40 p-4 text-sm leading-relaxed [overflow-wrap:anywhere]">{formatBeijingLog(detail.report)}</pre>
           </details>
         </Card>
       ) : null}

@@ -6,9 +6,10 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
+
+from echo_eval.time_display import beijing_iso
 
 _lock = threading.Lock()
 _FileResult = TypeVar("_FileResult")
@@ -34,7 +35,7 @@ def _path() -> Path | None:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return beijing_iso()
 
 
 def _read(path: Path) -> dict[str, Any]:
