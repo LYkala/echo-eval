@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { MetricsChips } from "@/components/case-metrics";
 import { PageHeading } from "@/components/page-heading";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
+import { beijingIsoTimestamp, formatBeijingLog, formatBeijingTime } from "@/lib/beijing-time";
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import type { JobPauseState } from "@/lib/jobs";
 import { cn } from "@/lib/utils";
@@ -33,20 +34,8 @@ type Dataset = {
   builtin?: boolean;
 };
 
-/** Display upload time in Asia/Shanghai for distinguishing same-named datasets. */
 function formatUploadAt(iso?: string): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "—";
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(d);
+  return formatBeijingTime(iso, { seconds: false });
 }
 
 function formatSize(n: number): string {
@@ -230,13 +219,13 @@ const PARAM_FALLBACK: RunParams = {
   asr_interval_sec: 0.3,
   asr_early_stop: false,
   latency_enabled: true,
-  latency_window_sec: 12,
+  latency_window_sec: 8,
   mos_enabled: false,
   mos_window_sec: 5,
   mos_input_device: "",
   wake_enabled: true,
   skip_launch_ads: false,
-  mute_after_case: false,
+  mute_after_case: true,
   use_text_interface: false,
   wake_text: "小翼管家",
   wake_wait_sec: 3,
@@ -345,9 +334,9 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
   const datasetFileInput = useRef<HTMLInputElement>(null);
 
   const pushLog = useCallback((line: string) => {
-    const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    const full = `[${stamp}] ${line}`;
-    console.log(`[echo-eval][ui] ${line}`);
+    const stamp = beijingIsoTimestamp();
+    const full = `[${stamp}] ${formatBeijingLog(line)}`;
+    console.log(`[echo-eval][ui] ${full}`);
     setLogs((prev) => [...prev.slice(-80), full]);
   }, []);
 
@@ -885,7 +874,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         demoMode: requiredFail.length > 0,
         items,
         serial,
-        checkedAt: new Date().toISOString(),
+        checkedAt: beijingIsoTimestamp(),
       };
       setEnv(result);
       setEnvProgress(result.ok ? "全部完成：环境就绪" : "全部完成：环境未就绪（可用演示任务）");
@@ -901,7 +890,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
         demoMode: true,
         items,
         serial,
-        checkedAt: new Date().toISOString(),
+        checkedAt: beijingIsoTimestamp(),
         error: message,
       });
     } finally {
@@ -1762,12 +1751,12 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                     <div className="text-lg font-semibold">{calJob.skipped ?? "—"}</div>
                   </div>
                 </div>
-                {calJob.error ? <p className="text-sm text-rose-700">{calJob.error}</p> : null}
+                {calJob.error ? <p className="text-sm text-rose-700">{formatBeijingLog(calJob.error)}</p> : null}
                 <ul className="max-h-40 space-y-1 overflow-y-auto text-xs">
                   {(calJob.steps || []).slice(-40).map((s, i) => (
                     <li key={`${s.case_id}-${i}`} className="truncate">
                       <span className="font-medium uppercase">{s.status}</span> {s.case_id} · {s.step_text}
-                      {s.error ? ` · ${s.error}` : ""}
+                      {s.error ? ` · ${formatBeijingLog(s.error)}` : ""}
                     </li>
                   ))}
                 </ul>
@@ -1776,7 +1765,7 @@ export function ConsoleClient({ section }: { section: ConsoleSection }) {
                   <pre
                     className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-sidebar p-3 text-xs leading-5 text-sidebar-foreground [overflow-wrap:anywhere]"
                   >
-                    {calJob.logTail || "（等待日志…）"}
+                    {calJob.logTail ? formatBeijingLog(calJob.logTail) : "（等待日志…）"}
                   </pre>
                 </div>
               </div>

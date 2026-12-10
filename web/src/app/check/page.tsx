@@ -6,6 +6,7 @@ import { Activity, ArrowLeft, CircleCheck, CircleX, Play, Server, Terminal } fro
 import { PageHeading } from "@/components/page-heading";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { beijingIsoTimestamp, formatBeijingLog, formatBeijingTime } from "@/lib/beijing-time";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -112,7 +113,7 @@ export default async function CheckPage({
     : [];
 
   const ping = {
-    time: new Date().toISOString(),
+    time: beijingIsoTimestamp(),
     cwd: process.cwd(),
     root: repoRoot(),
     platform: process.platform,
@@ -158,7 +159,7 @@ export default async function CheckPage({
                     </div>
                     <Badge variant={r.ok ? "pass" : "fail"}>{r.ok ? "通过" : "失败"}</Badge>
                   </div>
-                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{r.detail}</p>
+                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{formatBeijingLog(r.detail)}</p>
                 </li>
               ))}
             </ul>
@@ -180,7 +181,7 @@ export default async function CheckPage({
               <Server className="size-4 text-primary" aria-hidden="true" />服务端状态
             </h2>
             <dl className="divide-y px-4 text-sm sm:px-5 [&>div]:grid [&>div]:grid-cols-[6rem_minmax(0,1fr)] [&>div]:gap-2 [&>div]:py-2.5 [&_dt]:text-muted-foreground [&_dd]:[overflow-wrap:anywhere]">
-              <div><dt>服务时间（UTC）</dt><dd><time dateTime={ping.time}>{ping.time}</time></dd></div>
+              <div><dt>服务时间（北京时间）</dt><dd><time dateTime={ping.time}>{formatBeijingTime(ping.time, { milliseconds: true })}</time></dd></div>
               <div><dt>运行平台</dt><dd className="font-mono text-xs">{ping.platform} · Node.js {ping.node}</dd></div>
               <div><dt>项目目录</dt><dd className="font-mono text-xs">{ping.root}</dd></div>
               <div><dt>工作目录</dt><dd className="font-mono text-xs">{ping.cwd}</dd></div>

@@ -34,6 +34,15 @@ def test_device_system_time_rejects_output_without_subseconds(monkeypatch):
         adb.device_system_time()
 
 
+def test_read_secperf_falls_back_to_system_log(monkeypatch):
+    adb = AdbClient("test-device", adb_path="adb")
+    run = Mock(side_effect=[AdbError("run-as unavailable"), CompletedProcess([], 0, b"epochMs=12", b"")])
+    monkeypatch.setattr(adb, "run", run)
+
+    assert adb.read_secperf_log() == "epochMs=12"
+    run.assert_called_with(["-s", "test-device", "exec-out", "cat", "/data/asr/secperf.log"], timeout=15, text=False)
+
+
 def test_send_text_passes_utterance_as_one_remote_argument(monkeypatch):
     adb = AdbClient("test-device", adb_path="adb")
     shell = Mock(return_value=CompletedProcess([], 0, "Broadcast completed: result=0", ""))

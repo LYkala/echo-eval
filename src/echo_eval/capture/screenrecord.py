@@ -19,6 +19,7 @@ from echo_eval.capture.scrcpy_record import (
 from echo_eval.config import AppConfig, REPO_ROOT
 from echo_eval.device.adb import AdbClient, AdbError
 from echo_eval.stimulus.audio import AudioPlayError, play_audio_file
+from echo_eval.time_display import beijing_iso
 
 
 @dataclass
@@ -105,7 +106,7 @@ def record_session(
         "capture_backend": "scrcpy" if use_scrcpy else "screenrecord",
     }
 
-    started = datetime.now(timezone.utc).isoformat()
+    started = beijing_iso()
     timeline["record_started_at"] = started
     t0 = time.time()
 
@@ -181,7 +182,7 @@ def record_session(
         raise
 
     elapsed = time.time() - t0
-    finished = datetime.now(timezone.utc).isoformat()
+    finished = beijing_iso()
 
     if use_scrcpy:
         if not local_video.is_file():

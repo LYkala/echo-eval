@@ -1,6 +1,8 @@
+import { beijingIsoTimestamp } from "./beijing-time";
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import fs from "fs";
 import path from "path";
+import { hasActiveAgentTask } from "./agent-tasks";
 import { resolveDownload } from "./datasets";
 import { getJobCaseStatus, getManualCaseVerdict, type ManualCaseVerdict } from "./job-case-status";
 import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
@@ -15,7 +17,7 @@ export { aggregateJobMetrics } from "./metrics-aggregate";
 
 export type JobStatus = "queued" | "running" | "passed" | "failed" | "error" | "cancelled";
 export type JobPauseState = "pausing" | "paused" | "resuming";
-export type JobRerunMode = "case" | "non_success" | "failed" | "error";
+export type JobRerunMode = "case" | "non_success" | "failed" | "error" | "pending";
 
 /** Parallel metrics (ASR / latency / MOS) brief for list views. */
 export type CaseMetricsBrief = {
@@ -161,7 +163,7 @@ export function markProgressInterrupted(
   label = "已停止"
 ): JobProgress | undefined {
   if (!progress?.cases?.length) return progress;
-  const interruptedAt = new Date().toISOString();
+  const interruptedAt = beijingIsoTimestamp();
   const cases = progress.cases.map((c) => {
     const deviceBusy = ["pending", "running"].includes(c.device_status || "");
     const judgeBusy = ["pending", "queued", "running", ""].includes(c.judge_status || "");
@@ -196,7 +198,7 @@ function reconcileStaleRunningJob(job: JobMeta): void {
   live.delete(job.id);
   fs.rmSync(pausePath(job.id), { force: true });
   job.status = "cancelled";
-  job.finishedAt = job.finishedAt || new Date().toISOString();
+  job.finishedAt = job.finishedAt || beijingIsoTimestamp();
   job.error = job.error || "进程已退出，任务状态已自动回收（可重新重跑）";
   job.progress = markProgressInterrupted(readProgress(job.id) || job.progress, "已停止（进程退出）");
   if (job.progress) writeProgress(job.id, job.progress);
@@ -700,7 +702,7 @@ function* storedRunJobs(): Generator<JobMeta> {
 
 export function listJobs({ includeMetrics = true }: { includeMetrics?: boolean } = {}): JobMeta[] {
   const out = Array.from(storedRunJobs(), (job) => hydrateJob(job, includeMetrics));
-  return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return out.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
 function summarizeJobVerdicts(job: JobMeta) {
@@ -922,6 +924,10 @@ export function createAndStartJob(opts: {
     return ensureDemoJob();
   }
 
+  if (hasActiveAgentTask()) {
+    throw new Error("探索式评测正在使用 S50，请先停止后再开测");
+  }
+
   // Lazy import to avoid circular init with calibrate-jobs.
   // eslint-disable-next-line @typescript-eslint/no-require-imports -- break jobs↔calibrate-jobs cycle
   const { hasActiveCalibrateJob } = require("./calibrate-jobs") as typeof import("./calibrate-jobs");
@@ -950,7 +956,7 @@ export function createAndStartJob(opts: {
     caseId: opts.caseId || null,
     backend: opts.backend || "auto",
     status: "queued",
-    createdAt: new Date().toISOString(),
+    createdAt: beijingIsoTimestamp(),
     logPath,
     results: [],
     params,
@@ -977,7 +983,7 @@ export function createAndStartJob(opts: {
   }
 
   job.status = "running";
-  job.startedAt = new Date().toISOString();
+  job.startedAt = beijingIsoTimestamp();
   writeJob(job);
 
   const progressPath = path.join(dir, "progress.json");
@@ -1010,7 +1016,7 @@ export function createAndStartJob(opts: {
     }
     if (latest.pid !== child.pid) return;
     fs.rmSync(pausePath(id), { force: true });
-    latest.finishedAt = new Date().toISOString();
+    latest.finishedAt = beijingIsoTimestamp();
     latest.progress = readProgress(id);
 
     // Parse summary from log or newest batch summary
@@ -1082,6 +1088,9 @@ export function rerunJobOverwrite(
   jobId: string,
   { mode, caseId }: { mode: JobRerunMode; caseId?: string }
 ): JobMeta {
+  if (hasActiveAgentTask()) {
+    throw new Error("探索式评测正在使用 S50，请先停止后再重跑");
+  }
   if (hasActiveRunJob()) {
     throw new Error("已有测试任务在运行，请先停止");
   }
@@ -1127,7 +1136,8 @@ export function rerunJobOverwrite(
     const originalIds: string[] = JSON.parse(scope.stdout.trim().split(/\r?\n/).at(-1) ?? "[]");
     if (!originalIds.length) throw new Error("原评测集没有可执行的用例");
     caseIds = originalIds.filter((id) => {
-      const status = getJobCaseStatus(resultById.get(id), progressById.get(id), job.status, getManualCaseVerdict(job, id));
+      const verdict = mode === "pending" ? undefined : getManualCaseVerdict(job, id);
+      const status = getJobCaseStatus(resultById.get(id), progressById.get(id), job.status, verdict);
       return mode === "non_success" ? status !== "passed" : status === mode;
     });
     if (!caseIds.length) {
@@ -1135,6 +1145,7 @@ export function rerunJobOverwrite(
         non_success: "任务范围内的用例已全部成功",
         failed: "任务范围内没有失败用例",
         error: "任务范围内没有错误用例",
+        pending: "任务范围内没有未执行用例",
       };
       throw new Error(messages[mode]);
     }
@@ -1154,7 +1165,7 @@ export function rerunJobOverwrite(
   const selectionPath = path.join(dir, "rerun.case-ids.json");
   fs.writeFileSync(selectionPath, JSON.stringify(caseIds), "utf-8");
   const rerunIds = new Set(caseIds);
-  const startedAt = new Date().toISOString();
+  const startedAt = beijingIsoTimestamp();
   const pendingProgress = mergeProgressForRerun(previousProgress, {
     total: caseIds.length,
     done: 0,
@@ -1253,7 +1264,7 @@ export function rerunJobOverwrite(
     }
     if (latest.pid !== child.pid) return;
     fs.rmSync(pausePath(job.id), { force: true });
-    latest.finishedAt = new Date().toISOString();
+    latest.finishedAt = beijingIsoTimestamp();
     latest.caseId = originalCaseId;
 
     let newRows: JobCaseResult[] = [];
@@ -1475,7 +1486,7 @@ export function purgeJobMedia(id: string): PurgeMediaResult {
   }
 
   job.mediaPurged = true;
-  job.mediaPurgedAt = new Date().toISOString();
+  job.mediaPurgedAt = beijingIsoTimestamp();
   job.mediaBytesFreed = (job.mediaBytesFreed || 0) + bytesFreed;
   writeJob(job);
   return { jobId: id, ok: true, bytesFreed, pathsRemoved, job };
@@ -1524,7 +1535,7 @@ export function cancelJob(id: string): JobMeta | null {
   const harvested = harvestJobResults(job);
   if (harvested.length) recountJob(job, harvested);
   job.status = "cancelled";
-  job.finishedAt = new Date().toISOString();
+  job.finishedAt = beijingIsoTimestamp();
   job.progress = markProgressInterrupted(job.progress);
   if (job.progress) writeProgress(id, job.progress);
   writeJob(job);

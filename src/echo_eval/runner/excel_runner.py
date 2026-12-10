@@ -43,6 +43,7 @@ from echo_eval.device.app_cleanup import CaseAppCleanup
 from echo_eval.device.launch_ads import LAUNCH_AD_WINDOW_SEC, launch_app_name, skip_launch_ad
 from echo_eval.device.secperf import summarize_secperf
 from echo_eval.device.system_controls import read_system_snapshot, set_media_volume, set_system_volume
+from echo_eval.time_display import beijing_iso
 from echo_eval.judge.asr import judge_asr_utterance
 from echo_eval.judge.frame_selection import FrameFilterOptions
 from echo_eval.judge.mos import judge_mos_utterance
@@ -259,6 +260,15 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
                 f"start=`{row.get('start_at') or '—'}` end=`{row.get('action_started_at') or '—'}` "
                 f"path=`{row.get('actual_path') or '—'}` action=`{row.get('action') or '—'}`"
             )
+            cloud = row.get("cloud")
+            if isinstance(cloud, dict):
+                lines.append(
+                    f"  - cloud: session=`{cloud.get('client_session_id') or cloud.get('session_status')}` "
+                    f"screenshot=`{cloud.get('screenshot_status')}` "
+                    f"request=`{cloud.get('request_status')}` reply=`{cloud.get('reply_status')}` "
+                    f"execution=`{cloud.get('execution_status')}`"
+                    + (f" reason=`{cloud['screenshot_reason']}`" if cloud.get("screenshot_reason") else "")
+                )
 
     mos = payload.get("mos") or {}
     if mos:
@@ -440,7 +450,7 @@ def _capture_one_case(
     precondition_cache: PreconditionCache | None,
     judge_backend: JudgeBackend,
 ) -> _DeviceCapture:
-    device_started_at = datetime.now(timezone.utc).isoformat()
+    device_started_at = beijing_iso()
     _prog_device(
         case,
         index=case_index,
@@ -679,7 +689,7 @@ def _capture_one_case(
         if observed < last_device_time:
             raise AdbError("设备系统时间回拨，无法对齐指令与录屏")
         last_device_time = observed
-        return observed.isoformat(), round((observed - recording_reference).total_seconds(), 3)
+        return beijing_iso(observed), round((observed - recording_reference).total_seconds(), 3)
 
     try:
         for attempt in range(2 if use_scrcpy else 1):
@@ -720,7 +730,7 @@ def _capture_one_case(
             break
 
         last_device_time = recording_reference
-        timeline["record_started_at"] = recording_reference.isoformat()
+        timeline["record_started_at"] = beijing_iso(recording_reference)
         if recording_volume_settings:
             # scrcpy's output capture can move the media stream to an output
             # with its own volume index. Set the same baseline on that output.
@@ -1221,7 +1231,7 @@ def _capture_one_case(
     timeline["return_home_after_pull"] = home_after_pull
     if cfg.run.mute_after_case:
         timeline["volume_reset_after_case"] = _reset_case_volume(adb, case.case_id)
-    timeline["device_finished_at"] = datetime.now(timezone.utc).isoformat()
+    timeline["device_finished_at"] = beijing_iso()
     (run_dir / "timeline.json").write_text(
         json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -1737,7 +1747,7 @@ def run_excel(
     )
     summary = BatchSummary(
         excel=str(Path(excel_path).resolve()),
-        started_at=datetime.now(timezone.utc).isoformat(),
+        started_at=beijing_iso(),
     )
     total = len(cases)
     async_mode = bool(cfg.run.judge_async)
@@ -1929,7 +1939,7 @@ def run_excel(
             summary.results.append(results_by_index[idx])
         finish_batch()
 
-    summary.finished_at = datetime.now(timezone.utc).isoformat()
+    summary.finished_at = beijing_iso()
     out_dir = cfg.capture.local_root() / f"batch_{_run_id()}"
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_path = out_dir / "summary.json"

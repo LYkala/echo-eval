@@ -54,7 +54,7 @@ def test_device_settings_feed_new_job_defaults_and_keep_base_yaml(tmp_path, monk
     initial = device_settings.public_device_settings()
     assert initial["has_overrides"] is False
     assert initial["values"]["adb"]["host"] == "10.0.0.2"
-    assert initial["values"]["run"]["mute_after_case"] is False
+    assert initial["values"]["run"]["mute_after_case"] is True
     changed = device_settings.save_device_settings({
         "adb": {"host": "10.0.0.3", "serial": None},
         "run": {"step_wait_sec": 6, "mute_after_case": True},

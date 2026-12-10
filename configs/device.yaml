@@ -58,7 +58,7 @@ run:
   return_home_after_case: true
   return_home_wait_sec: 2
   # 每条用例取证完成后，将系统和媒体音量设为 0
-  mute_after_case: false
+  mute_after_case: true
   # 设备串行执行；抽帧+VL 后台并行（不挡下一条）
   judge_async: true
   judge_parallel: 3
@@ -83,7 +83,7 @@ asr:
 # 端到端时延（P2）：播放或文字下发结束 → SecPerf 目标动作开始
 latency:
   enabled: true
-  window_sec: 12.0
+  window_sec: 8.0
   # 图像分析辅助参数
   fps: 10
   bottom_band_ratio: 0.22

@@ -7,6 +7,7 @@ import { formatExecutionTime } from "@/components/case-execution-details";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { RunStatusBadge } from "@/components/run-task-controls";
+import { parseBeijingTimestamp } from "@/lib/beijing-time";
 import type { JobPathLatency } from "@/lib/job-path-latency";
 import type { JobPathSuccess } from "@/lib/job-path-success";
 import type { JobSummary } from "@/lib/jobs";
@@ -21,7 +22,7 @@ const successRateFormat = new Intl.NumberFormat("zh-CN", { style: "percent", max
 const successRateMethod = "通过用例数 ÷（通过 + 失败 + 错误用例数）";
 const utteranceSuccessMethod = "已获得逐句评判或已记录执行错误的语料中，通过语料的比例。人工标注优先。";
 const pathSuccessMethod = `按语料分类统计。${utteranceSuccessMethod}`;
-const pathLatencyMethod = "按数据集中的语料分类汇总。每句时延为终点减起点，仅统计有有效时延的语料。";
+const pathLatencyMethod = "按 S50 实测执行路径汇总。每句时延为终点减起点，仅统计有实测路径及起止时间的语料。";
 
 type PathLatencyState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathLatency> };
 type PathSuccessState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathSuccess> };
@@ -34,7 +35,7 @@ function formatMediaGb(bytes: number) {
 
 function formatElapsedTime(startedAt?: string, finishedAt?: string) {
   if (!startedAt || !finishedAt) return null;
-  const seconds = Math.floor((Date.parse(finishedAt) - Date.parse(startedAt)) / 1000);
+  const seconds = Math.floor((parseBeijingTimestamp(finishedAt) - parseBeijingTimestamp(startedAt)) / 1000);
   if (!Number.isFinite(seconds) || seconds < 0) return null;
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor(seconds / 60) % 60;
@@ -376,7 +377,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
                           </dd>
                         </div>
                         <div className="flex flex-wrap items-baseline justify-between gap-x-2" title={pathLatencyMethod}>
-                          <dt className="text-xs text-muted-foreground">平均时延 <span className="sr-only">{pathLatencyMethod}</span></dt>
+                          <dt className="text-xs text-muted-foreground">实测平均时延 <span className="sr-only">{pathLatencyMethod}</span></dt>
                           <dd className="flex flex-wrap items-baseline gap-x-1.5 font-semibold">
                             {latency?.meanMs != null ? `${(latency.meanMs / 1000).toFixed(3)} 秒` : pathLatency.status === "loading" ? "…" : "—"}
                             {latency?.count ? <span className="text-[11px] font-normal text-muted-foreground">{latency.count} 句</span> : null}

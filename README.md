@@ -1,6 +1,6 @@
 # Echo Eval · S50 秒控测试平台
 
-Echo Eval 在 Windows 笔记本上运行，通过无线 ADB 连接 S50，批量评测语音助手的「可见即可说」功能。平台从 Excel 或 CSV 读取用例，执行预置条件，通过语音外放或 ADB 文字接口下发指令，再对录屏抽帧、评判执行结果并保留证据。
+Echo Eval 在 Windows 笔记本上运行，通过无线 ADB 连接 S50，评测语音助手的「可见即可说」功能。批量测试读取 Excel 或 CSV 用例，通过语音外放或 ADB 文字接口下发指令，再从录屏抽帧判定结果。探索式评测从 S50 首页、设置页或指定 App 出发，由模型根据截图发现可见操作、生成语料并逐步验证。
 
 ## 快速启动
 
@@ -18,7 +18,7 @@ python -m venv .venv
 
 1. 让笔记本和 S50 接入同一局域网，在 S50 开启并授权无线 ADB。在「系统配置 → 设备与评测 → S50 设备连接」填写设备 IP 和端口。需要指定 ADB、FFmpeg 或 scrcpy 的路径时，在相应配置项填写可执行文件路径。
 2. 在「系统配置 → 模型配置」为 `vl_eval` 填写支持图片输入的模型 ID、OpenAI 兼容接口的基础地址和 API Key。「开始测试」默认勾选「开启模型评判秒控结果」。取消勾选后，有截图且预期结果非空即判 GUI 通过。
-3. 打开「环境检查」确认 S50 可连接，录屏工具和本次使用的模型可用。
+3. 需要检查环境时，打开「环境检查」并点击「开始检查」，确认 S50、录屏工具和模型可用。
 
 设备配置默认读取 `configs/device.yaml`，再应用网页保存在 `artifacts/web/device-config.json` 中的设置。命令行可通过 `--config` 指定设备配置文件。模型配置可使用 `configs/model.yaml`，网页保存到 `artifacts/web/model-config.json`。环境变量 `VL_EVAL_CONFIG` 可指定优先使用的模型配置文件。初次配置可参考 [设备模板](configs/device.yaml.example) 和 [模型模板](configs/model.yaml.example)。
 
@@ -42,7 +42,7 @@ python -m venv .venv
 | --- | --- |
 | GUI 成功率 | 开启模型评判后，提交录屏抽帧、预置条件、逐轮语料和预期结果给视觉模型。音量、亮度和静音优先根据截图判断，截图证据不足时参考该轮执行前后的 ADB 读数。 |
 | ASR 准确率 | 语音外放模式下，从界面识别字幕中提取 S50 的识别结果，与文本语料比较。 |
-| 时延 | 语音播完或 ADB 广播返回后立即读取 S50 系统时间作为起点。终点取 SecPerf 中目标动作的开始时间，逐句记录实测快慢路径。 |
+| 时延 | 语音模式在笔记本播完语料后立即读取 S50 系统时间，文字模式在调用接口前读取。终点取 SecPerf 中目标动作的开始时间，逐句记录实测快慢路径。 |
 | MOS | 「TTS MOS」默认关闭，可按本次测试勾选。开启后从 scrcpy 录屏音轨或笔记本麦克风提取设备回复，估算语音流畅度。无有效语音时显示 N/A。 |
 
 上传的数据集和任务日志分别保存在 `artifacts/web/datasets/` 和 `artifacts/web/jobs/`。用例产物默认位于 `artifacts/` 下的各用例目录，包含 `capture.mp4`、`frames/`、`timeline.json`、`evaluation.json` 和 `report.md`。各指标的产物随对应评判项生成。

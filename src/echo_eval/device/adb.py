@@ -154,11 +154,19 @@ class AdbClient:
 
     def read_secperf_log(self) -> str:
         package = SEC_CONTROL_TEST_RECEIVER.split("/", 1)[0]
-        result = self.run(
-            ["-s", self.serial, "exec-out", "run-as", package, "cat", "files/secperf/secperf.log"],
-            timeout=15,
-            text=False,
-        )
+        try:
+            result = self.run(
+                ["-s", self.serial, "exec-out", "run-as", package, "cat", "files/secperf/secperf.log"],
+                timeout=15,
+                text=False,
+            )
+        except AdbError as app_error:
+            try:
+                result = self.run(
+                    ["-s", self.serial, "exec-out", "cat", "/data/asr/secperf.log"], timeout=15, text=False,
+                )
+            except AdbError as system_error:
+                raise AdbError(f"读取 SecPerf 失败：{app_error}\n备用日志路径：{system_error}") from system_error
         return result.stdout.decode("utf-8-sig", errors="replace")
 
     def device_system_time(self) -> datetime:

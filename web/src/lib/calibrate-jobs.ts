@@ -1,6 +1,8 @@
+import { beijingIsoTimestamp } from "./beijing-time";
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import fs from "fs";
 import path from "path";
+import { hasActiveAgentTask } from "./agent-tasks";
 import { getDataset } from "./datasets";
 import { hasActiveRunJob } from "./jobs";
 import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
@@ -141,7 +143,7 @@ export function listCalibrateJobs(): CalibrateJobMeta[] {
     const j = readCalibrateJob(id);
     if (j) out.push(j);
   }
-  return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return out.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
 export function hasActiveCalibrateJob(): boolean {
@@ -165,6 +167,9 @@ export function createAndStartCalibrateJob(opts: {
   force?: boolean;
   params?: RunParamOverrides;
 }): CalibrateJobMeta {
+  if (hasActiveAgentTask()) {
+    throw new Error("探索式评测正在使用 S50，请先停止后再校准");
+  }
   if (hasActiveRunJob()) {
     throw new Error("有测试任务正在运行，请先停止后再校准（设备互斥）");
   }
@@ -198,7 +203,7 @@ export function createAndStartCalibrateJob(opts: {
     retryFailed,
     force,
     status: "queued",
-    createdAt: new Date().toISOString(),
+    createdAt: beijingIsoTimestamp(),
     logPath,
     steps: [],
     params,
@@ -224,7 +229,7 @@ export function createAndStartCalibrateJob(opts: {
   else args.push("--retry-failed");
 
   job.status = "running";
-  job.startedAt = new Date().toISOString();
+  job.startedAt = beijingIsoTimestamp();
   writeJob(job);
 
   const logFd = fs.openSync(logPath, "a");
@@ -252,7 +257,7 @@ export function createAndStartCalibrateJob(opts: {
       /* ignore */
     }
     const latest = readCalibrateJob(id) || job;
-    latest.finishedAt = new Date().toISOString();
+    latest.finishedAt = beijingIsoTimestamp();
     if (latest.status === "cancelled") {
       writeJob(latest);
       return;
@@ -283,7 +288,7 @@ export function cancelCalibrateJob(id: string): CalibrateJobMeta | null {
     }
   }
   job.status = "cancelled";
-  job.finishedAt = new Date().toISOString();
+  job.finishedAt = beijingIsoTimestamp();
   writeJob(job);
   live.delete(id);
   return job;

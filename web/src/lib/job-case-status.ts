@@ -16,10 +16,12 @@ export function getJobCaseStatus(
 ): JobCaseStatus {
   if (manualVerdict) return manualVerdict;
   const status = progress?.status;
+  const started = progress?.started_at || progress?.finished_at || progress?.run_dir ||
+    result?.started_at || result?.finished_at || result?.run_dir || status === "running";
   if (status === "skipped" || progress?.device_status === "skipped") return "skipped";
   if (status === "passed" || status === "failed" || status === "error") return status;
   if (status === "cancelled") {
-    return progress?.started_at || progress?.run_dir || result?.run_dir ? "cancelled" : "pending";
+    return started ? "cancelled" : "pending";
   }
 
   const active = jobStatus === "queued" || jobStatus === "running";
@@ -29,7 +31,6 @@ export function getJobCaseStatus(
   if (result?.passed === false) return "failed";
   if (result?.error) return "error";
 
-  const started = progress?.started_at || progress?.run_dir || result?.run_dir || status === "running";
   if (started && jobStatus === "cancelled") return "cancelled";
   if (started && jobStatus === "error") return "error";
   return status === "running" ? "running" : "pending";

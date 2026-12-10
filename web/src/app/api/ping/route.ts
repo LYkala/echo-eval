@@ -1,3 +1,4 @@
+import { beijingIsoTimestamp } from "@/lib/beijing-time";
 import { NextResponse } from "next/server";
 import { repoRoot } from "@/lib/paths";
 import fs from "fs";
@@ -18,7 +19,7 @@ export async function GET() {
     process.env.CURSOR_CLOUD_AGENT === "1";
   const payload = {
     ok: true,
-    time: new Date().toISOString(),
+    time: beijingIsoTimestamp(),
     cwd: process.cwd(),
     repoRoot: root,
     hostname: os.hostname(),

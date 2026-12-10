@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { ArrowUpRight, AudioLines, BookOpen, ChartNoAxesCombined, CircleHelp, Database, List, Mic, Play, Plug, Terminal } from "lucide-react";
+import { ArrowUpRight, AudioLines, BookOpen, ChartNoAxesCombined, CircleHelp, Database, List, ListTodo, Mic, Play, Plug, Terminal } from "lucide-react";
 import { PageHeading } from "@/components/page-heading";
 import { Button } from "@/components/ui/button";
 
@@ -10,9 +10,10 @@ export const metadata: Metadata = { title: "使用指南 · 秒控测试平台" 
 const sections = {
   setup: { label: "启动与联机", icon: Plug },
   dataset: { label: "数据集与预置", icon: Database },
-  input: { label: "语音与文字模式", icon: AudioLines },
-  run: { label: "开测与任务控制", icon: Play },
-  results: { label: "结果与指标", icon: ChartNoAxesCombined },
+  input: { label: "语音与文字输入", icon: AudioLines },
+  run: { label: "运行批量测试", icon: Play },
+  exploration: { label: "探索式评测", icon: ListTodo },
+  results: { label: "批量结果与指标", icon: ChartNoAxesCombined },
   troubleshooting: { label: "常见问题", icon: CircleHelp },
 } as const;
 
@@ -45,10 +46,10 @@ export default function GuidePage() {
       <PageHeading
         icon={BookOpen}
         title="使用指南"
-        description="连接 S50，选择输入方式，执行评测并回看证据。"
+        description="用数据集批量测试已知用例，或让模型根据 S50 截图发现并验证可见操作。"
         actions={(
           <>
-            <Button asChild variant="outline"><Link href="/env"><Plug className="size-4" aria-hidden="true" />环境检查</Link></Button>
+            <Button asChild variant="outline"><Link href="/agent-task"><ListTodo className="size-4" aria-hidden="true" />探索式评测</Link></Button>
             <Button asChild><Link href="/run"><Play className="size-4" aria-hidden="true" />开始测试</Link></Button>
           </>
         )}
@@ -74,26 +75,28 @@ export default function GuidePage() {
               <li className="space-y-1 pb-4 pl-1.5">
                 <h3 className="font-semibold">启动 Windows 控制台</h3>
                 <p>在项目根目录双击 <code>start.cmd</code>，或在终端运行 <code>.\start.cmd</code>。启动后访问 <code>http://127.0.0.1:59371</code>。</p>
-                <p className="text-muted-foreground">脚本优先使用项目的 <code>.venv</code>，缺少前端依赖时执行 <code>npm ci</code>。再次运行会重启同一项目的旧服务，建议在测试结束后重启。</p>
-                <p className="text-muted-foreground">首次在电脑上使用时，准备 Node.js、Python、ADB 和 FFmpeg。带声录屏使用 scrcpy，读取 Excel 需要 Python 的 <code>openpyxl</code>。</p>
+                <p className="text-muted-foreground">首次使用需准备 Node.js、Python、ADB 和 FFmpeg。读取 Excel 需要 <code>openpyxl</code>，设备内录声使用 scrcpy。再次运行脚本会重启同一项目正在运行的服务。</p>
               </li>
               <li className="space-y-1 py-4 pl-1.5">
                 <h3 className="font-semibold">连接 S50</h3>
                 <p>让电脑和 S50 接入同一局域网，在 S50 开启无线 ADB，并在弹出授权提示时允许调试。</p>
-                <p>在「系统配置 → 设备与评测 → S50 设备连接」填写设备 IP 和 ADB 端口。填写设备序列号时会优先使用它。保存后到「环境检查」点击「开始检查」，确认设备连接、FFmpeg 和所选录屏工具可用。</p>
-                <p><PageLink href="/system-config">打开系统配置</PageLink></p>
+                <p>在「系统配置 → 设备与评测 → S50 设备连接」填写设备 IP 和 ADB 端口。填写设备序列号时会优先使用它。需要验证联机和依赖时，到「环境检查」点击「开始检查」。</p>
+                <div className="flex flex-wrap gap-x-4 gap-y-1">
+                  <PageLink href="/system-config">打开系统配置</PageLink>
+                  <PageLink href="/env">打开环境检查</PageLink>
+                </div>
               </li>
               <li className="space-y-1 pt-4 pl-1.5">
-                <h3 className="font-semibold">配置大模型判分</h3>
-                <p>在「系统配置 → 模型配置」选中 <code>vl_eval</code>，填写支持图片输入的模型 ID、OpenAI 兼容 API 基础地址，以及该地址对应的 API Key，点击保存。「开始测试」默认勾选「开启模型评判秒控结果」。</p>
+                <h3 className="font-semibold">配置视觉模型</h3>
+                <p>在「系统配置 → 模型配置」选中 <code>vl_eval</code>，填写支持图片输入的模型 ID、API 基础地址和对应密钥。探索式评测和批量测试的模型评判都使用这项配置。</p>
               </li>
             </ol>
           </GuideSection>
 
           <GuideSection id="dataset">
             <div className="space-y-3">
-              <p>在「数据集」上传 Excel 或 CSV，并选用本次评测集。重点检查用例 ID、文本语料和预期结果。同一用例 ID 的多行按顺序执行，每行填写对应语料和预期。</p>
-              <p>预置条件写每步的具体命令。可由 ADB 直接执行的预置会按规则处理。对需要界面回放的预置，在「预置校准」先点「查看覆盖情况」，按提示补做校准。启用覆盖检查时，预置未就绪的用例会被跳过。</p>
+              <p>在「数据集」上传 Excel 或 CSV，并选用本次评测集。同一用例 ID 的多行按顺序执行，每行填写对应的文本语料、预期结果和用例分类。</p>
+              <p>预置条件每行填写一条具体命令。音量、亮度、静音、回桌面等系统预置可由 ADB 执行。对需要记录界面操作的预置，在「预置校准」点击「查看覆盖情况」，按提示补做校准。启用预置覆盖检查时，未就绪的用例可能被跳过。</p>
               <div className="flex flex-wrap gap-x-4 gap-y-1">
                 <PageLink href="/datasets">打开数据集</PageLink>
                 <PageLink href="/datasets/calibrate">查看预置校准</PageLink>
@@ -107,7 +110,7 @@ export default function GuidePage() {
                 <h3 className="flex items-center gap-2 text-base font-semibold"><Mic className="size-4 text-primary" aria-hidden="true" />语音外放</h3>
                 <p>验证从笔记本播报、S50 收音与语音识别到设备操控的完整流程。开测时关闭「使用 S50 文字接口（ADB）」。</p>
                 <ul className="list-disc space-y-2 pl-4">
-                  <li>把笔记本扬声器朝向 S50 麦克风。开启用例前唤醒时，先上传真实唤醒录音。</li>
+                  <li>把笔记本扬声器朝向 S50 麦克风。启用用例前唤醒时，先上传真实录音，运行时每次随机选用一条。</li>
                   <li>语音库有可用音色后即可开测。在「预合成语音」可批量生成正式语料，也可补齐缺失的 WAV。</li>
                   <li>保持「运行时优先用语音库」开启时，优先复用同一音色的 WAV，缺失条目在该用例录屏前合成。</li>
                 </ul>
@@ -121,7 +124,7 @@ export default function GuidePage() {
                 <p>在「开始测试」勾选「使用 S50 文字接口（ADB）」。适合 S50 收音暂不可用，或单独验证文本到设备操控的场景。</p>
                 <ul className="list-disc space-y-2 pl-4">
                   <li>每轮通过 S50 的 ADB 广播接口提交一条语料，跳过唤醒、TTS 合成、外放及 ASR。</li>
-                  <li>录屏、抽帧和 GUI 判分照常执行，可按需开启文字指令时延和设备回复音质评估。</li>
+                  <li>录屏、抽帧和 GUI 评判仍可运行。按需勾选文字指令时延和设备回复音质评估。</li>
                 </ul>
                 <p><PageLink href="/run">打开开始测试</PageLink></p>
               </article>
@@ -130,29 +133,48 @@ export default function GuidePage() {
 
           <GuideSection id="run">
             <div className="space-y-4">
-              <p>在「开始测试」选好数据集和输入方式。填写用例编号可跑单条，留空则跑整份数据集。首次联调可先跑单条，也可用「打开演示任务」预览已有结果。</p>
-              <p>「开启模型评判秒控结果」默认勾选，使用系统配置中的 <code>vl_eval</code> 评判。取消勾选后，有截图且预期结果非空即判 GUI 通过。「TTS MOS」默认关闭，可按本次测试勾选。</p>
-              <p>用例表里的「等待时间」优先于页面的默认等待时间。遇到支持的 App 开屏广告时，可尝试启用「打开 App 后尝试点击开屏广告的『跳过』」。</p>
+              <p>在「开始测试」选好数据集和输入方式。填写用例编号可执行单条，留空则执行整份数据集。「打开演示任务」可以预览结果页。</p>
+              <p>「开启模型评判秒控结果」默认勾选。取消勾选后，有截图且预期结果非空即判 GUI 通过。「TTS MOS」默认关闭，「每条用例结束后将音量设为 0」默认勾选，可按需调整。</p>
+              <p>用例表中的「等待时间」优先于页面的「句间等待默认」。开启时延统计后，可另外调整「指令执行等待窗口」，工程默认值为 8 秒。需要跳过支持的 App 开屏广告时，可勾选「打开 App 后尝试点击开屏广告的『跳过』」。</p>
               <dl className="grid gap-3 sm:grid-cols-3 [&>div]:space-y-1 [&>div]:rounded-xl [&>div]:border [&>div]:bg-secondary/25 [&>div]:p-3">
                 <div><dt className="font-semibold">暂停</dt><dd className="text-muted-foreground">当前设备用例收尾后生效，已提交的评判继续完成。</dd></div>
                 <div><dt className="font-semibold">继续</dt><dd className="text-muted-foreground">从下一条待执行用例继续。</dd></div>
                 <div><dt className="font-semibold">停止</dt><dd className="text-muted-foreground">结束任务进程，保留已完成用例的结果。</dd></div>
               </dl>
-              <p>在「开始测试」的当前任务区或「任务管理」的详情页操作。<PageLink href="/runs">打开任务管理</PageLink></p>
+              <p>在「开始测试」的当前任务区或「任务管理」的详情页操作。已结束的任务在「任务管理」查看。批量测试、重跑、探索式评测和预置校准共用 S50，同一时间运行一项。</p>
+              <p><PageLink href="/runs">打开任务管理</PageLink></p>
+            </div>
+          </GuideSection>
+
+          <GuideSection id="exploration">
+            <ol className="list-decimal space-y-3 pl-6 marker:font-bold marker:text-primary">
+              <li className="pl-1.5"><strong>选择范围。</strong>选择 S50 首页、S50 设置、芒果TV或网易云音乐，点击「开始执行」。系统通过 S50 文字接口进入所选范围。</li>
+              <li className="pl-1.5"><strong>观察执行。</strong>模型从截图发现可点击或滑动的目标，为每个动作生成一句语料。每句下发一次，最多验证两次。页面出现新内容后，模型可继续发现可用操作。</li>
+              <li className="pl-1.5"><strong>复核结果。</strong>执行记录显示语料、截图、耗时和验证依据，可筛选成功或失败。每条已执行并可复核的语料可人工标记成功、失败或恢复自动判定。人工标记优先用于筛选与统计，原始模型证据仍可查看。</li>
+            </ol>
+            <p className="mt-4">芒果TV可评测一句话倍速和搜索，网易云音乐可评测一句话收藏和搜索。搜索判定会核对关键词对应的结果或明确的无结果提示。</p>
+            <p className="mt-3">点击「停止任务」可以结束本次探索。已结束任务的执行记录和标记可在「历史任务」中查看。</p>
+            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1">
+              <PageLink href="/agent-task">打开探索式评测</PageLink>
+              <PageLink href="/agent-task/history">查看历史任务</PageLink>
             </div>
           </GuideSection>
 
           <GuideSection id="results">
             <div className="space-y-4">
-              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。任务结束后可重跑单条用例，也可选择「重跑失败用例」「重跑错误用例」或「重跑全部非成功用例」。批量重跑按任务范围选取用例，重跑结果会覆盖对应的旧结果。</p>
-              <p>任务结束后，可在用例行或用例详情中手工标记通过或失败，也可恢复自动判定。手工标记用于任务详情筛选、统计和导出。</p>
+              <p>在「任务管理」打开任务。用例列表支持按 ID 或名称搜索，并按结果及语料或实测路径筛选。进入用例详情可查看逐句时间线、录屏、抽帧和判分理由。</p>
+              <p>任务结束后，可重跑单条、失败、错误、未执行或全部非成功用例。重跑会更新对应的用例结果和执行起止时间，并清除这些用例的人工标记。可在用例行或用例详情中手工标记通过、失败或恢复自动判定。结果筛选、统计和导出优先使用手工标记。</p>
+              <p>点击「导出结果」可按原评测集格式下载表格，包含执行结果、评判摘要、语料时延和实际执行类型。</p>
               <dl className="divide-y rounded-xl border bg-secondary/25 [&>div]:grid [&>div]:gap-1 [&>div]:px-3 [&>div]:py-3 sm:[&>div]:grid-cols-[6.75rem_minmax(0,1fr)]">
-                <div><dt className="font-semibold text-primary">GUI 成功率</dt><dd>按预期结果评判界面证据。音量、亮度和静音先看截图，截图不足时参考当前轮次的 ADB 前后读数。</dd></div>
+                <div><dt className="font-semibold text-primary">GUI 成功率</dt><dd>任务列表显示整体用例成功率、整体语料成功率，以及按用例分类统计的快、中、慢路径语料成功率。评判音量、亮度或静音时先看截图，证据不足时参考相应轮次的 ADB 前后读数。</dd></div>
                 <div><dt className="font-semibold text-primary">ASR 准确率</dt><dd>在语音模式下，将 S50 显示的识别结果与正式语料对比。</dd></div>
-                <div><dt className="font-semibold text-primary">时延</dt><dd>文字模式在调用接口前读取 S50 系统时间作为起点。语音模式在播放结束后立即读取。终点取 SecPerf 记录的目标动作开始时间。用例详情和导出表逐句展示实测快慢路径。</dd></div>
+                <div><dt className="font-semibold text-primary">时延</dt><dd>文字模式在调用接口前读取 S50 系统时间作为起点。语音模式在播放结束后立即读取。终点取 SecPerf 记录的目标动作开始时间。平均时延按实测路径汇总，当前日志区分快、慢路径，中路径无实测样本时显示「—」。</dd></div>
                 <div><dt className="font-semibold text-primary">MOS</dt><dd>评估设备回复音质。音频可从 scrcpy 录屏或电脑麦克风获得；无有效回复时可显示 N/A。</dd></div>
               </dl>
-              <p className="break-words text-muted-foreground">任务日志默认在 <code>artifacts/web/jobs/</code>，用例录屏、时间线和评判内容在各用例的输出目录。清理任务媒体可释放磁盘空间并保留文字评判结果。</p>
+              <ul className="list-disc space-y-1.5 pl-4 text-muted-foreground">
+                <li>在「系统配置 → 设备与评测 → 录屏与抽帧」调整「送模画面变化阈值（%）」，可减少提交给 GUI 评判模型的重复画面。</li>
+                <li>任务列表按 GB 显示录屏、抽帧和音频占用。「清理媒体」可释放空间并保留文字评判结果。</li>
+              </ul>
             </div>
           </GuideSection>
 
@@ -164,7 +186,7 @@ export default function GuidePage() {
               </details>
               <details>
                 <summary className="cursor-pointer font-semibold">「开始测试」按钮不可用</summary>
-                <p className="mt-2 text-muted-foreground">检查是否已有测试或校准在运行。语音模式还需要至少一个已入库的音色。可去「预合成语音」生成音频，或切换到 ADB 文字模式。</p>
+                <p className="mt-2 text-muted-foreground">检查是否已选用数据集、S50 是否正被其他任务占用。语音模式还需要选用已入库的音色。</p>
               </details>
               <details>
                 <summary className="cursor-pointer font-semibold">模型请求失败</summary>

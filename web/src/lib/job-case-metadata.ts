@@ -7,6 +7,7 @@ import { pythonChildEnv } from "./python-env";
 
 const execFileAsync = promisify(execFile);
 type PathLabels = Map<string, string[]>;
+type UtteranceRound = { utterances: string[]; category?: string };
 
 let lastDataset: { key: string; reading: Promise<PathLabels> } | undefined;
 
@@ -16,12 +17,19 @@ const readLabels = [
   "print(json.dumps({case.case_id: case.path_labels for case in load_cases(sys.argv[1])}, ensure_ascii=False))",
 ].join("\n");
 
-async function readDatasetPathLabels(dataset: string): Promise<PathLabels> {
+const readRounds = [
+  "import json, sys",
+  "from echo_eval.cases.excel_cases import load_cases",
+  "case = load_cases(sys.argv[1], case_id=[sys.argv[2]])[0]",
+  "print(json.dumps([{'utterances': row.utterances, 'category': row.category} for row in case.rounds], ensure_ascii=False))",
+].join("\n");
+
+async function readDatasetMetadata<T>(script: string, dataset: string, ...args: string[]): Promise<T> {
   const python = process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3");
-  const { stdout } = await execFileAsync(python, ["-B", "-c", readLabels, dataset], {
+  const { stdout } = await execFileAsync(python, ["-B", "-c", script, dataset, ...args], {
     cwd: repoRoot(), env: pythonChildEnv(), windowsHide: true, encoding: "utf8", timeout: 10_000,
   });
-  return new Map(Object.entries(JSON.parse(stdout.trim().split(/\r?\n/).at(-1) ?? "{}")));
+  return JSON.parse(stdout.trim().split(/\r?\n/).at(-1) || "null") as T;
 }
 
 export async function loadJobPathLabels(job: JobMeta): Promise<Map<string, string[]>> {
@@ -40,7 +48,9 @@ export async function loadJobPathLabels(job: JobMeta): Promise<Map<string, strin
     const key = JSON.stringify([dataset, mtimeMs, size]);
     if (lastDataset?.key === key) return await lastDataset.reading;
 
-    const entry = { key, reading: readDatasetPathLabels(dataset) };
+    const reading = readDatasetMetadata<Record<string, string[]>>(readLabels, dataset)
+      .then((labels) => new Map(Object.entries(labels)));
+    const entry = { key, reading };
     lastDataset = entry;
     return await entry.reading.catch((error: unknown) => {
       if (lastDataset === entry) lastDataset = undefined;
@@ -49,4 +59,33 @@ export async function loadJobPathLabels(job: JobMeta): Promise<Map<string, strin
   } catch {
     return new Map();
   }
+}
+
+function matchUtterancePaths(texts: string[], rounds: UtteranceRound[]) {
+  const rows = rounds.flatMap((round) =>
+    round.utterances.map((text) => ({ text, category: round.category })),
+  );
+  if (rows.length !== texts.length || !texts.every((text, index) => text === rows[index].text)) return;
+  return rows.map(({ category }) => category?.trim());
+}
+
+const corpusPaths = new Set(["快路径", "中路径", "慢路径"]);
+
+export async function loadJobUtterancePathLabels(job: JobMeta, caseId: string, texts: string[], rounds: UtteranceRound[] = []) {
+  const saved = matchUtterancePaths(texts, rounds);
+  let original: ReturnType<typeof matchUtterancePaths>;
+  if (texts.length && !job.demo && (!saved || saved.some((label) => label === undefined))) {
+    // Legacy captures may omit categories. Match the whole utterance sequence
+    // before using the dataset, including cases with repeated utterances.
+    try {
+      const source = await readDatasetMetadata<UtteranceRound[]>(readRounds, resolveJobDataset(job), caseId);
+      original = matchUtterancePaths(texts, source);
+    } catch {
+      // The original dataset may have been removed.
+    }
+  }
+  return texts.map((_, index) => {
+    const label = saved?.[index] ?? original?.[index];
+    return label && corpusPaths.has(label) ? label : undefined;
+  });
 }

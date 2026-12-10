@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
 import {
-  Activity, AudioLines, BookOpen, ChevronDown, ChevronRight, Database, FileSpreadsheet,
+  Activity, AudioLines, BookOpen, ChevronDown, ChevronRight, Database, FileSpreadsheet, ListTodo,
   ListChecks, Menu, Mic, Play, Settings, ShieldCheck, SlidersHorizontal, Terminal, X,
   type LucideIcon,
 } from "lucide-react";
@@ -21,6 +21,7 @@ const datasets: NavLink[] = [
 ];
 const evaluation: NavLink[] = [
   { href: "/run", label: "开始测试", icon: Play },
+  { href: "/agent-task", label: "探索式评测", icon: ListTodo },
   { href: "/runs", label: "任务管理", icon: ListChecks },
 ];
 const tools: NavLink[] = [
@@ -32,7 +33,8 @@ const tools: NavLink[] = [
 const sidebarLink = "flex min-h-10 items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring";
 
 function SidebarLink({ link, pathname, onNavigate }: { link: NavLink; pathname: string; onNavigate: () => void }) {
-  const active = pathname === link.href || (link.href === "/runs" && pathname.startsWith("/runs/"));
+  const hasSubpages = link.href === "/runs" || link.href === "/agent-task";
+  const active = pathname === link.href || (hasSubpages && pathname.startsWith(`${link.href}/`));
   const Icon = link.icon;
   return (
     <Link
@@ -51,6 +53,8 @@ function SidebarLink({ link, pathname, onNavigate }: { link: NavLink; pathname: 
 
 function currentPage(pathname: string): string {
   if (pathname.startsWith("/runs/")) return pathname.includes("/cases/") ? "用例详情" : "任务详情";
+  if (pathname === "/agent-task/history") return "探索式评测历史";
+  if (pathname.startsWith("/agent-task/history/")) return "探索任务详情";
   if (pathname === "/check") return "无脚本检查";
   return [environment, ...datasets, ...evaluation, ...tools].find((item) => item.href === pathname)?.label ?? "评测工作台";
 }
@@ -60,11 +64,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [datasetsOpen, setDatasetsOpen] = useState(true);
   const insideDatasets = pathname === "/datasets" || pathname.startsWith("/datasets/");
+  const agentWorkspace = pathname === "/agent-task" || pathname.startsWith("/agent-task/history/");
   const showDatasets = insideDatasets || datasetsOpen;
   const closeMenu = () => setMobileOpen(false);
 
   return (
-    <div className="flex min-h-dvh bg-background text-foreground">
+    <div className={cn("flex min-h-dvh bg-background text-foreground", agentWorkspace && "h-dvh overflow-hidden")}>
       {mobileOpen ? (
         <button type="button" className="fixed inset-0 z-40 bg-slate-950/45 lg:hidden" aria-label="关闭菜单" onClick={closeMenu} />
       ) : null}
@@ -151,8 +156,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </Link>
           ) : null}
         </header>
-        <main className="flex flex-1 flex-col px-4 py-5 sm:px-6 sm:py-7 xl:px-8">
-          <div className={cn("mx-auto w-full max-w-[1480px] min-w-0", pathname === "/datasets" && "flex flex-1 flex-col")}>{children}</div>
+        <main className={cn("flex flex-1 flex-col px-4 py-5 sm:px-6 sm:py-7 xl:px-8", agentWorkspace && "min-h-0")}>
+          <div className={cn(
+            "mx-auto w-full max-w-[1480px] min-w-0",
+            (pathname === "/datasets" || agentWorkspace) && "flex flex-1 flex-col",
+            agentWorkspace && "min-h-0",
+          )}>{children}</div>
         </main>
       </div>
     </div>
