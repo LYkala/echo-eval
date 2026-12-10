@@ -12,11 +12,14 @@ const pauseLabels: Record<JobPauseState, string> = {
   resuming: "正在继续",
 };
 
-export function RunStatusBadge({ status, completed, pauseState }: {
+export function RunStatusBadge({ status, completed, pauseState, recoveryState }: {
   status: string;
   completed?: boolean;
   pauseState?: JobPauseState;
+  recoveryState?: JobMeta["recoveryState"];
 }) {
+  if (recoveryState === "stop_pending") return <Badge variant="secondary">停止待确认</Badge>;
+  if (recoveryState === "waiting_agent") return <Badge variant="secondary">等待重连</Badge>;
   if (pauseState) return <Badge variant="secondary">{pauseLabels[pauseState]}</Badge>;
   if (status === "running" || status === "queued") {
     return <Badge variant="running">{status === "running" ? "进行中" : "排队中"}</Badge>;
@@ -38,7 +41,7 @@ export function RunAutoRefresh({ enabled }: { enabled: boolean }) {
 }
 
 export function RunTaskControls({ job, phase, disabled, onUpdate }: {
-  job: Pick<JobMeta, "id" | "pauseSupported" | "pauseState">;
+  job: Pick<JobMeta, "id" | "pauseSupported" | "pauseState" | "recoveryState">;
   phase?: string;
   disabled?: boolean;
   onUpdate?: (job: JobMeta) => void;
@@ -48,7 +51,8 @@ export function RunTaskControls({ job, phase, disabled, onUpdate }: {
   const [error, setError] = useState("");
   const wantsResume = job.pauseState === "pausing" || job.pauseState === "paused";
   const deviceDone = phase === "judging" || phase === "finished";
-  const busy = !!pending || disabled;
+  const stopPending = job.recoveryState === "stop_pending";
+  const busy = !!pending || disabled || stopPending;
 
   async function send(action: "pause" | "resume" | "stop") {
     setPending(action);
@@ -79,10 +83,13 @@ export function RunTaskControls({ job, phase, disabled, onUpdate }: {
           </Button>
         )}
         <Button type="button" variant="destructive" disabled={busy} onClick={() => void send("stop")}>
-          {pending === "stop" ? "正在停止…" : "停止测试"}
+          {pending === "stop" || stopPending ? "正在停止…" : "停止测试"}
         </Button>
       </div>
-      {job.pauseState === "pausing" && <p role="status" className="text-xs text-muted-foreground">当前用例收尾后暂停。</p>}
+      {stopPending ? <p role="status" className="text-xs text-muted-foreground">已提交停止指令，等待现场 Agent 确认。</p>
+        : job.recoveryState === "waiting_agent"
+          ? <p role="status" className="text-xs text-muted-foreground">现场 Agent 将在用例间等待，确认原任务后按最新指令执行。</p>
+          : job.pauseState === "pausing" && <p role="status" className="text-xs text-muted-foreground">当前用例收尾后暂停。</p>}
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
     </div>
   );

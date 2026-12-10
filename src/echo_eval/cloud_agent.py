@@ -36,6 +36,7 @@ TERMINAL = {"passed", "failed", "error", "skipped"}
 MAX_EVIDENCE_BYTES = 256 * 1024 * 1024
 HEARTBEAT_INTERVAL = 20
 OFFLINE_GRACE_SECONDS = 60
+RUN_CONFIRM_INTERVAL = 2
 AGENT_TASK_IMAGE = re.compile(r"(?:initial|(?:initial|restore)-[0-9]{2}-0[1-4]|before-[0-9]{2,3}|"
                               r"step-(?:0[1-9]|1[0-9]|2[0-4])-attempt-0[1-4])\.png")
 TOP_FILES = {"capture.mp4", "case.json", "precondition.json", "timeline.json", "run_meta.json",
@@ -238,7 +239,26 @@ def notify(client: CloudClient, action: str, job: dict, **fields) -> dict:
 
 def terminal_cloud_error(error: Exception) -> bool:
     return isinstance(error, HTTPError) and (error.code in (401, 403) or
-                                             (error.code == 409 and not error.url.endswith("/ws/agent")))
+                                             (error.code == 409 and not error.url.endswith("/ws/agent") and
+                                              not stale_cloud_connection(error)))
+
+
+def stale_cloud_connection(error: Exception) -> bool:
+    body = getattr(error, "body", None)
+    return isinstance(error, HTTPError) and error.code == 409 and isinstance(body, dict) and body.get("code") == "connection_stale"
+
+
+def resumable_run(job: dict) -> bool:
+    return job.get("resumableRun") is True and job.get("taskType") in (None, "sec-control")
+
+
+def confirm_run(client: CloudClient, job: dict) -> str | None:
+    reply = notify(client, "confirm-run", job, attempt=job["attempt"])
+    if not (isinstance(reply, dict) and reply.get("ok") is True and reply.get("id") == job["id"] and
+            reply.get("claimId") == job["claimId"] and type(reply.get("attempt")) is int and
+            reply["attempt"] == job["attempt"] and "command" in reply and reply["command"] in (None, "pause", "stop")):
+        raise URLError("云端未确认当前任务领用")
+    return reply["command"]
 
 
 def needs_wake_only_model(job: dict) -> bool:
@@ -324,10 +344,13 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
         args.extend(["--case-id", ",".join(case_ids)] if voice else ["--case-ids-file", str(selection)])
     elif job.get("caseId"):
         args.extend(["--case-id", job["caseId"]])
-    command = notify(client, "progress", job).get("command")
+    supports_resume = resumable_run(job)
+    command = confirm_run(client, job) if supports_resume else notify(client, "progress", job).get("command")
     if command == "stop":
         raise InterruptedError("开测前已请求停止")
-    if command == "pause":
+    # The monitor confirms the assignment again after launch before allowing a
+    # new case to start. The connection can change while spawning the worker.
+    if command == "pause" or supports_resume:
         (folder / "pause").touch()
     check_stop()
     write_json(marker, {"job": job, "state": "executing", "parentBound": bool(_worker_job_handle)})
@@ -379,8 +402,147 @@ def log_case_errors(job: dict, folder: Path, progress: dict, seen: set[str]) -> 
         agent_log(f"任务 {job['id']}，用例 {case_id}：{message}。详细执行日志 {folder / 'run.log'}。", level="WARN")
 
 
+def send_resumable_progress(client: CloudClient, job: dict, folder: Path, seen: set[str],
+                            check_health: bool) -> tuple[bool, str] | None:
+    health = None
+    if check_health:
+        ok, detail, s50_ip = check_device_status(folder / "device.json", reconnect=False)
+        report_device(client, "heartbeat", ok, detail, s50_ip)
+        health = ok, detail
+    progress = read_json(folder / "progress.json")
+    log_case_errors(job, folder, progress, seen)
+    notify(client, "progress", job, progress=progress)
+    return health
+
+
+def upload_resumable_case(client: CloudClient, job: dict, folder: Path, uploaded: set[str]) -> set[str]:
+    progress = read_json(folder / "progress.json")
+    row = next((row for row in progress.get("cases", [])
+                if row.get("status") in TERMINAL and row["case_id"] not in uploaded), None)
+    return upload_results(client, job, folder, {"cases": [row]}, uploaded) if row is not None else set()
+
+
+def monitor_resumable_worker(client: CloudClient, job: dict, folder: Path, worker: subprocess.Popen,
+                             uploaded: set[str], logged_errors: set[str]) -> bool:
+    pause_file = folder / "pause"
+    revision = client.state()[0]
+    next_control = next_sync = float("-inf")
+    next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
+    confirmed = False
+    offline_detail = None
+    command = None
+    device_ok, device_detail = True, ""
+    stopped = False
+    pending = {}
+    sync_errors = {}
+
+    def collect(operation: str) -> None:
+        nonlocal device_ok, device_detail
+        future = pending.pop(operation)
+        try:
+            result = future.result()
+            if operation == "证据上传":
+                uploaded.update(result)
+            elif result is not None:
+                device_ok, device_detail = result
+                if confirmed:
+                    status = "任务已暂停。" if command == "pause" else ("执行任务中。" if device_ok else device_detail)
+                    publish_status("running", status,
+                                   cloud_connected=True, device_ok=device_ok)
+        except OSError as error:
+            detail = cloud_error_detail(error)
+            if sync_errors.get(operation) != detail:
+                agent_log(f"任务 {job['id']}：{operation}失败，将重试（{detail}）。", level="WARN")
+                sync_errors[operation] = detail
+        else:
+            if sync_errors.pop(operation, None):
+                agent_log(f"任务 {job['id']}：已恢复{operation}。")
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="cloud-run-data") as data:
+        try:
+            while worker.poll() is None:
+                check_stop()
+                current_revision, state = client.state()
+                if current_revision != revision and not state:
+                    confirmed = False
+                    pause_file.touch()
+                    next_control = float("-inf")
+                revision = current_revision
+                if time.monotonic() >= next_control:
+                    try:
+                        new_command = confirm_run(client, job)
+                        latest_revision, latest_state = client.state()
+                        if new_command != "stop" and latest_revision != revision and not latest_state:
+                            raise URLError("确认任务后，云端连接再次中断")
+                    except (URLError, TimeoutError) as error:
+                        pause_file.touch()
+                        confirmed = False
+                        if terminal_cloud_error(error):
+                            raise
+                        if stale_cloud_connection(error):
+                            client.close()
+                        detail = cloud_error_detail(error)
+                        if offline_detail != detail:
+                            agent_log(f"任务 {job['id']}：等待重连，当前用例收尾后暂停（{detail}）。", level="WARN")
+                            publish_status("connecting", "任务等待重连，已保留现场进度。", device_ok=device_ok)
+                            offline_detail = detail
+                    else:
+                        check_stop()
+                        if new_command == "stop":
+                            agent_log(f"任务 {job['id']}：收到云端停止指令，正在停止执行进程。")
+                            stopped_process(worker)
+                            cleanup_case_apps(folder)
+                            stopped = True
+                            break
+                        newer_pause = (latest_revision != revision and latest_state.get("jobId") == job["id"]
+                                       and latest_state.get("command") in ("pause", "stop"))
+                        if newer_pause:
+                            new_command = "pause"
+                        if new_command == "pause":
+                            pause_file.touch()
+                        else:
+                            pause_file.unlink(missing_ok=True)
+                        if new_command != command or offline_detail is not None:
+                            state_text = "已暂停。" if new_command == "pause" else "继续执行。"
+                            agent_log(f"任务 {job['id']}：{state_text}")
+                        if not confirmed or new_command != command:
+                            status = "任务已暂停。" if new_command == "pause" else ("执行任务中。" if device_ok else device_detail)
+                            publish_status("running", status,
+                                           cloud_connected=True, device_ok=device_ok)
+                        confirmed, offline_detail, command = True, None, new_command
+                    next_control = time.monotonic() + RUN_CONFIRM_INTERVAL
+
+                for operation, future in tuple(pending.items()):
+                    if future.done():
+                        collect(operation)
+                now = time.monotonic()
+                if confirmed and now >= next_sync:
+                    next_sync = now + RUN_CONFIRM_INTERVAL
+                    if "进度上报" not in pending:
+                        check_health = now >= next_heartbeat
+                        if check_health:
+                            next_heartbeat = now + HEARTBEAT_INTERVAL
+                        pending["进度上报"] = data.submit(send_resumable_progress, client, job, folder,
+                                                          logged_errors, check_health)
+                    if "证据上传" not in pending:
+                        pending["证据上传"] = data.submit(upload_resumable_case, client, job, folder, uploaded.copy())
+                deadline = min(next_control, next_sync) if confirmed else next_control
+                wait_for_change(client, revision, max(0.0, deadline - time.monotonic()))
+        except BaseException:
+            stopped_process(worker)
+            cleanup_case_apps(folder)
+            raise
+    for operation in tuple(pending):
+        collect(operation)
+    return stopped
+
+
 def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subprocess.Popen,
                    uploaded: set[str], logged_errors: set[str] | None = None) -> bool:
+    if logged_errors is None:
+        logged_errors = set()
+    if resumable_run(job):
+        return monitor_resumable_worker(client, job, folder, worker, uploaded, logged_errors)
     pause_file = folder / "pause"
     last_progress = float("-inf")
     next_heartbeat = time.monotonic() + HEARTBEAT_INTERVAL
@@ -390,8 +552,6 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
     stopped = False
     paused = False
     sync_error = None
-    if logged_errors is None:
-        logged_errors = set()
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cloud-evidence") as uploads:
         try:
             while worker.poll() is None:
@@ -804,7 +964,7 @@ def check_device(config: Path) -> tuple[bool, str]:
 def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
     return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None,
                        envCheckSupported=True, voiceBatch=os.name == "nt", agentTask=True, agentTaskCoverage=True,
-                       wakeCheckControl=True)
+                       wakeCheckControl=True, resumableRun=True)
 
 
 def run_environment_check(client: CloudClient, config: Path, check_id: str) -> tuple[bool, str] | None:
@@ -931,6 +1091,9 @@ def main() -> None:
                 agent_log("现场 Agent 已停止。")
                 return
             except (URLError, TimeoutError) as error:
+                stale_connection = stale_cloud_connection(error)
+                if stale_connection:
+                    client.close()
                 if isinstance(error, HTTPError) and error.code == 409 and terminal_cloud_error(error):
                     previous = read_json(marker).get("job")
                     if previous:
@@ -951,15 +1114,19 @@ def main() -> None:
                     publish_status("error", message, device_ok=ok)
                     raise SystemExit(message) from error
                 detail = cloud_error_detail(error)
-                if isinstance(error, HTTPError) and error.code == 409:
+                if stale_connection:
+                    message = "云端连接已更新，正在重新确认任务。"
+                    status = message
+                elif isinstance(error, HTTPError) and error.code == 409:
                     message = "同一 ID 的 Agent 已在线，等待原连接断开。"
+                    status = "等待原连接断开。"
                 else:
                     message = f"云端暂不可用，保留现场进度并重试（{detail}）。"
+                    status = "云端暂不可用，正在重试。"
                 if message != last_cloud_error:
                     agent_log(message, level="WARN")
                     last_cloud_error = message
-                publish_status("connecting", "等待原连接断开。" if isinstance(error, HTTPError) and error.code == 409
-                               else "云端暂不可用，正在重试。", device_ok=ok)
+                publish_status("connecting", status, device_ok=ok)
                 time.sleep(3)
 
 

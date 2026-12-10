@@ -18,7 +18,7 @@ import { beijingIsoTimestamp, formatBeijingLog, formatBeijingTime } from "@/lib/
 import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import type { RemoteRun } from "@/lib/cloud-mode";
 import { evaluationLabels, isEvaluationLabel, type EvaluationLabel } from "@/lib/evaluation-label";
-import type { JobPauseState } from "@/lib/jobs";
+import type { JobMeta, JobPauseState } from "@/lib/jobs";
 import { uploadVoice } from "@/lib/upload-voice";
 import { cn } from "@/lib/utils";
 
@@ -116,6 +116,7 @@ type Job = {
   progress?: JobProgress;
   pauseSupported?: boolean;
   pauseState?: JobPauseState;
+  recoveryState?: JobMeta["recoveryState"];
   remote?: RemoteRun;
 };
 
@@ -2338,7 +2339,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
               <CardTitle className="flex items-center gap-2"><Activity className="size-4 text-primary" aria-hidden="true" />当前任务</CardTitle>
-              {active ? <RunStatusBadge status={active.status} completed={active.completed} pauseState={active.pauseState} /> : <Badge variant="outline">空闲</Badge>}
+              {active ? <RunStatusBadge status={active.status} completed={active.completed} pauseState={active.pauseState} recoveryState={active.recoveryState} /> : <Badge variant="outline">空闲</Badge>}
             </div>
             <CardDescription>
               {active

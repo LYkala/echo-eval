@@ -26,6 +26,7 @@ export { aggregateJobMetrics } from "./metrics-aggregate";
 
 export type JobStatus = "queued" | "running" | "passed" | "failed" | "error" | "cancelled";
 export type JobPauseState = "pausing" | "paused" | "resuming";
+export type JobRecoveryState = "waiting_agent" | "stop_pending";
 export type JobRerunMode = "case" | "non_success" | "pending" | "failed" | "error";
 
 /** Parallel metrics (ASR / latency / MOS) brief for list views. */
@@ -126,6 +127,7 @@ export type JobMeta = {
   progress?: JobProgress;
   pauseSupported?: boolean;
   pauseState?: JobPauseState;
+  recoveryState?: JobRecoveryState;
   /** Per-job overrides (not written to device.yaml). */
   params?: RunParamOverrides;
   /** Large media (mp4/frames/wav) removed; text results kept. */
@@ -135,6 +137,12 @@ export type JobMeta = {
 };
 
 const live = new Map<string, ChildProcess>();
+const runConfirmationTimeoutMs = 15_000;
+// The cloud scheduler allows one active remote job. A new process or socket
+// must receive a fresh confirmation before the job appears connected again.
+const runConfirmationStore = globalThis as typeof globalThis & {
+  echoEvalRunConfirmation?: { claimId: string; connectionId: string; at: number };
+};
 
 function pythonBin(): string {
   return process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3");
@@ -207,6 +215,7 @@ export function markProgressInterrupted(
 function reconcileStaleRunningJob(job: JobMeta): void {
   if (job.remote) {
     if (job.status !== "running" || !job.remote.agentId || !job.remote.claimId) return;
+    if (job.remote.resumableRun) return;
     const since = agentOfflineSince(job.remote.agentId, job.startedAt || job.createdAt);
     if (since === null || Date.now() - since < 60_000) return;
     job.status = "cancelled";
@@ -290,7 +299,9 @@ export function writeJob(job: JobMeta): void {
   const dir = jobDir(job.id);
   ensureDir(dir);
   const target = path.join(dir, "job.json");
-  fs.writeFileSync(`${target}.tmp`, JSON.stringify(job, null, 2));
+  const snapshot = { ...job };
+  delete snapshot.recoveryState;
+  fs.writeFileSync(`${target}.tmp`, JSON.stringify(snapshot, null, 2));
   fs.renameSync(`${target}.tmp`, target);
   if (cloudMode()) notifyAgentGateway("job");
 }
@@ -650,8 +661,30 @@ function readStoredRunJob(id: string): JobMeta | null {
   return job.kind === "precondition_calibrate" ? null : job;
 }
 
+export function confirmResumableRun(
+  id: string, agentId: string, claimId: string, attempt: number, connectionId: string,
+): { command: NonNullable<RemoteRun["command"]> | null } | null {
+  const job = readStoredRunJob(id);
+  const remote = job?.remote;
+  if (job?.status !== "running" || !remote?.resumableRun || remote.agentId !== agentId ||
+      remote.claimId !== claimId || remote.attempt !== attempt) return null;
+
+  runConfirmationStore.echoEvalRunConfirmation = { claimId, connectionId, at: Date.now() };
+  return { command: remote.command ?? null };
+}
+
+function getRunRecoveryState(job: JobMeta): JobRecoveryState | undefined {
+  const remote = job.remote;
+  if (job.status !== "running" || !remote?.resumableRun || !remote.claimId || !remote.agentId) return;
+  if (remote.command === "stop") return "stop_pending";
+  const confirmation = runConfirmationStore.echoEvalRunConfirmation;
+  if (confirmation?.claimId !== remote.claimId || Date.now() - confirmation.at >= runConfirmationTimeoutMs ||
+      getAgentState(remote.agentId)?.connectionId !== confirmation.connectionId) return "waiting_agent";
+}
+
 function hydrateJob(job: JobMeta, includeMetrics: boolean): JobMeta {
   reconcileStaleRunningJob(job);
+  job.recoveryState = getRunRecoveryState(job);
   if (job.taskType === "agent-task") return job;
   const progress = readProgress(job.id);
   if (progress) job.progress = progress;
@@ -804,6 +837,7 @@ export function listJobSummaries() {
       startedAt: job.startedAt,
       finishedAt: job.finishedAt,
       pauseState: job.pauseState,
+      recoveryState: job.recoveryState,
       demo: job.demo,
       ...summarizeJobVerdicts(job),
       mediaPurged: job.mediaPurged,
@@ -1675,6 +1709,7 @@ export function cancelJob(id: string, options?: { includeAgentTasks?: boolean })
       job.note = "已请求停止，等待现场执行端确认";
     }
     delete job.pauseState;
+    job.recoveryState = getRunRecoveryState(job);
     writeJob(job);
     if (!alreadyStopping) {
       const event = job.status === "cancelled" ? "queued job cancelled" : "stop requested";

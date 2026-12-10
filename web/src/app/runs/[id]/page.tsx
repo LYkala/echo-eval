@@ -192,7 +192,7 @@ export default async function RunDetailPage({ params, searchParams }: {
         icon={ClipboardList}
         title="任务详情"
         description={job.id}
-        actions={<RunStatusBadge status={job.status} completed={job.completed} pauseState={job.pauseState} />}
+        actions={<RunStatusBadge status={job.status} completed={job.completed} pauseState={job.pauseState} recoveryState={job.recoveryState} />}
       >
         <Link href="/runs" className="inline-flex items-center gap-2 text-sm font-medium text-muted-foreground hover:text-primary">
           <ArrowLeft className="size-4" aria-hidden="true" /> 历史任务
@@ -212,7 +212,7 @@ export default async function RunDetailPage({ params, searchParams }: {
         </div>
         {running && !job.demo ? (
           <RunTaskControls
-            job={{ id: job.id, pauseState: job.pauseState, pauseSupported: job.pauseSupported }}
+            job={{ id: job.id, pauseState: job.pauseState, pauseSupported: job.pauseSupported, recoveryState: job.recoveryState }}
             phase={job.progress?.phase}
           />
         ) : null}

@@ -2,6 +2,7 @@ import json
 import sys
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -9,6 +10,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import pytest
 
 from echo_eval import cloud_agent
+from echo_eval.cloud_transport import CloudResponseError
 from echo_eval.device.adb import AdbError, DeviceState
 
 
@@ -36,7 +38,7 @@ def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
     cloud_agent.main()
 
     assert claims == [(action, {"deviceOk": True, "detail": "device ready", "s50Ip": "192.0.2.42",
-                                "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True})
+                                "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True, "resumableRun": True})
                       for action in ("heartbeat", "claim")]
 
 
@@ -115,9 +117,9 @@ def test_startup_adb_failure_recovers_in_same_session(tmp_path, monkeypatch):
 
     assert reports == [
         {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, "envCheckSupported": True,
-         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True},
+         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True, "resumableRun": True},
         {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True,
-         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True},
+         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True, "resumableRun": True},
     ]
 
 
@@ -155,21 +157,181 @@ def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkey
 
     assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is False
     assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, "envCheckSupported": True,
-                         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True}]
+                         "voiceBatch": cloud_agent.os.name == "nt", "agentTask": True, "agentTaskCoverage": True, "wakeCheckControl": True, "resumableRun": True}]
 
 
-def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch):
+def test_resumable_worker_waits_past_90_seconds_for_exact_claim_without_relaunch(tmp_path, monkeypatch):
+    job = {"id": "job_test", "claimId": "claim-1", "attempt": 1, "taskType": "sec-control", "resumableRun": True}
+    worker = SimpleNamespace(returncode=None)
+    worker.poll = lambda: worker.returncode
+    pause = tmp_path / "pause"
+    clock = 0
+    reattached = []
+
+    class Client:
+        def state(self):
+            # A WebSocket status notification alone cannot resume the worker.
+            return 1, {"jobId": job["id"], "command": None}
+
+        def post(self, action, **payload):
+            assert action == "confirm-run"
+            assert payload == {"id": job["id"], "claimId": job["claimId"], "attempt": 1}
+            if clock == 2:
+                raise CloudResponseError("/api/agent", 409, {"code": "connection_stale"})
+            if clock == 90:
+                # A different attempt might already exist remotely. No command in
+                # this reply can affect the current worker.
+                return {"ok": True, **payload, "attempt": 2, "command": "stop"}
+            if 0 < clock < 92:
+                raise TimeoutError("测试连接中断")
+            return {"ok": True, **payload, "command": None}
+
+        def close(self):
+            reattached.append(clock)
+
+    def wait(_client, _revision, timeout):
+        nonlocal clock
+        assert pause.exists() is (0 < clock < 92)
+        assert worker.poll() is None
+        if clock == 92:
+            worker.returncode = 0
+        clock += timeout
+
+    monkeypatch.setattr(cloud_agent.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(cloud_agent, "wait_for_change", wait)
+    monkeypatch.setattr(cloud_agent, "send_resumable_progress", lambda *_args: None)
+    monkeypatch.setattr(cloud_agent, "upload_resumable_case", lambda *_args: set())
+    monkeypatch.setattr(cloud_agent, "stopped_process", lambda _worker: pytest.fail("同一执行器必须保留"))
+
+    assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is False
+    assert reattached == [2]
+    assert clock >= 92
+
+
+def test_resumable_worker_checks_control_while_progress_and_evidence_are_in_flight(tmp_path, monkeypatch):
+    job = {"id": "job_test", "claimId": "claim-1", "attempt": 1, "resumableRun": True}
+    worker = SimpleNamespace(returncode=None)
+    worker.poll = lambda: worker.returncode
+    pause = tmp_path / "pause"
+    progress_started, media_started, release = Event(), Event(), Event()
+    calls = []
+    clock = 0.0
+    cleanup = []
+
+    class Client:
+        def state(self):
+            return 1, {"jobId": job["id"], "command": None}
+
+        def post(self, action, **payload):
+            assert action == "confirm-run"
+            command = {0: None, 2: "pause", 4: None, 6: "stop"}[clock]
+            calls.append(command)
+            if clock == 2:
+                assert progress_started.is_set() and media_started.is_set()
+                assert not release.is_set()
+                release.set()
+            return {"ok": True, **payload, "command": command}
+
+    def wait(_client, _revision, timeout):
+        nonlocal clock
+        if clock == 0:
+            assert progress_started.wait(4) and media_started.wait(4)
+        assert pause.exists() is (clock == 2)
+        clock += timeout
+
+    def fail_transfer(started):
+        started.set()
+        assert release.wait(4)
+        raise TimeoutError("测试上传超时")
+
+    def stop(current):
+        assert current is worker
+        assert calls == [None, "pause", None, "stop"]
+        current.returncode = 2
+        cleanup.append("stopped")
+
+    monkeypatch.setattr(cloud_agent.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(cloud_agent, "wait_for_change", wait)
+    monkeypatch.setattr(cloud_agent, "send_resumable_progress", lambda *_args: fail_transfer(progress_started))
+    monkeypatch.setattr(cloud_agent, "upload_resumable_case", lambda *_args: fail_transfer(media_started))
+    monkeypatch.setattr(cloud_agent, "stopped_process", stop)
+    monkeypatch.setattr(cloud_agent, "cleanup_case_apps", lambda _: cleanup.append("cleaned"))
+    assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is True
+    assert cleanup == ["stopped", "cleaned"]
+
+
+@pytest.mark.parametrize("latest_state", [{}, {"jobId": "job_test", "command": "stop"}])
+def test_resumable_worker_keeps_pause_on_newer_disconnect_or_stop(tmp_path, monkeypatch, latest_state):
+    job = {"id": "job_test", "claimId": "claim-1", "attempt": 1, "resumableRun": True}
+    worker = SimpleNamespace(returncode=None)
+    worker.poll = lambda: worker.returncode
+    pause = tmp_path / "pause"
+    clock = 0
+    state = (1, {"jobId": job["id"], "command": None})
+
+    class Client:
+        def state(self):
+            return state
+
+        def post(self, action, **payload):
+            nonlocal state
+            assert action == "confirm-run"
+            if clock == 0:
+                # The previous confirmation is overtaken before the caller
+                # can act. Even an available socket cannot clear the pause.
+                state = 2, latest_state
+            return {"ok": True, **payload, "command": None}
+
+    def wait(_client, _revision, timeout):
+        nonlocal clock, state
+        assert pause.exists() is (clock == 0)
+        if clock == 0:
+            state = 3, {"jobId": job["id"], "command": None}
+        else:
+            worker.returncode = 0
+        clock += timeout
+
+    monkeypatch.setattr(cloud_agent.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(cloud_agent, "wait_for_change", wait)
+    monkeypatch.setattr(cloud_agent, "send_resumable_progress", lambda *_args: None)
+    monkeypatch.setattr(cloud_agent, "upload_resumable_case", lambda *_args: set())
+    monkeypatch.setattr(cloud_agent, "stopped_process", lambda _worker: pytest.fail("需要确认停止指令"))
+    assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is False
+
+
+def test_resumable_worker_stops_when_claim_is_revoked(tmp_path, monkeypatch):
+    job = {"id": "job_test", "claimId": "claim-1", "attempt": 1, "resumableRun": True}
+    worker = SimpleNamespace(poll=lambda: None)
+    client = SimpleNamespace(state=lambda: (1, {"jobId": job["id"]}))
+    stopped = []
+
+    def post(action, **_payload):
+        assert action == "confirm-run"
+        raise CloudResponseError("/api/agent", 409, {"code": "claim_lost"})
+
+    client.post = post
+    monkeypatch.setattr(cloud_agent, "stopped_process", stopped.append)
+    with pytest.raises(CloudResponseError) as raised:
+        cloud_agent.monitor_worker(client, job, tmp_path, worker, set())
+    assert cloud_agent.terminal_cloud_error(raised.value)
+    assert stopped == [worker]
+    assert (tmp_path / "pause").exists()
+
+
+@pytest.mark.parametrize(("negotiated", "command"), [(False, "pause"), (True, "pause"), (True, None)])
+def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch, negotiated, command):
     class Client:
         def download(self, job, kind, dest):
             assert kind == "dataset"
             dest.write_text("case_id\ntest\n", encoding="utf-8")
 
         def post(self, action, **payload):
-            assert action == "progress"
-            return {"command": "pause"}
+            assert action == ("confirm-run" if negotiated else "progress")
+            return {**payload, "ok": True, "command": command}
 
     marker = tmp_path / "active.json"
     job = {"id": "job_test", "extension": ".csv", "claimId": "test", "backend": "mock",
+           "attempt": 1, "resumableRun": negotiated,
            "caseIds": ["含逗号,用例", "case-two"],
            "params": {"use_text_interface": True}}
     launched = object()

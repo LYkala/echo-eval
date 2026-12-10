@@ -41,6 +41,12 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
     }
     const body = JSON.parse(await bodyOf(request));
     if (body.action === "env-check-claim" || body.action === "env-check-finish") reportedChecks.push(body);
+    if (body.action === "confirm-run") {
+      assert.equal(body.id, "job_test");
+      assert.equal(body.claimId, "test-claim");
+      assert.equal(body.attempt, 2);
+      return reply({ ok: true, id: body.id, claimId: body.claimId, attempt: body.attempt, command: "pause" });
+    }
     reply(body.action === "signal" ? state : { ok: true });
   });
   server.listen(0, "127.0.0.1");
@@ -113,8 +119,16 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
   const uploadId = messageId();
   send({ id: uploadId, method: "PUT", path: "/api/agent?name=capture.mp4", length: file.length, sha256 });
   const controlId = messageId();
-  send({ id: controlId, method: "POST", path: "/api/agent", body: { action: "progress" } });
-  assert.deepEqual(await nextMessage(), { type: "response", id: controlId, status: 200, body: { ok: true } });
+  send({ id: controlId, method: "POST", path: "/api/agent", body: {
+    action: "confirm-run", id: "job_test", claimId: "test-claim", attempt: 2,
+  } });
+  assert.deepEqual(await nextMessage(), {
+    type: "response", id: controlId, status: 200,
+    body: { ok: true, id: "job_test", claimId: "test-claim", attempt: 2, command: "pause" },
+  });
+  const progressId = messageId();
+  send({ id: progressId, method: "POST", path: "/api/agent", body: { action: "progress" } });
+  assert.deepEqual(await nextMessage(), { type: "response", id: progressId, status: 200, body: { ok: true } });
   for (let offset = 0; offset < file.length; offset += chunkLength) {
     ws.send(Buffer.concat([Buffer.from(uploadId, "hex"), file.subarray(offset, offset + chunkLength)]));
   }

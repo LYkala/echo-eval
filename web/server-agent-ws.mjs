@@ -9,7 +9,7 @@ const requestId = /^[a-f0-9]{32}$/;
 const agentIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const modelPath = /^\/api\/agent\/model\/job_[0-9a-zA-Z_-]+\/[0-9a-zA-Z_-]+\/chat\/completions$/;
 const actions = new Set([
-  "heartbeat", "claim", "recover", "progress", "finish", "env-check-claim", "env-check-finish",
+  "heartbeat", "claim", "recover", "confirm-run", "progress", "finish", "env-check-claim", "env-check-finish",
 ]);
 const maxFile = 256 * 1024 * 1024;
 const maxChunk = 256 * 1024;
@@ -182,7 +182,7 @@ async function handleRequest(session, origin, message) {
     if (!await session.registration) return;
     const action = method === "POST" && target.pathname === agentPath ? message.body.action : undefined;
     const isHeartbeat = action === "heartbeat";
-    const timeout = isHeartbeat || action === "progress" ? statusRequestTimeoutMs : 300_000;
+    const timeout = isHeartbeat || action === "confirm-run" || action === "progress" ? statusRequestTimeoutMs : 300_000;
     options.signal = AbortSignal.any([session.abort.signal, AbortSignal.timeout(timeout)]);
     const response = await fetch(target, options);
     const contentType = response.headers.get("content-type") ?? "";

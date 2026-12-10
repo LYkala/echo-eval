@@ -11,7 +11,7 @@ import { beijingIsoTimestamp } from "@/lib/beijing-time";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
 import { agentTaskImagePath, agentTaskResult, mergeAgentTaskEvents } from "@/lib/cloud-agent-task";
 import type { EnvCheckItem } from "@/lib/env-check";
-import { agentHasActiveJob, jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, reconcileOfflineAgentJobs, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
+import { agentHasActiveJob, confirmResumableRun, jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, reconcileOfflineAgentJobs, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
 import { repoRoot, webDataRoot } from "@/lib/paths";
 import { runPythonSettings } from "@/lib/python-settings";
 import { needsWakeCheckControl } from "@/lib/run-wake-check";
@@ -23,6 +23,8 @@ const maxFileBytes = 256 * 1024 * 1024;
 const maxAgentTaskImageBytes = 24 * 1024 * 1024;
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const json = (value: unknown, status = 200) => NextResponse.json(value, { status });
+const staleConnection = () => json({ error: "连接已失效", code: "connection_stale" }, 409);
+const lostClaim = () => json({ error: "领用已失效", code: "claim_lost" }, 409);
 const safeJob = /^job_[0-9A-Za-z_-]+$/;
 const loggedProgressPhases = new Set(["queued", "device", "device_running", "paused", "judging", "finished"]);
 const evidenceNames = /^(?:(?:capture\.mp4|case\.json|precondition\.json|timeline\.json|run_meta\.json|evaluation\.json|report\.md|(?:asr|latency|mos)_summary\.json)|(?:frames|steps|asr_frames|latency_frames|mos_audio|wake_check|post_speech_frames)\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|wav))$/i;
@@ -69,6 +71,11 @@ function getClaim(req: Request, id: string, claim: string, { includeMetrics = tr
   if (!agentId || !connectionId || getAgentState(agentId)?.connectionId !== connectionId) return null;
   const job = readJob(id, { includeAgentTasks: true, includeMetrics });
   return job?.status === "running" && job.remote?.agentId === agentId && job.remote?.claimId === claim ? job : null;
+}
+
+function claimError(req: Request, agentId: string) {
+  return getAgentState(agentId)?.connectionId !== req.headers.get("x-echo-agent-connection")
+    ? staleConnection() : lostClaim();
 }
 
 function evidenceDir(job: JobMeta, caseId: string) {
@@ -159,6 +166,15 @@ export async function POST(req: Request) {
     interruptAgentEnvCheck(agentId, connectionId);
     return json({ ok: true });
   }
+  if (body.action === "confirm-run") {
+    if (getAgentState(agentId)?.connectionId !== connectionId) return staleConnection();
+    const { id, claimId, attempt } = body;
+    if (typeof id !== "string" || !safeJob.test(id) || typeof claimId !== "string" ||
+        !claimId || !Number.isSafeInteger(attempt) || attempt < 1) return lostClaim();
+    const confirmation = confirmResumableRun(id, agentId, claimId, attempt, connectionId);
+    if (!confirmation) return lostClaim();
+    return json({ ok: true, id, claimId, attempt, command: confirmation.command });
+  }
   if (body.action === "signal") {
     const state = getAgentState(agentId);
     if (state?.connectionId !== connectionId) return json({ ready: false, command: null });
@@ -208,7 +224,7 @@ export async function POST(req: Request) {
       ...capabilities,
       s50Ip: reportedS50Ip(body.s50Ip),
       detail: typeof body.detail === "string" ? body.detail.slice(0, 500) : "" });
-    if (!updated) return json({ error: "连接已失效" }, 409);
+    if (!updated) return staleConnection();
     if (previousDeviceOk !== deviceOk) console.info("[cloud-agent] S50 state changed", { at: onlineAt, agentId, deviceOk });
     if (body.action === "heartbeat") return json({ ok: true });
     if (pendingAgentEnvCheck(agentId, connectionId)) return json({ job: null });
@@ -220,7 +236,9 @@ export async function POST(req: Request) {
       .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))[0];
     if (!job?.remote) return json({ job: null });
     // Claim and write occur synchronously in the single control-plane process.
-    job.remote = { ...job.remote, targetAgentId: job.remote.targetAgentId ?? agentId, agentId, claimId: randomUUID() };
+    const resumableRun = body.resumableRun === true && (!job.taskType || job.taskType === "sec-control");
+    job.remote = { ...job.remote, targetAgentId: job.remote.targetAgentId ?? agentId, agentId, claimId: randomUUID(),
+      resumableRun: resumableRun ? true : undefined };
     job.status = "running";
     job.startedAt = beijingIsoTimestamp();
     job.note = undefined;
@@ -238,6 +256,7 @@ export async function POST(req: Request) {
       id: job.id, taskType: job.taskType, datasetSha256: job.datasetSha256, caseId: job.caseId, caseIds: job.remote.caseIds, params: job.params,
       backend: job.backend === "mock" ? "mock" : "vl", attempt: job.remote.attempt,
       claimId: job.remote.claimId,
+      ...(resumableRun ? { resumableRun: true } : {}),
       ...(job.taskType === "agent-task"
         ? { task: job.agentTask?.task, selection: job.agentTask?.selection }
         : { extension: path.extname(resolveJobDataset(job)) }),
@@ -250,6 +269,7 @@ export async function POST(req: Request) {
     if (!active?.remote?.claimId) return json({ job: null });
     return json({ job: {
       id: active.id, claimId: active.remote.claimId, attempt: active.remote.attempt,
+      ...(active.remote.resumableRun ? { resumableRun: true } : {}),
       ...(active.taskType === "agent-task" ? { taskType: active.taskType, task: active.agentTask?.task, selection: active.agentTask?.selection } : {}),
     } });
   }
@@ -262,10 +282,10 @@ export async function POST(req: Request) {
         return json({ ok: true });
       }
     }
-    return json({ error: "领用已失效" }, 409);
+    return claimError(req, agentId);
   }
   if (!updateAgentState({ agentId, connectionId, onlineAt, detail: "执行任务中" })) {
-    return json({ error: "连接已失效" }, 409);
+    return staleConnection();
   }
   if (job.taskType === "agent-task") {
     if (!job.agentTask) return json({ error: "任务式评测记录无效" }, 409);
@@ -373,12 +393,13 @@ const assetRoots: Record<string, string> = { wake: "wake-audio", tts: "assets/tt
 
 export async function GET(req: Request) {
   if (!isAgentBridgeRequest(req)) return json({ error: "请通过 /ws/agent 连接" }, 426);
-  if (!agentFor(req)) return json({ error: "Agent 认证失败" }, 401);
+  const agentId = agentFor(req);
+  if (!agentId) return json({ error: "Agent 认证失败" }, 401);
   const q = new URL(req.url).searchParams;
   const kind = q.get("kind") || "dataset";
   const name = q.get("name");
   const job = getClaim(req, q.get("job") || "", q.get("claim") || "", { includeMetrics: !(kind === "tts" && name) });
-  if (!job) return json({ error: "领用已失效" }, 409);
+  if (!job) return claimError(req, agentId);
   if (job.taskType === "agent-task") return json({ error: "任务式评测没有评测集或语音素材" }, 404);
   let file: string;
   if (kind === "dataset") file = resolveJobDataset(job);
@@ -395,11 +416,12 @@ export async function GET(req: Request) {
 
 export async function PUT(req: Request) {
   if (!isAgentBridgeRequest(req)) return json({ error: "请通过 /ws/agent 连接" }, 426);
-  if (!agentFor(req)) return json({ error: "Agent 认证失败" }, 401);
+  const agentId = agentFor(req);
+  if (!agentId) return json({ error: "Agent 认证失败" }, 401);
   const q = new URL(req.url).searchParams;
   const id = q.get("job") || "", claim = q.get("claim") || "";
   const job = getClaim(req, id, claim);
-  if (!job) return json({ error: "领用已失效" }, 409);
+  if (!job) return claimError(req, agentId);
   const caseId = q.get("case") || "", name = q.get("name") || "";
   const sha = req.headers.get("x-content-sha256") || "";
   const empty = req.headers.get("content-length") === "0";
@@ -435,7 +457,8 @@ export async function PUT(req: Request) {
       },
     }), fs.createWriteStream(tmp));
     if (agentTask && !signature.equals(pngSignature)) return json({ error: "截图不是 PNG 文件" }, 400);
-    if (hash.digest("hex") !== sha || !getClaim(req, id, claim)) return json({ error: "上传校验失败" }, 409);
+    if (hash.digest("hex") !== sha) return json({ error: "上传校验失败" }, 409);
+    if (!getClaim(req, id, claim)) return claimError(req, agentId);
     fs.renameSync(tmp, target);
     return json({ ok: true });
   } catch {

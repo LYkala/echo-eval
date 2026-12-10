@@ -289,7 +289,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
                     <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   </Link>
                   <Badge variant="secondary">{evaluationLabels[j.evaluationLabel]}</Badge>
-                  <RunStatusBadge status={j.status} completed={j.completed} pauseState={j.pauseState} />
+                  <RunStatusBadge status={j.status} completed={j.completed} pauseState={j.pauseState} recoveryState={j.recoveryState} />
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   <span className="font-mono">{j.id}</span> · {j.backend}{j.demo ? " · 演示" : ""}{j.mediaPurged ? " · 媒体已清理" : ""}
