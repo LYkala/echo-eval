@@ -37,6 +37,10 @@ class CloudResponseError(HTTPError):
         self.body = body
 
 
+class _ReplyTimeout(TimeoutError):
+    pass
+
+
 class _Reply:
     def __init__(self, target: BinaryIO | None):
         self.condition = threading.Condition()
@@ -47,10 +51,11 @@ class _Reply:
         self.last_activity = time.monotonic()
         self.error: Exception | None = None
 
-    def accept(self, message: dict | bytes) -> None:
+    def accept(self, message: dict | bytes) -> bool:
         with self.condition:
             if self.finished:
-                return
+                return False
+            confirmed = False
             try:
                 if isinstance(message, bytes):
                     if not self.binary or self.target is None or not 0 < len(message) <= CHUNK_BYTES:
@@ -65,6 +70,7 @@ class _Reply:
                     if self.binary != (200 <= status < 300 and self.target is not None):
                         raise URLError("WebSocket 响应的文件类型不匹配")
                     self.finished = not self.binary
+                    confirmed = 200 <= status < 300
                 elif message["type"] == "end" and self.binary:
                     self.finished = True
                 else:
@@ -74,6 +80,7 @@ class _Reply:
                 self.finished = True
             self.last_activity = time.monotonic()
             self.condition.notify_all()
+            return confirmed
 
     def fail(self, error: Exception) -> None:
         with self.condition:
@@ -91,7 +98,9 @@ class _Reply:
             while not self.finished:
                 remaining = self.last_activity + timeout - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("等待云端 WebSocket 响应超时")
+                    self.error = _ReplyTimeout("等待云端 WebSocket 响应超时")
+                    self.finished = True
+                    break
                 self.condition.wait(remaining)
             if self.error:
                 raise self.error
@@ -100,47 +109,98 @@ class _Reply:
 
 
 class WebSocketRpc:
-    def __init__(self, origin: str, headers: dict[str, str], *, on_connection: Callable[[bool], None] | None = None):
+    def __init__(
+        self, origin: str, headers: dict[str, str], *, on_connection: Callable[[bool], None] | None = None,
+        on_disconnect: Callable[[str], None] | None = None,
+    ):
         self.endpoint = agent_origin(origin) + "/ws/agent"
         self.headers = headers
         self._on_connection = on_connection
+        self._on_disconnect = on_disconnect
         self._condition = threading.Condition()
         self._socket: ClientConnection | None = None
+        self._disconnecting = False
+        self._confirmed = False
         self._pending: dict[str, tuple[ClientConnection, _Reply]] = {}
         self._revision = 0
         self._state: dict[str, Any] = {}
 
     def _connect(self) -> ClientConnection:
+        # The caller holds the lock until its request is registered. A close received
+        # immediately after the upgrade can then report the real error to that request.
+        self._condition.wait_for(lambda: not self._disconnecting)
+        if self._socket is None:
+            try:
+                self._socket = connect(self.endpoint, additional_headers=self.headers, proxy=None,
+                                       compression=None, max_size=MAX_MESSAGE_BYTES,
+                                       ping_interval=15, ping_timeout=15, close_timeout=2)
+            except InvalidStatus as error:
+                raise CloudResponseError(self.endpoint, error.response.status_code, None) from error
+            except (WebSocketException, OSError) as error:
+                raise URLError(f"连接云端 WebSocket 失败 ({type(error).__name__})") from error
+            receive_thread = threading.Thread(target=self._receive, args=(self._socket,), daemon=True,
+                                              name="cloud-websocket")
+            receive_thread.start()
+        return self._socket
+
+    def _confirm_connection(self, socket: ClientConnection) -> None:
+        # An HTTP upgrade opens the socket. The cloud registers the Agent afterward.
         with self._condition:
-            if self._socket is None:
-                try:
-                    self._socket = connect(self.endpoint, additional_headers=self.headers, proxy=None,
-                                           compression=None, max_size=MAX_MESSAGE_BYTES,
-                                           ping_interval=15, ping_timeout=15, close_timeout=2)
-                except InvalidStatus as error:
-                    raise CloudResponseError(self.endpoint, error.response.status_code, None) from error
-                except (WebSocketException, OSError) as error:
-                    raise URLError(f"连接云端 WebSocket 失败 ({type(error).__name__})") from error
+            if self._socket is socket and not self._confirmed:
+                self._confirmed = True
                 if self._on_connection is not None:
                     self._on_connection(True)
-                threading.Thread(target=self._receive, args=(self._socket,), daemon=True,
-                                 name="cloud-websocket").start()
-            return self._socket
 
-    def _disconnect(self, socket: ClientConnection, error: Exception, *, closing: bool = False) -> None:
+    def _disconnect(
+        self, socket: ClientConnection, error: Exception, detail: str, *, closing: bool = False,
+    ) -> None:
         with self._condition:
             if self._socket is not socket:
                 return
             self._socket = None
+            self._disconnecting = True
+            self._confirmed = False
             pending = [reply for owner, reply in self._pending.values() if owner is socket]
             self._state = {}
             self._revision += 1
-            if not closing and self._on_connection is not None:
-                self._on_connection(False)
             self._condition.notify_all()
-        for reply in pending:
-            reply.fail(error)
-        socket.close()
+        try:
+            for reply in pending:
+                reply.fail(error)
+            if not closing:
+                if self._on_connection is not None:
+                    self._on_connection(False)
+                if self._on_disconnect is not None:
+                    self._on_disconnect(detail)
+        finally:
+            try:
+                socket.close()
+            finally:
+                with self._condition:
+                    self._disconnecting = False
+                    self._condition.notify_all()
+
+    def _connection_closed(self, socket: ClientConnection, error: ConnectionClosed | None = None) -> Exception:
+        frame = (error.rcvd or error.sent) if error is not None else None
+        code = frame.code if frame is not None else socket.close_code or 1006
+        # Only log fixed reasons. Close frames may contain arbitrary server text.
+        reason = frame.reason if frame is not None else socket.close_reason
+        description = {
+            "keepalive ping timeout": "保活响应超时",
+            "Agent registration unavailable": "云端 Agent 注册暂不可用",
+            "Invalid request": "请求校验失败",
+            "Unexpected upload data": "上传数据校验失败",
+        }.get(reason)
+        detail = f"关闭码 {code}"
+        if code == 4003:
+            detail += "，云端拒绝 Agent 注册或撤销授权"
+            failure = CloudResponseError(self.endpoint, 401, None)
+        else:
+            if description:
+                detail += f"，{description}"
+            failure = URLError(f"云端 WebSocket 已关闭（{detail}）")
+        self._disconnect(socket, failure, detail)
+        return failure
 
     def _receive(self, socket: ClientConnection) -> None:
         try:
@@ -157,6 +217,7 @@ class WebSocketRpc:
                             if self._socket is socket and message != self._state:
                                 self._state = message
                                 self._revision += 1
+                                self._confirm_connection(socket)
                                 self._condition.notify_all()
                         continue
                     if kind not in ("response", "end") or not isinstance(message.get("id"), str):
@@ -164,17 +225,15 @@ class WebSocketRpc:
                     request_id = message["id"]
                 with self._condition:
                     pending = self._pending.get(request_id)
-                if pending is not None and pending[0] is socket:
-                    pending[1].accept(message)
+                if pending is not None and pending[0] is socket and pending[1].accept(message):
+                    self._confirm_connection(socket)
         except ConnectionClosed as error:
-            if error.rcvd and error.rcvd.code == 4003:
-                self._disconnect(socket, CloudResponseError(self.endpoint, 401, None))
-            else:
-                self._disconnect(socket, URLError("云端 WebSocket 已关闭"))
+            self._connection_closed(socket, error)
         except (WebSocketException, OSError, ValueError, AttributeError) as error:
-            self._disconnect(socket, URLError(f"云端 WebSocket 已断开 ({type(error).__name__})"))
+            detail = f"接收失败（{type(error).__name__}）"
+            self._disconnect(socket, URLError(f"云端 WebSocket 已断开（{detail}）"), detail)
         else:
-            self._disconnect(socket, URLError("云端 WebSocket 已关闭"))
+            self._connection_closed(socket)
 
     def state(self) -> tuple[int, dict[str, Any]]:
         with self._condition:
@@ -187,9 +246,7 @@ class WebSocketRpc:
     def request(self, method: str, path: str, *, body: Any = None,
                 target: BinaryIO | None = None, source: BinaryIO | None = None,
                 length: int = 0, sha256: str = "", timeout: float = 30) -> Any:
-        socket = self._connect()
         request_id = uuid.uuid4()
-        reply = _Reply(target)
         envelope = {"type": "request", "id": request_id.hex, "method": method, "path": path}
         if body is not None:
             envelope["body"] = body
@@ -198,8 +255,8 @@ class WebSocketRpc:
         if source is not None:
             envelope.update(length=length, sha256=sha256)
         with self._condition:
-            if socket is not self._socket:
-                raise URLError("云端 WebSocket 已断开")
+            socket = self._connect()
+            reply = _Reply(target)
             self._pending[request_id.hex] = socket, reply
         try:
             socket.send(json.dumps(envelope, ensure_ascii=False))
@@ -215,8 +272,14 @@ class WebSocketRpc:
                 with reply.condition:
                     reply.last_activity = time.monotonic()
             status, payload = reply.wait(timeout)
+        except _ReplyTimeout:
+            if source is not None or target is not None:
+                self._disconnect(socket, URLError("云端 WebSocket 文件传输已中断"), "等待文件传输响应超时")
+            raise
+        except ConnectionClosed as error:
+            raise self._connection_closed(socket, error) from error
         except (WebSocketException, OSError) as error:
-            self._disconnect(socket, URLError("云端 WebSocket 请求已中断"))
+            self._disconnect(socket, URLError("云端 WebSocket 请求已中断"), f"请求失败（{type(error).__name__}）")
             if isinstance(error, (URLError, TimeoutError)):
                 raise
             raise URLError(f"云端 WebSocket 请求失败 ({type(error).__name__})") from error
@@ -231,4 +294,4 @@ class WebSocketRpc:
         with self._condition:
             socket = self._socket
         if socket is not None:
-            self._disconnect(socket, URLError("现场 Agent 已关闭 WebSocket"), closing=True)
+            self._disconnect(socket, URLError("现场 Agent 已关闭 WebSocket"), "现场 Agent 已关闭 WebSocket", closing=True)

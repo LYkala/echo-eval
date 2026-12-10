@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
 
 const agentPath = "/api/agent";
@@ -13,6 +14,9 @@ const actions = new Set([
 const maxFile = 256 * 1024 * 1024;
 const maxChunk = 256 * 1024;
 const maxMessage = 25 * 1024 * 1024;
+const maxRequests = 8;
+const uploadTimeoutMs = 45_000;
+const statusRequestTimeoutMs = 8_000;
 const loggedAssetKinds = new Set(["dataset", "tts", "wake"]);
 
 function logRequestFailure(agentId, target, message, status, reason) {
@@ -74,15 +78,50 @@ async function sendDownload(ws, id, response) {
   await send(ws, { type: "end", id });
 }
 
+function closeSession(session, cause, code, reason) {
+  session.closeCause ??= cause;
+  if (code === undefined) session.ws.terminate();
+  else session.ws.close(code, reason);
+}
+
+function rememberUploadRemainder(session, id, remaining) {
+  if (!remaining || session.abort.signal.aborted) return;
+  session.discardedUploads.set(id, { remaining, expiresAt: Date.now() + uploadTimeoutMs });
+  if (session.discardedUploads.size > maxRequests) {
+    session.discardedUploads.delete(session.discardedUploads.keys().next().value);
+  }
+}
+
+function uploadLength(message) {
+  const { length, sha256 } = message;
+  if (Number.isSafeInteger(length) && length >= 0 && length <= maxFile &&
+      typeof sha256 === "string" && /^[a-f0-9]{64}$/.test(sha256)) return length;
+}
+
 function readUploadChunk(session, bytes) {
+  const size = bytes.length - 16;
+  if (size <= 0 || size > maxChunk) {
+    closeSession(session, "invalid-upload-chunk", 1008, "Unexpected upload data");
+    return;
+  }
+  const id = bytes.subarray(0, 16).toString("hex");
   const upload = session.upload;
-  if (!upload || bytes.length <= 16 || bytes.length > maxChunk + 16 ||
-      bytes.subarray(0, 16).toString("hex") !== upload.id || bytes.length - 16 > upload.remaining) {
-    session.ws.close(1008, "Unexpected upload data");
+  if (upload?.id !== id) {
+    const discarded = session.discardedUploads.get(id);
+    if (discarded && Date.now() <= discarded.expiresAt && size <= discarded.remaining) {
+      discarded.remaining -= size;
+      if (!discarded.remaining) session.discardedUploads.delete(id);
+      return;
+    }
+    closeSession(session, "unexpected-upload-chunk", 1008, "Unexpected upload data");
+    return;
+  }
+  if (size > upload.remaining) {
+    closeSession(session, "upload-length-exceeded", 1008, "Unexpected upload data");
     return;
   }
   const chunk = bytes.subarray(16);
-  upload.remaining -= chunk.length;
+  upload.remaining -= size;
   if (upload.remaining === 0) {
     clearTimeout(upload.timer);
     upload.stream.end(chunk);
@@ -109,22 +148,17 @@ async function handleRequest(session, origin, message) {
   let upload;
   let streaming = false;
   try {
-    const options = {
-      method,
-      headers: { ...headers },
-      redirect: "manual",
-      signal: AbortSignal.any([session.abort.signal, AbortSignal.timeout(300_000)]),
-    };
+    const options = { method, headers: { ...headers }, redirect: "manual" };
     if (method === "PUT") {
-      const { length, sha256 } = message;
-      if (session.upload || !Number.isSafeInteger(length) || length < 0 || length > maxFile ||
-          typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) {
+      const length = uploadLength(message);
+      if (session.upload || length === undefined) {
+        rememberUploadRemainder(session, id, length);
         logRequestFailure(agentId, target, message, 400, "invalid-upload");
         await send(ws, { type: "response", id, status: 400, body: { error: "无效证据上传请求" } });
         return;
       }
       options.headers["content-type"] = "application/octet-stream";
-      options.headers["x-content-sha256"] = sha256;
+      options.headers["x-content-sha256"] = message.sha256;
       options.headers["content-length"] = String(length);
       if (length === 0) {
         options.body = Buffer.alloc(0);
@@ -133,8 +167,8 @@ async function handleRequest(session, origin, message) {
         stream.on("error", () => {});
         const timer = setTimeout(() => {
           logRequestFailure(agentId, target, message, 408, "upload-timeout");
-          ws.terminate();
-        }, 45_000);
+          closeSession(session, "upload-timeout");
+        }, uploadTimeoutMs);
         upload = { id, stream, timer, remaining: length };
         session.upload = upload;
         options.body = stream;
@@ -146,6 +180,10 @@ async function handleRequest(session, origin, message) {
     }
 
     if (!await session.registration) return;
+    const action = method === "POST" && target.pathname === agentPath ? message.body.action : undefined;
+    const isHeartbeat = action === "heartbeat";
+    const timeout = isHeartbeat || action === "progress" ? statusRequestTimeoutMs : 300_000;
+    options.signal = AbortSignal.any([session.abort.signal, AbortSignal.timeout(timeout)]);
     const response = await fetch(target, options);
     const contentType = response.headers.get("content-type") ?? "";
     if (response.ok && method === "GET" && message.download === true) {
@@ -157,7 +195,6 @@ async function handleRequest(session, origin, message) {
         : { error: "云端未返回 JSON" };
       if (!contentType.includes("application/json")) await response.body?.cancel();
       const status = response.ok && !contentType.includes("application/json") ? 502 : response.status;
-      const isHeartbeat = method === "POST" && target.pathname === agentPath && message.body.action === "heartbeat";
       if (status >= 500 || (status >= 400 && !isHeartbeat)) {
         logRequestFailure(agentId, target, message, status, "bridge-response");
       }
@@ -167,7 +204,7 @@ async function handleRequest(session, origin, message) {
     const reason = session.abort.signal.aborted ? "agent-disconnected"
       : error?.name === "TimeoutError" ? "bridge-timeout" : "bridge-error";
     logRequestFailure(agentId, target, message, 502, reason);
-    if (streaming) ws.terminate();
+    if (streaming) closeSession(session, "download-interrupted");
     else if (ws.readyState === WebSocket.OPEN) {
       await send(ws, { type: "response", id, status: 502, body: { error: "云端处理 Agent 请求失败" } });
     }
@@ -175,6 +212,8 @@ async function handleRequest(session, origin, message) {
     requests.delete(id);
     if (upload) {
       clearTimeout(upload.timer);
+      // Frames already queued by the Agent may arrive after the bridge rejects this upload.
+      rememberUploadRemainder(session, id, upload.remaining);
       upload.stream.destroy();
       session.upload = null;
       ws.resume();
@@ -211,7 +250,7 @@ export function attachAgentGateway(server, { origin, bridgeKey, serverId = rando
         const response = await control(session.headers, "signal");
         if (response.status === 401 || response.status === 403) {
           await response.body?.cancel();
-          session.ws.close(4003, "Agent access revoked");
+          closeSession(session, "signal-auth-rejected", 4003, "Agent access revoked");
           return;
         }
         if (!response.ok) {
@@ -240,45 +279,69 @@ export function attachAgentGateway(server, { origin, bridgeKey, serverId = rando
     }, 40);
   }
 
-  function accept(ws, agentId, headers) {
-    const session = { ws, headers, abort: new AbortController(), requests: new Set(), upload: null, lastPong: Date.now() };
-    sessions.set(agentId, session);
-    session.registration = control(headers, "socket-connect").then(async (response) => {
-      await response.body?.cancel();
-      session.registered = response.ok;
-      if (response.ok) console.info("[cloud-agent] WebSocket connected", { at: new Date().toISOString(), agentId });
-      else {
-        console.warn("[cloud-agent] WebSocket registration rejected", { at: new Date().toISOString(), agentId, status: response.status });
-        ws.close(4003, "Agent access revoked");
+  async function registerSession(session, agentId) {
+    for (let attempt = 1; ; attempt++) {
+      let status;
+      let cause = "bridge-response";
+      try {
+        const response = await control(session.headers, "socket-connect");
+        status = response.status;
+        await response.body?.cancel().catch(() => {});
+        if (response.ok) {
+          session.registered = true;
+          console.info("[cloud-agent] WebSocket connected", { at: new Date().toISOString(), agentId });
+          return true;
+        }
+      } catch (error) {
+        cause = error?.name === "TimeoutError" ? "bridge-timeout" : "bridge-error";
       }
-      return response.ok;
-    }).catch(() => {
-      console.warn("[cloud-agent] WebSocket registration failed", { at: new Date().toISOString(), agentId });
-      ws.terminate();
-      return false;
-    });
+      if (closed || session.abort.signal.aborted) return false;
+      const unauthorized = status === 401 || status === 403;
+      const retry = attempt === 1 && (status === undefined || status >= 500);
+      console.warn("[cloud-agent] WebSocket registration failed", {
+        at: new Date().toISOString(), agentId, phase: "socket-connect", attempt, status, cause, retry,
+      });
+      if (!retry) {
+        if (unauthorized) closeSession(session, "registration-auth-rejected", 4003, "Agent access revoked");
+        else closeSession(session, "registration-unavailable", 1013, "Agent registration unavailable");
+        return false;
+      }
+      await delay(250);
+      if (closed || session.abort.signal.aborted) return false;
+    }
+  }
+
+  function accept(ws, agentId, headers) {
+    const session = {
+      ws, headers, abort: new AbortController(), requests: new Set(), upload: null,
+      discardedUploads: new Map(), lastPong: Date.now(),
+    };
+    sessions.set(agentId, session);
+    session.registration = registerSession(session, agentId);
     ws.on("pong", () => { session.lastPong = Date.now(); });
-    ws.on("error", () => ws.terminate());
-    ws.on("close", (code) => {
+    ws.on("error", () => closeSession(session, "websocket-error"));
+    ws.on("close", (code, reason) => {
       const pendingRequests = session.requests.size;
+      const cause = session.closeCause ?? (reason.toString() === "keepalive ping timeout" ? "peer-ping-timeout"
+        : code === 1006 ? "transport-interrupted" : "peer-close");
+      const at = new Date().toISOString();
       session.abort.abort();
       if (session.upload) {
         clearTimeout(session.upload.timer);
         session.upload.stream.destroy();
       }
       void session.registration.then(async (registered) => {
-        if (registered) {
-          const context = { at: new Date().toISOString(), agentId, code, pendingRequests };
-          if (closed || code === 1000 || code === 1001) console.info("[cloud-agent] WebSocket disconnected", context);
-          else console.warn("[cloud-agent] WebSocket disconnected", context);
-        }
+        // Registration may still be writing this ID. After it settles the API
+        // scopes disconnect cleanup to the old connectionId.
+        if (sessions.get(agentId) === session) sessions.delete(agentId);
+        const context = { at, agentId, code, cause, pendingRequests, registered };
+        if (closed || code === 1000 || code === 1001) console.info("[cloud-agent] WebSocket disconnected", context);
+        else console.warn("[cloud-agent] WebSocket disconnected", context);
         if (registered && !closed) {
           const response = await control(headers, "socket-disconnect");
           await response.body?.cancel();
         }
-      }).catch(() => {}).finally(() => {
-        if (sessions.get(agentId) === session) sessions.delete(agentId);
-      });
+      }).catch(() => {});
     });
     ws.on("message", (frame, binary) => {
       if (binary) {
@@ -288,11 +351,17 @@ export function attachAgentGateway(server, { origin, bridgeKey, serverId = rando
       let message;
       try { message = JSON.parse(frame.toString()); } catch { /* Leave invalid messages undefined. */ }
       if (message?.type !== "request" || typeof message.id !== "string" || !requestId.test(message.id) ||
-          session.requests.has(message.id) || session.requests.size >= 8) {
-        ws.close(1008, "Invalid request");
+          session.requests.has(message.id) || session.discardedUploads.has(message.id)) {
+        closeSession(session, "invalid-request", 1008, "Invalid request");
         return;
       }
-      void handleRequest(session, origin, message).catch(() => ws.terminate());
+      if (session.requests.size >= maxRequests) {
+        if (message.method === "PUT") rememberUploadRemainder(session, message.id, uploadLength(message));
+        void send(ws, { type: "response", id: message.id, status: 429, body: { error: "并行请求过多，请稍后重试" } })
+          .catch(() => closeSession(session, "response-send-failed"));
+        return;
+      }
+      void handleRequest(session, origin, message).catch(() => closeSession(session, "request-send-failed"));
     });
     void session.registration.then(() => sendState(session));
   }
@@ -320,7 +389,12 @@ export function attachAgentGateway(server, { origin, bridgeKey, serverId = rando
     void control(headers, "socket-auth").then(async (response) => {
       await response.body?.cancel();
       if (!response.ok) {
-        rejectUpgrade(socket, response.status === 401 ? 401 : 503, response.status === 401 ? "Unauthorized" : "Unavailable");
+        const status = response.status;
+        const unauthorized = status === 401 || status === 403;
+        console.warn("[cloud-agent] WebSocket registration failed", {
+          at: new Date().toISOString(), agentId, phase: "socket-auth", status, cause: "bridge-response",
+        });
+        rejectUpgrade(socket, unauthorized ? status : 503, status === 401 ? "Unauthorized" : status === 403 ? "Forbidden" : "Unavailable");
       } else if (sessions.has(agentId)) {
         console.warn("[cloud-agent] duplicate WebSocket rejected", { at: new Date().toISOString(), agentId });
         rejectUpgrade(socket, 409, "Agent already connected");
@@ -328,7 +402,13 @@ export function attachAgentGateway(server, { origin, bridgeKey, serverId = rando
         socket.off("error", onError);
         wss.handleUpgrade(request, socket, head, (ws) => accept(ws, agentId, headers));
       }
-    }).catch(() => rejectUpgrade(socket, 503, "Unavailable"));
+    }).catch((error) => {
+      console.warn("[cloud-agent] WebSocket registration failed", {
+        at: new Date().toISOString(), agentId, phase: "socket-auth",
+        cause: error?.name === "TimeoutError" ? "bridge-timeout" : "bridge-error",
+      });
+      rejectUpgrade(socket, 503, "Unavailable");
+    });
   });
 
   const stateTimer = setInterval(() => {
@@ -339,7 +419,7 @@ export function attachAgentGateway(server, { origin, bridgeKey, serverId = rando
   }, 8000);
   const pingTimer = setInterval(() => {
     for (const session of sessions.values()) {
-      if (Date.now() - session.lastPong > 35_000) session.ws.terminate();
+      if (Date.now() - session.lastPong > 35_000) closeSession(session, "pong-timeout");
       else if (session.ws.readyState === WebSocket.OPEN) session.ws.ping();
     }
   }, 15_000);
@@ -354,7 +434,7 @@ export function attachAgentGateway(server, { origin, bridgeKey, serverId = rando
       clearInterval(pingTimer);
       process.off("echo-eval-cloud-job-change", scheduleState);
       process.off("echo-eval-cloud-agent-change", scheduleState);
-      for (const session of sessions.values()) session.ws.terminate();
+      for (const session of sessions.values()) closeSession(session, "server-shutdown");
       wss.close();
     },
   };

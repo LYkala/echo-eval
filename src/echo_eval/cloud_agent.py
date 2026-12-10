@@ -90,14 +90,16 @@ class CloudClient:
         self._has_connected = False
         self.transport = WebSocketRpc(origin, {
             "Authorization": f"Bearer {token}", "X-Echo-Agent": agent_id,
-        }, on_connection=self._log_connection)
+        }, on_connection=self._log_connection, on_disconnect=self._log_disconnect)
 
     def _log_connection(self, connected: bool) -> None:
         if connected:
             agent_log("已重新连接云端 WebSocket。" if self._has_connected else "已连接云端 WebSocket。")
             self._has_connected = True
-        else:
-            agent_log("云端 WebSocket 已断开，后续请求会重新连接。", level="WARN")
+
+    @staticmethod
+    def _log_disconnect(reason: str) -> None:
+        agent_log(f"云端 WebSocket 已断开（{reason}）。", level="WARN")
 
     def post(self, action: str, **payload) -> dict:
         return self.transport.request("POST", self.endpoint, body={"action": action, **payload}, timeout=10)
