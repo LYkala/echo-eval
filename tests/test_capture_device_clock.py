@@ -9,6 +9,16 @@ from echo_eval.cases.excel_cases import CaseStep, EvalCase
 from echo_eval.config import load_config
 from echo_eval.precondition import deterministic
 from echo_eval.runner import excel_runner
+from echo_eval.time_display import beijing_iso
+
+
+def test_beijing_timestamp_preserves_subseconds_across_midnight():
+    instant = datetime(2026, 12, 9, 23, 59, 59, 876543, tzinfo=timezone(timedelta(hours=-5)))
+
+    formatted = beijing_iso(instant)
+
+    assert formatted == "2026-12-10T12:59:59.876543+08:00"
+    assert datetime.fromisoformat(formatted) == instant
 
 
 def test_judge_frame_anchors_use_device_action_and_utterance_offsets():
@@ -141,10 +151,10 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     assert timeline["tail_sec"] == 0
     assert timeline["recording_stop"]["requested"] is True
     assert timeline["clock_source"] == "s50_adb"
-    assert timeline["record_started_at"] == reference.isoformat()
+    assert timeline["record_started_at"] == beijing_iso(reference)
     assert [step["play_offset_sec"] for step in timeline["steps"]] == [1.125, 4.125]
     assert [step["play_end_offset_sec"] for step in timeline["steps"]] == [2.875, 5]
-    assert timeline["steps"][0]["play_ended_at"] == "2020-01-01T00:00:02.875000+00:00"
+    assert timeline["steps"][0]["play_ended_at"] == "2020-01-01T08:00:02.875000+08:00"
     first, second = (step["device_state"] for step in timeline["steps"])
     assert first["before"]["media_volume"]["index"] == 6
     assert first["after"]["media_volume"]["index"] == 7
@@ -221,8 +231,8 @@ def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkey
     assert timeline["input_mode"] == "text"
     assert timeline["wake"] is None
     step = timeline["steps"][0]
-    assert step["broadcast_started_at"] == step["latency_started_at"] == "2020-01-01T00:00:00.250000+00:00"
-    assert step["broadcast_returned_at"] == "2020-01-01T00:00:00.750000+00:00"
+    assert step["broadcast_started_at"] == step["latency_started_at"] == "2020-01-01T08:00:00.250000+08:00"
+    assert step["broadcast_returned_at"] == "2020-01-01T08:00:00.750000+08:00"
     assert step["broadcast_start_offset_sec"] == step["latency_start_offset_sec"] == 0.25
     assert step["broadcast_return_offset_sec"] == 0.75
     assert timeline["recording_stop"]["requested"] is True
@@ -237,7 +247,7 @@ def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkey
     assert summary["mode"] == "secperf"
     assert [row["latency_sec"] for row in summary["utterances"]] == [0.45, 0.525]
     assert [row["actual_path"] for row in summary["utterances"]] == ["fast", "fast"]
-    assert summary["utterances"][0]["action_started_at"] == "2020-01-01T00:00:00.700000+00:00"
+    assert summary["utterances"][0]["action_started_at"] == "2020-01-01T08:00:00.700000+08:00"
     assert "调用接口前读取 S50 时间" in (capture.run_dir / "report.md").read_text(encoding="utf-8")
     adb.read_secperf_log.assert_called_once()
     assert not (capture.run_dir / "asr_summary.json").exists()
@@ -334,7 +344,7 @@ def test_scrcpy_reapplies_volume_before_sending_case_text(tmp_path, monkeypatch,
         "recording ready", ("set active volume", 50), ("broadcast", "增大音量"),
     ]
     assert stop.call_count == startup_failures
-    assert capture.timeline["record_started_at"] == started.isoformat()
+    assert capture.timeline["record_started_at"] == beijing_iso(started)
     assert capture.timeline["capture_audio"] is True
     assert capture.timeline["steps"][0]["device_state"] == {
         "before": {"media_volume": {"index": 50}},

@@ -20,4 +20,6 @@ export type CloudSecperfEvidence = {
   reply_at?: string;
   execution_started_at?: string;
   execution_finished_at?: string;
+  raw_log_lines?: string[];
+  raw_log_omitted?: number;
 };

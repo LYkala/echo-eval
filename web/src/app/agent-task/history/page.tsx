@@ -1,10 +1,11 @@
 import Link from "next/link";
 import { ArrowLeft, ArrowRight, History } from "lucide-react";
-import { AgentTaskStatusBadge, formatAgentTaskDateTime } from "@/components/agent-task-execution";
+import { AgentTaskStatusBadge } from "@/components/agent-task-execution";
 import { PageHeading } from "@/components/page-heading";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { listAgentTaskHistory } from "@/lib/agent-tasks";
+import { formatBeijingLog, formatBeijingTime } from "@/lib/beijing-time";
 import { listCloudAgentTaskHistory } from "@/lib/cloud-agent-task";
 import { cloudMode } from "@/lib/cloud-mode";
 
@@ -42,11 +43,11 @@ export default async function AgentTaskHistoryPage({
                       <AgentTaskStatusBadge status={job.status} />
                     </div>
                     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
-                      <span>开始 <time dateTime={job.startedAt}>{formatAgentTaskDateTime(job.startedAt)}</time></span>
-                      {job.finishedAt && <span>结束 <time dateTime={job.finishedAt}>{formatAgentTaskDateTime(job.finishedAt)}</time></span>}
+                      <span>开始 <time dateTime={job.startedAt}>{formatBeijingTime(job.startedAt)}</time></span>
+                      {job.finishedAt && <span>结束 <time dateTime={job.finishedAt}>{formatBeijingTime(job.finishedAt)}</time></span>}
                       {job.agentId && <span>设备 {job.agentId}</span>}
                     </div>
-                    {job.reason && <p className="line-clamp-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">{job.reason}</p>}
+                    {job.reason && <p className="line-clamp-2 text-sm text-muted-foreground [overflow-wrap:anywhere]">{formatBeijingLog(job.reason)}</p>}
                   </div>
                   <Button variant="outline" size="sm" asChild>
                     <Link prefetch={false} href={{ pathname: `${historyPath}/${job.id}`, query: { page } }}>

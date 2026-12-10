@@ -7,9 +7,9 @@ import sys
 import time
 import wave
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 
+from echo_eval.time_display import beijing_iso
 
 class AudioPlayError(RuntimeError):
     pass
@@ -54,7 +54,7 @@ def play_audio_file(
     if not audio.is_file():
         raise AudioPlayError(f"音频文件不存在: {audio}")
 
-    started = datetime.now(timezone.utc).isoformat()
+    started = beijing_iso()
     t0 = time.time()
     backend = ""
 
@@ -86,7 +86,7 @@ def play_audio_file(
             "或在 configs/device.yaml 设置 capture.ffmpeg_path。"
         )
 
-    finished = datetime.now(timezone.utc).isoformat()
+    finished = beijing_iso()
     elapsed = time.time() - t0
     if timeout_sec is not None and elapsed > timeout_sec + 1:
         # informational only; play already finished

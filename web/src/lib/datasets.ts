@@ -1,4 +1,5 @@
 import fs from "fs";
+import { beijingIsoTimestamp } from "./beijing-time";
 import path from "path";
 import { randomUUID } from "node:crypto";
 import type { EvaluationLabel } from "./evaluation-label";
@@ -41,7 +42,7 @@ function builtinFromFile(id: string, name: string, filePath: string): DatasetMet
     name,
     filename: path.basename(filePath),
     storedPath: filePath,
-    uploadedAt: st.mtime.toISOString(),
+    uploadedAt: beijingIsoTimestamp(st.mtime),
     size: st.size,
     builtin: true,
     label: "sec-control",
@@ -87,7 +88,7 @@ export function listDatasets(): DatasetMeta[] {
       /* skip */
     }
   }
-  return out.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
+  return out.sort((a, b) => Date.parse(b.uploadedAt) - Date.parse(a.uploadedAt));
 }
 
 export function getDataset(id: string): DatasetMeta | null {
@@ -187,7 +188,7 @@ export async function saveUpload(file: File, label: EvaluationLabel = "sec-contr
     name: original,
     filename: storedName,
     storedPath,
-    uploadedAt: new Date().toISOString(),
+    uploadedAt: beijingIsoTimestamp(),
     size: buf.length,
     label,
   };

@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { RunStatusBadge } from "@/components/run-task-controls";
+import { parseBeijingTimestamp } from "@/lib/beijing-time";
 import { evaluationLabels, isEvaluationLabel, type EvaluationLabel } from "@/lib/evaluation-label";
 import type { JobPathLatency } from "@/lib/job-path-latency";
 import type { JobPathSuccess } from "@/lib/job-path-success";
@@ -36,7 +37,7 @@ function formatMediaGb(bytes: number) {
 
 function formatElapsedTime(startedAt?: string, finishedAt?: string) {
   if (!startedAt || !finishedAt) return null;
-  const seconds = Math.floor((Date.parse(finishedAt) - Date.parse(startedAt)) / 1000);
+  const seconds = Math.floor((parseBeijingTimestamp(finishedAt) - parseBeijingTimestamp(startedAt)) / 1000);
   if (!Number.isFinite(seconds) || seconds < 0) return null;
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor(seconds / 60) % 60;

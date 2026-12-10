@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowLeft, Camera, ClipboardCheck, FileText, ListChecks, Target } from "lucide-react";
+import { formatBeijingLog } from "@/lib/beijing-time";
 import { getCaseDetail, readJob } from "@/lib/jobs";
 import { loadJobPathLabels } from "@/lib/job-case-metadata";
 import { getJobCaseStatus, getManualCaseVerdict } from "@/lib/job-case-status";
@@ -184,7 +185,7 @@ export default async function CaseDetailPage({
             <summary className="cursor-pointer px-5 py-4 text-base font-semibold text-foreground marker:text-primary">
               <span className="ml-2 inline-flex items-center gap-2"><FileText className="size-4 text-primary" aria-hidden="true" />运行报告</span>
             </summary>
-            <pre className="mx-5 mb-5 whitespace-pre-wrap rounded-lg border bg-muted/40 p-4 text-sm leading-relaxed [overflow-wrap:anywhere]">{detail.report}</pre>
+            <pre className="mx-5 mb-5 whitespace-pre-wrap rounded-lg border bg-muted/40 p-4 text-sm leading-relaxed [overflow-wrap:anywhere]">{formatBeijingLog(detail.report)}</pre>
           </details>
         </Card>
       ) : null}

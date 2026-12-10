@@ -7,6 +7,7 @@ import { NextResponse } from "next/server";
 import { claimAgentEnvCheck, finishAgentEnvCheck, interruptAgentEnvCheck, pendingAgentEnvCheck, validEnvCheckId } from "@/lib/agent-env-check";
 import { connectAgentState, disconnectAgentState, getAgentState, reportedS50Ip, updateAgentState, type AgentState } from "@/lib/agent-state";
 import { isAgentBridgeRequest } from "@/lib/agent-bridge";
+import { beijingIsoTimestamp } from "@/lib/beijing-time";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
 import { agentTaskImagePath, agentTaskResult, mergeAgentTaskEvents } from "@/lib/cloud-agent-task";
 import type { EnvCheckItem } from "@/lib/env-check";
@@ -216,12 +217,12 @@ export async function POST(req: Request) {
     if (active) return json({ job: null, blocked: active.id });
     if (body.deviceOk !== true) return json({ job: null });
     const job = jobs.filter((entry) => queuedForAgent(entry, agentId, capabilities) && (entry.taskType !== "dialogue-voice" || body.voiceBatch === true))
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))[0];
     if (!job?.remote) return json({ job: null });
     // Claim and write occur synchronously in the single control-plane process.
     job.remote = { ...job.remote, targetAgentId: job.remote.targetAgentId ?? agentId, agentId, claimId: randomUUID() };
     job.status = "running";
-    job.startedAt = new Date().toISOString();
+    job.startedAt = beijingIsoTimestamp();
     job.note = undefined;
     writeJob(job);
     console.info("[cloud-job] claimed", { at: job.startedAt, jobId: job.id, agentId, attempt: job.remote.attempt });
@@ -338,7 +339,7 @@ export async function POST(req: Request) {
     }
     job.pauseState = undefined;
     job.note = undefined;
-    job.finishedAt = new Date().toISOString();
+    job.finishedAt = beijingIsoTimestamp();
     writeJob(job);
     const context = {
       at: job.finishedAt, jobId: job.id, agentId, attempt: job.remote?.attempt, status: job.status,

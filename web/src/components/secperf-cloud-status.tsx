@@ -1,4 +1,6 @@
 import { Badge } from "@/components/ui/badge";
+import { buttonVariants } from "@/components/ui/button";
+import { beijingIsoTimestamp, formatBeijingLog, formatBeijingTime, parseBeijingTimestamp } from "@/lib/beijing-time";
 import type { CloudSecperfEvidence } from "@/lib/secperf-cloud-types";
 
 const screenshotLabels = {
@@ -34,17 +36,14 @@ const executionMatchLabels = {
   window: "当前语料窗口中的唯一回包与云控计划",
 } satisfies Record<NonNullable<CloudSecperfEvidence["execution_match"]>, string>;
 
-const timeFormat = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai",
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  fractionalSecondDigits: 3,
-  hourCycle: "h23",
-});
+function logTimeInBeijing(line: string) {
+  const converted = formatBeijingLog(line);
+  if (/(^|\s)ts=\d{4}-\d{2}-\d{2}/.test(line)) return converted;
+  const epoch = /\bepochMs=(\d+)\b/.exec(line)?.[1];
+  if (!epoch) return converted;
+  const time = parseBeijingTimestamp(Number(epoch));
+  return Number.isFinite(time) ? `ts=${beijingIsoTimestamp(new Date(time))} ${converted}` : converted;
+}
 
 export function SecPerfCloudStatus({ evidence }: { evidence: CloudSecperfEvidence }) {
   const times = [
@@ -55,7 +54,7 @@ export function SecPerfCloudStatus({ evidence }: { evidence: CloudSecperfEvidenc
     { label: "云控开始时间", timestamp: evidence.execution_started_at },
     { label: "云控结束时间", timestamp: evidence.execution_finished_at },
   ].filter((entry): entry is { label: string; timestamp: string } =>
-    typeof entry.timestamp === "string" && Number.isFinite(Date.parse(entry.timestamp)),
+    typeof entry.timestamp === "string" && Number.isFinite(parseBeijingTimestamp(entry.timestamp)),
   );
   const fields = [
     { label: "云会话 ID", value: evidence.client_session_id, wide: true },
@@ -90,16 +89,16 @@ export function SecPerfCloudStatus({ evidence }: { evidence: CloudSecperfEvidenc
           {executionLabels[evidence.execution_status]}
         </Badge>
       </div>
-      {(fields.length > 0 || times.length > 0) && (
-        <details className="text-xs text-muted-foreground">
-          <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-            查看日志证据{times.length > 0 && "（北京时间）"}
-          </summary>
+      <details className="text-xs text-muted-foreground">
+        <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          查看日志证据{times.length > 0 && "（北京时间）"}
+        </summary>
+        {(fields.length > 0 || times.length > 0) && (
           <dl className="mt-2 grid gap-x-4 gap-y-2 rounded-md border bg-muted/30 p-2.5 sm:grid-cols-2">
             {times.map(({ label, timestamp }) => (
               <div key={label}>
                 <dt>{label}</dt>
-                <dd className="font-mono tabular-nums text-foreground"><time dateTime={timestamp}>{timeFormat.format(Date.parse(timestamp))}</time></dd>
+                <dd className="font-mono tabular-nums text-foreground"><time dateTime={timestamp}>{formatBeijingTime(timestamp, { milliseconds: true, preserveFraction: true })}</time></dd>
               </div>
             ))}
             {fields.map(({ label, value, wide }) => (
@@ -109,8 +108,18 @@ export function SecPerfCloudStatus({ evidence }: { evidence: CloudSecperfEvidenc
               </div>
             ))}
           </dl>
+        )}
+        <details className="mt-2 min-w-0">
+          <summary className={buttonVariants({ variant: "outline", size: "sm", className: "h-7 cursor-pointer px-2 text-xs" })}>
+            查看原始日志
+          </summary>
+          {evidence.raw_log_lines?.length ? (
+            <pre className="mt-2 max-h-72 overflow-auto rounded-md border bg-muted/30 p-2.5 font-mono text-xs text-foreground"
+              aria-label="原始日志（北京时间）">{evidence.raw_log_lines.map(logTimeInBeijing).join("\n")}</pre>
+          ) : <p className="mt-2">暂无此语料的原始日志。</p>}
+          {!!evidence.raw_log_omitted && <p className="mt-1">另有 {evidence.raw_log_omitted} 行超过展示上限。</p>}
         </details>
-      )}
+      </details>
     </div>
   );
 }

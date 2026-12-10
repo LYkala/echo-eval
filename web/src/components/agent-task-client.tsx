@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 
-const selectClassName = "block h-10 w-full rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+const selectClassName = "block h-10 w-full rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-70";
 
 async function requestJob(url: string, options?: RequestInit): Promise<AgentTaskView | null> {
   const response = await fetch(url, { ...options, cache: "no-store" });
@@ -127,7 +127,7 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
       <Card className="min-w-0">
         <CardHeader>
           <CardTitle>评测范围</CardTitle>
-          <CardDescription>根据 S50 截图发现并验证所选范围的可见操作。</CardDescription>
+          <CardDescription>先进入所选范围，再根据 S50 截图测试可见操作。</CardDescription>
         </CardHeader>
         <CardContent>
           <form className="space-y-4" onSubmit={start}>

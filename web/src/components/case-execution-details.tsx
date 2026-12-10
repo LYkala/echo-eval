@@ -1,4 +1,5 @@
 import { Badge } from "@/components/ui/badge";
+import { formatBeijingLog, formatBeijingTime, parseBeijingTimestamp } from "@/lib/beijing-time";
 
 const pathBadgeColors = new Map([
   ["快路径", "border-emerald-200 bg-emerald-100 text-emerald-800"],
@@ -6,22 +7,9 @@ const pathBadgeColors = new Map([
   ["慢路径", "border-orange-200 bg-orange-100 text-orange-900"],
 ]);
 
-const executionTime = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai",
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  hourCycle: "h23",
-});
-
 export function formatExecutionTime(iso?: string) {
-  if (!iso) return "—";
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return "—";
-  return <time dateTime={iso}>{executionTime.format(date)}</time>;
+  const time = parseBeijingTimestamp(iso);
+  return Number.isFinite(time) ? <time dateTime={iso}>{formatBeijingTime(time)}</time> : "—";
 }
 
 export function CasePathLabels({ pathLabels }: { pathLabels?: string[] }) {
@@ -72,7 +60,7 @@ export function CaseExecutionError({ reason }: { reason?: string }) {
   return (
     <div className="mt-2 rounded-md bg-rose-50 px-3 py-2 text-sm text-rose-900">
       <p className="font-medium">失败原因</p>
-      <p className="mt-0.5 whitespace-pre-wrap [overflow-wrap:anywhere]">{reason?.trim() || "执行记录未提供错误详情。"}</p>
+      <p className="mt-0.5 whitespace-pre-wrap [overflow-wrap:anywhere]">{reason?.trim() ? formatBeijingLog(reason.trim()) : "执行记录未提供错误详情。"}</p>
     </div>
   );
 }

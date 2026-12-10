@@ -6,6 +6,7 @@ import { notifyAgentGateway } from "./agent-bridge";
 import type { AgentEvent, AgentTaskSelection } from "./agent-task-types";
 import { hasActiveAgentTask } from "./agent-tasks";
 import { agentOfflineSince, getAgentState, selectReadyCloudAgent } from "./agent-state";
+import { beijingIsoTimestamp } from "./beijing-time";
 import { getCloudAgent } from "./cloud-agent-config";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
 import { getDataset, resolveDownload } from "./datasets";
@@ -177,7 +178,7 @@ export function markProgressInterrupted(
   label = "已停止"
 ): JobProgress | undefined {
   if (!progress?.cases?.length) return progress;
-  const interruptedAt = new Date().toISOString();
+  const interruptedAt = beijingIsoTimestamp();
   const cases = progress.cases.map((c) => {
     const deviceBusy = ["pending", "running"].includes(c.device_status || "");
     const judgeBusy = ["pending", "queued", "running", ""].includes(c.judge_status || "");
@@ -210,7 +211,7 @@ function reconcileStaleRunningJob(job: JobMeta): void {
     if (since === null || Date.now() - since < 60_000) return;
     job.status = "cancelled";
     job.completed = false;
-    job.finishedAt = new Date().toISOString();
+    job.finishedAt = beijingIsoTimestamp();
     job.note = job.taskType === "agent-task" ? "现场 Agent 离线超过 60 秒，任务已停止"
       : "现场 Agent 离线超过 60 秒，任务已停止，可选择用例重跑";
     delete job.pauseState;
@@ -227,7 +228,7 @@ function reconcileStaleRunningJob(job: JobMeta): void {
   live.delete(job.id);
   fs.rmSync(pausePath(job.id), { force: true });
   job.status = "cancelled";
-  job.finishedAt = job.finishedAt || new Date().toISOString();
+  job.finishedAt = job.finishedAt || beijingIsoTimestamp();
   job.error = job.error || "进程已退出，任务状态已自动回收（可重新重跑）";
   job.progress = markProgressInterrupted(readProgress(job.id) || job.progress, "已停止（进程退出）");
   if (job.progress) writeProgress(job.id, job.progress);
@@ -746,7 +747,7 @@ export function listJobs({ includeMetrics = true, includeAgentTasks = false } = 
   return Array.from(storedRunJobs())
     .filter((job) => includeAgentTasks || job.taskType !== "agent-task")
     .map((job) => hydrateJob(job, includeMetrics))
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
 export function agentHasActiveJob(agentId: string, includeQueued = false): boolean {
@@ -844,7 +845,7 @@ export function queueCloudAgentTask(task: string, agentId?: string, selection?: 
   const job: JobMeta = {
     id: newJobId(), taskType: "agent-task", agentTask: { task, selection, events: [] },
     datasetId: "", datasetName: "任务式评测", caseId: null, backend: "vl",
-    status: "queued", createdAt: new Date().toISOString(), results: [],
+    status: "queued", createdAt: beijingIsoTimestamp(), results: [],
     remote: { attempt: 1, targetAgentId }, note: "已加入队列，等待指定现场 Agent 领取",
   };
   writeJob(job);
@@ -1053,7 +1054,7 @@ export function createAndStartJob(opts: {
     caseId: opts.caseId || null,
     backend,
     status: "queued",
-    createdAt: new Date().toISOString(),
+    createdAt: beijingIsoTimestamp(),
     logPath,
     results: [],
     params,
@@ -1085,7 +1086,7 @@ export function createAndStartJob(opts: {
   }
 
   job.status = "running";
-  job.startedAt = new Date().toISOString();
+  job.startedAt = beijingIsoTimestamp();
   writeJob(job);
 
   const progressPath = path.join(dir, "progress.json");
@@ -1118,7 +1119,7 @@ export function createAndStartJob(opts: {
     }
     if (latest.pid !== child.pid) return;
     fs.rmSync(pausePath(id), { force: true });
-    latest.finishedAt = new Date().toISOString();
+    latest.finishedAt = beijingIsoTimestamp();
     latest.progress = readProgress(id);
 
     // Parse summary from log or newest batch summary
@@ -1284,7 +1285,7 @@ export function rerunJobOverwrite(
   if (datasetPath !== datasetSourcePath) fs.copyFileSync(datasetPath, datasetSourcePath);
   const logPath = job.logPath || path.join(dir, "run.log");
   const rerunIds = new Set(caseIds);
-  const queuedAt = new Date().toISOString();
+  const queuedAt = beijingIsoTimestamp();
   const pendingProgress = mergeProgressForRerun(previousProgress, {
     total: caseIds.length,
     done: 0,
@@ -1404,7 +1405,7 @@ export function rerunJobOverwrite(
     }
     if (latest.pid !== child.pid) return;
     fs.rmSync(pausePath(job.id), { force: true });
-    latest.finishedAt = new Date().toISOString();
+    latest.finishedAt = beijingIsoTimestamp();
     latest.caseId = originalCaseId;
 
     let newRows: JobCaseResult[] = [];
@@ -1624,7 +1625,7 @@ export function purgeJobMedia(id: string): PurgeMediaResult {
   }
 
   job.mediaPurged = true;
-  job.mediaPurgedAt = new Date().toISOString();
+  job.mediaPurgedAt = beijingIsoTimestamp();
   job.mediaBytesFreed = (job.mediaBytesFreed || 0) + bytesFreed;
   writeJob(job);
   return { jobId: id, ok: true, bytesFreed, pathsRemoved, job };
@@ -1667,7 +1668,7 @@ export function cancelJob(id: string, options?: { includeAgentTasks?: boolean })
     const alreadyStopping = job.remote.command === "stop";
     if (job.status === "queued") {
       job.status = "cancelled";
-      job.finishedAt = new Date().toISOString();
+      job.finishedAt = beijingIsoTimestamp();
       delete job.note;
     } else {
       job.remote.command = "stop";
@@ -1691,7 +1692,7 @@ export function cancelJob(id: string, options?: { includeAgentTasks?: boolean })
   const harvested = harvestJobResults(job);
   if (harvested.length) recountJob(job, harvested);
   job.status = "cancelled";
-  job.finishedAt = new Date().toISOString();
+  job.finishedAt = beijingIsoTimestamp();
   job.progress = markProgressInterrupted(job.progress);
   if (job.progress) writeProgress(id, job.progress);
   writeJob(job);

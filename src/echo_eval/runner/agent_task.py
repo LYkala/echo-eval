@@ -5,7 +5,6 @@ import argparse
 import json
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
@@ -18,6 +17,7 @@ from echo_eval.judge.model_config import ModelConfigError, load_vl_eval_config
 from echo_eval.judge.schema import parse_json_content
 from echo_eval.runner.agent_coverage import CoverageError, run_coverage
 from echo_eval.runner.agent_scope import configured_agent_apps, resolve_agent_scope
+from echo_eval.time_display import beijing_iso
 
 
 MAX_STEPS = 12
@@ -62,7 +62,7 @@ class AgentTaskError(RuntimeError):
 
 
 def _event(emit: Emit, kind: str, **fields: Any) -> None:
-    emit({"type": kind, "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), **fields})
+    emit({"type": kind, "at": beijing_iso(timespec="milliseconds"), **fields})
 
 
 def _elapsed_ms(started: float) -> int:

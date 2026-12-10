@@ -4,6 +4,7 @@ import type { AgentCoverage, AgentEvent, AgentTaskView } from "@/lib/agent-task-
 import { SecPerfCloudStatus } from "@/components/secperf-cloud-status";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { formatBeijingLog, formatBeijingTime } from "@/lib/beijing-time";
 
 const statusLabels: Record<AgentTaskView["status"], string> = {
   queued: "排队中",
@@ -14,12 +15,7 @@ const statusLabels: Record<AgentTaskView["status"], string> = {
   cancelled: "已停止",
 };
 
-const clock = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3, hourCycle: "h23",
-});
-const dateTime = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-});
+const clock = { date: false, milliseconds: true };
 
 function duration(ms: number) {
   return ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(2)} 秒`;
@@ -34,11 +30,6 @@ function phaseBadge(status: AgentTaskView["status"]) {
 
 export function AgentTaskStatusBadge({ status }: { status: AgentTaskView["status"] }) {
   return <Badge variant={phaseBadge(status)}>{statusLabels[status]}</Badge>;
-}
-
-export function formatAgentTaskDateTime(value: string): string {
-  const time = new Date(value);
-  return Number.isNaN(time.getTime()) ? value : dateTime.format(time);
 }
 
 type Attempt = { screenshot?: AgentEvent; verification?: AgentEvent };
@@ -123,14 +114,14 @@ function StepLog({ id, step, running }: { id: string; step: Step; running: boole
         </div>
         {step.generated?.expected && <p className="break-words text-sm text-muted-foreground">预期效果 · {step.generated.expected}</p>}
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
-          {step.generated && <span>生成时间 <time dateTime={step.generated.at}>{clock.format(new Date(step.generated.at))}</time></span>}
-          {step.dispatch && <span>下发完成 <time dateTime={step.dispatch.at}>{clock.format(new Date(step.dispatch.at))}</time></span>}
+          {step.generated && <span>生成时间 <time dateTime={step.generated.at}>{formatBeijingTime(step.generated.at, clock)}</time></span>}
+          {step.dispatch && <span>下发完成 <time dateTime={step.dispatch.at}>{formatBeijingTime(step.dispatch.at, clock)}</time></span>}
           {step.dispatch?.elapsedMs != null && <span>下发耗时 {duration(step.dispatch.elapsedMs)}</span>}
           {completed && latest?.elapsedMs != null && <span>执行至验证完成 {duration(latest.elapsedMs)}</span>}
         </div>
         {step.secperf?.cloud && <SecPerfCloudStatus evidence={step.secperf.cloud} />}
         {step.secperf?.error && (
-          <p className="break-words text-xs text-muted-foreground">SecPerf 读取失败 · {step.secperf.error}</p>
+          <p className="break-words text-xs text-muted-foreground">SecPerf 读取失败 · {formatBeijingLog(step.secperf.error)}</p>
         )}
       </div>
       {step.generated?.image && (
@@ -155,11 +146,11 @@ function StepLog({ id, step, running }: { id: string; step: Step; running: boole
                 </div>
                 {shot && <Screenshot id={id} image={shot} label={`第 ${step.number} 步第 ${number} 次验证截图`} />}
                 <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
-                  {screenshot && <span>截图时间 <time dateTime={screenshot.at}>{clock.format(new Date(screenshot.at))}</time></span>}
-                  {verification && <span>验证时间 <time dateTime={verification.at}>{clock.format(new Date(verification.at))}</time></span>}
+                  {screenshot && <span>截图时间 <time dateTime={screenshot.at}>{formatBeijingTime(screenshot.at, clock)}</time></span>}
+                  {verification && <span>验证时间 <time dateTime={verification.at}>{formatBeijingTime(verification.at, clock)}</time></span>}
                   {verification?.elapsedMs != null && <span>执行至验证 {duration(verification.elapsedMs)}</span>}
                 </div>
-                {verification?.reason && <p className="[overflow-wrap:anywhere] text-sm text-muted-foreground">{verification.reason}</p>}
+                {verification?.reason && <p className="[overflow-wrap:anywhere] text-sm text-muted-foreground">{formatBeijingLog(verification.reason)}</p>}
               </li>
             );
           })}
@@ -188,8 +179,8 @@ function EntryLog({ id, event, duplicateImage }: { id: string; event: AgentEvent
         {event.outcome === "passed" && <Badge variant="pass">已就绪</Badge>}
       </div>
       {event.utterance && <p className="text-sm">入口语料 · {event.utterance}</p>}
-      {event.reason && <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{event.reason}</p>}
-      <time dateTime={event.at} className="block text-xs tabular-nums text-muted-foreground">{clock.format(new Date(event.at))}</time>
+      {event.reason && <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{formatBeijingLog(event.reason)}</p>}
+      <time dateTime={event.at} className="block text-xs tabular-nums text-muted-foreground">{formatBeijingTime(event.at, clock)}</time>
       {event.image && event.image !== duplicateImage && (
         <div className="max-w-sm"><Screenshot id={id} image={event.image} label={`${title}截图`} /></div>
       )}
@@ -204,11 +195,11 @@ function DiscoveryLog({ id, event }: { id: string; event: AgentEvent }) {
       <summary className="cursor-pointer rounded-lg px-3 py-2.5 text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         发现 {candidates.length} 项可见操作
         {event.page && <span className="ml-2 font-normal text-muted-foreground">· {event.page}</span>}
-        <time dateTime={event.at} className="ml-2 text-xs font-normal tabular-nums text-muted-foreground">{clock.format(new Date(event.at))}</time>
+        <time dateTime={event.at} className="ml-2 text-xs font-normal tabular-nums text-muted-foreground">{formatBeijingTime(event.at, clock)}</time>
       </summary>
       <div className="space-y-3 border-t p-3">
         {event.image && <div className="max-w-sm"><Screenshot id={id} image={event.image} label="控件识别截图" /></div>}
-        {event.reason && <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{event.reason}</p>}
+        {event.reason && <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{formatBeijingLog(event.reason)}</p>}
         {candidates.length > 0 && (
           <ul className="divide-y" aria-label="已识别操作">
             {candidates.map((candidate, index) => (
@@ -236,6 +227,7 @@ export function AgentTaskExecution({ job, loading = false, connectionError = "" 
   const running = job?.status === "running" || job?.status === "queued";
   const timeline = buildTimeline(job?.events ?? []);
   const { coverage } = timeline;
+  const reason = job?.reason || timeline.result?.reason;
 
   return (
     <Card className="min-w-0">
@@ -249,14 +241,14 @@ export function AgentTaskExecution({ job, loading = false, connectionError = "" 
             <CardDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{job.task}</CardDescription>
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
               {job.agentId && <span>现场设备 {job.agentId}</span>}
-              <span>{job.status === "queued" ? "排队" : "开始"} <time dateTime={job.startedAt}>{formatAgentTaskDateTime(job.startedAt)}</time></span>
-              {job.finishedAt && <span>结束 <time dateTime={job.finishedAt}>{formatAgentTaskDateTime(job.finishedAt)}</time></span>}
+              <span>{job.status === "queued" ? "排队" : "开始"} <time dateTime={job.startedAt}>{formatBeijingTime(job.startedAt)}</time></span>
+              {job.finishedAt && <span>结束 <time dateTime={job.finishedAt}>{formatBeijingTime(job.finishedAt)}</time></span>}
               {timeline.result?.elapsedMs != null && <span>总耗时 {duration(timeline.result.elapsedMs)}</span>}
             </div>
           </>
         )}
         <div aria-live="polite" className="empty:hidden">
-          {job && (job.reason || timeline.result?.reason) && <p className="mt-1 [overflow-wrap:anywhere] text-sm">{job.reason || timeline.result?.reason}</p>}
+          {job && reason && <p className="mt-1 [overflow-wrap:anywhere] text-sm">{formatBeijingLog(reason)}</p>}
           {connectionError && <p role="status" className="mt-1 text-sm text-destructive">{connectionError}</p>}
         </div>
       </CardHeader>
@@ -277,7 +269,7 @@ export function AgentTaskExecution({ job, loading = false, connectionError = "" 
             <div className="space-y-2.5 border-t px-5 py-4 sm:px-6">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <h3 className="text-sm font-semibold">S50 初始截图</h3>
-                <time dateTime={timeline.initial.at} className="text-xs tabular-nums text-muted-foreground">{clock.format(new Date(timeline.initial.at))}</time>
+                <time dateTime={timeline.initial.at} className="text-xs tabular-nums text-muted-foreground">{formatBeijingTime(timeline.initial.at, clock)}</time>
               </div>
               <div className="max-w-md"><Screenshot id={job.id} image={timeline.initial.image} label="S50 初始截图" /></div>
             </div>

@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
+import { beijingIsoTimestamp } from "@/lib/beijing-time";
 import { writeDatasetMeta, type DatasetMeta } from "@/lib/datasets";
 import { isEvaluationLabel } from "@/lib/evaluation-label";
 import { datasetsRoot, repoRoot } from "@/lib/paths";
@@ -65,7 +66,7 @@ export async function POST(req: Request) {
       const { caseCount, roundCount, audioCount } = JSON.parse(stdout);
       const meta: DatasetMeta = {
         id, name, filename: "dataset.zip", storedPath: file, kind: "dialogue-voice", label, size,
-        sha256: digest.digest("hex"), uploadedAt: new Date().toISOString(), caseCount, roundCount, audioCount,
+        sha256: digest.digest("hex"), uploadedAt: beijingIsoTimestamp(), caseCount, roundCount, audioCount,
       };
       writeDatasetMeta(dir, meta);
       try { fs.rmSync(uploadFile, { force: true }); } catch { /* An already completed upload cannot resume. */ }

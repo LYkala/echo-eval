@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { beijingIsoTimestamp } from "@/lib/beijing-time";
 import { runEnvCheck } from "@/lib/env-check";
 import { ensureDemoJob } from "@/lib/jobs";
 
@@ -18,7 +19,7 @@ export async function GET() {
         ok: false,
         demoMode: true,
         items: [],
-        checkedAt: new Date().toISOString(),
+        checkedAt: beijingIsoTimestamp(),
         error: String(e),
       },
       { status: 500 }

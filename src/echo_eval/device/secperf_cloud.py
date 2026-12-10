@@ -2,11 +2,21 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, NamedTuple
+
+from echo_eval.time_display import beijing_iso
 
 
-SecPerfEvent = tuple[int, dict[str, str]]
+class SecPerfEvent(NamedTuple):
+    epoch_ms: int
+    fields: dict[str, str]
+    line_number: int
+    raw_line: str
+
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MAX_RAW_LOG_LINES = 64
+_MAX_RAW_LOG_CHARS = 24_000
 _UPLOAD_EVENTS = {
     "SCREENSHOT_UPLOAD_OK": "uploaded",
     "SCREENSHOT_UPLOAD_FAILED": "failed",
@@ -16,7 +26,7 @@ _BUSINESS_REPLIES = {"UserOutput", "TaskStatusReport"}
 
 
 def _time(ms: int) -> str:
-    return (_EPOCH + timedelta(milliseconds=ms)).isoformat()
+    return beijing_iso(_EPOCH + timedelta(milliseconds=ms))
 
 
 def _identifier(value: str | None) -> str | None:
@@ -41,6 +51,58 @@ def _summary(session_status: str) -> dict[str, Any]:
     }
 
 
+def _attach_logs(evidence: dict[str, Any], events: list[SecPerfEvent]) -> None:
+    # Preserve the captured lines exactly. Keep evidence from both ends if
+    # repeated streaming replies exceed the storage budget.
+    ordered = sorted({event.line_number: event for event in events}.values(),
+                     key=lambda event: (event.epoch_ms, event.line_number))
+    if not ordered:
+        return
+    selected = []
+    remaining_chars = _MAX_RAW_LOG_CHARS
+    left, right = 0, len(ordered) - 1
+    take_tail = False
+    while left <= right and len(selected) < _MAX_RAW_LOG_LINES:
+        if take_tail:
+            event = ordered[right]
+            right -= 1
+        else:
+            event = ordered[left]
+            left += 1
+        take_tail = not take_tail
+        size = len(event.raw_line) + 1
+        if size <= remaining_chars:
+            selected.append(event)
+            remaining_chars -= size
+    selected.sort(key=lambda event: (event.epoch_ms, event.line_number))
+    evidence["raw_log_lines"] = [event.raw_line for event in selected]
+    if len(selected) < len(ordered):
+        evidence["raw_log_omitted"] = len(ordered) - len(selected)
+
+
+def _plan_logs(events: list[SecPerfEvent], plan: str) -> list[SecPerfEvent]:
+    active_threads: set[str] = set()
+    related = []
+    for event in events:
+        fields = event.fields
+        stage = fields.get("stage")
+        thread = fields.get("thread", "")
+        event_plan = fields.get("plan")
+        if stage == "CONTROL":
+            if event_plan == plan:
+                related.append(event)
+            if fields.get("event") == "START":
+                if event_plan == plan:
+                    active_threads.add(thread)
+                else:
+                    active_threads.discard(thread)
+            elif fields.get("event") == "END" and (event_plan == plan or not event_plan):
+                active_threads.discard(thread)
+        elif stage == "ACTION" and (event_plan == plan or (not event_plan and thread in active_threads)):
+            related.append(event)
+    return related
+
+
 def _cloud_execution(
     events: list[SecPerfEvent],
     plan_events: dict[str, list[int]],
@@ -50,7 +112,7 @@ def _cloud_execution(
 ) -> tuple[str | None, str | None]:
     explicit = [
         plan for plan, indices in plan_events.items()
-        if session and {_identifier(events[i][1].get("clientSessionId")) for i in indices} - {None} == {session}
+        if session and {_identifier(events[i].fields.get("clientSessionId")) for i in indices} - {None} == {session}
     ]
     if len(explicit) == 1:
         return explicit[0], "session_id"
@@ -58,7 +120,7 @@ def _cloud_execution(
         return None, None
     plan, indices = next(iter(plan_events.items()))
     if any(
-        (event_session := _identifier(events[i][1].get("clientSessionId"))) and event_session != session
+        (event_session := _identifier(events[i].fields.get("clientSessionId"))) and event_session != session
         for i in indices
     ):
         return None, None
@@ -66,14 +128,14 @@ def _cloud_execution(
         return plan, "trace"
     if not session or request_index is None:
         return None, None
-    start = next((i for i in indices if events[i][1].get("event") == "START"), None)
+    start = next((i for i in indices if events[i].fields.get("event") == "START"), None)
     if start is None or start <= request_index:
         return None, None
     # Compact logs do not put the session ID on CONTROL. Only associate a
     # single cloud plan with a single completed reply before its START.
     completed = [
-        fields for _, fields in events[request_index + 1:start]
-        if fields.get("stage") == "CLOUD" and fields.get("event") == "RX_RECEIVED"
+        fields for entry in events[request_index + 1:start]
+        if (fields := entry.fields).get("stage") == "CLOUD" and fields.get("event") == "RX_RECEIVED"
         and fields.get("messageType") == "UserOutput" and fields.get("streamStatus") == "Completed"
     ]
     if len(completed) == 1 and completed[0].get("clientSessionId") == session:
@@ -83,13 +145,15 @@ def _cloud_execution(
 
 def summarize_cloud(
     events: list[SecPerfEvent], *, traced: bool = False, later_replies: tuple[SecPerfEvent, ...] = (),
+    input_events: tuple[SecPerfEvent, ...] = (),
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Return evidence and the associated cloud plan, when either is observed."""
     uploads: list[int] = []
     requests: list[int] = []
     unavailable: int | None = None
     plans: dict[str, list[int]] = {}
-    for i, (_, fields) in enumerate(events):
+    for i, entry in enumerate(events):
+        fields = entry.fields
         stage, event, plan = fields.get("stage"), fields.get("event"), fields.get("plan", "")
         if stage == "CLOUD":
             if event in _UPLOAD_EVENTS:
@@ -103,12 +167,17 @@ def summarize_cloud(
 
     seeds = uploads + requests
     sessions = {
-        session for i in seeds if (session := _identifier(events[i][1].get("clientSessionId")))
+        session for i in seeds if (session := _identifier(events[i].fields.get("clientSessionId")))
     }
+    related = list(input_events)
     if len(sessions) > 1:
-        return _summary("ambiguous"), None
+        evidence = _summary("ambiguous")
+        _attach_logs(evidence, related)
+        return evidence, None
     if not sessions and unavailable is not None and not seeds and not (traced and plans):
-        return {**_summary("unavailable"), "observed_at": _time(events[unavailable][0])}, None
+        evidence = {**_summary("unavailable"), "observed_at": _time(events[unavailable].epoch_ms)}
+        _attach_logs(evidence, [*related, events[unavailable]])
+        return evidence, None
     if not seeds and not (traced and plans):
         return None, None
 
@@ -117,22 +186,23 @@ def summarize_cloud(
     request_index = None
     if session:
         evidence["client_session_id"] = session
-        session_requests = [i for i in requests if events[i][1].get("clientSessionId") == session]
+        session_requests = [i for i in requests if events[i].fields.get("clientSessionId") == session]
         request_index = session_requests[-1] if session_requests else None
-        session_uploads = [i for i in uploads if events[i][1].get("clientSessionId") == session]
+        session_uploads = [i for i in uploads if events[i].fields.get("clientSessionId") == session]
+        related.extend(events[i] for i in (*session_uploads, *session_requests))
 
         attached = None
         matching_upload = None
         if request_index is not None:
-            request_ms, request = events[request_index]
+            request = events[request_index].fields
             file_reference = request.get("fileUUID")
             attached = _identifier(file_reference)
             matching_upload = next((
                 i for i in reversed(session_uploads) if i < request_index and attached
-                and events[i][1].get("event") == "SCREENSHOT_UPLOAD_OK"
-                and events[i][1].get("fileUUID") == attached
+                and events[i].fields.get("event") == "SCREENSHOT_UPLOAD_OK"
+                and events[i].fields.get("fileUUID") == attached
             ), None)
-            evidence["request_at"] = _time(request_ms)
+            evidence["request_at"] = _time(events[request_index].epoch_ms)
             evidence["request_status"] = (
                 "sent_with_image" if matching_upload is not None
                 else "sent_without_image" if file_reference == "-"
@@ -146,11 +216,11 @@ def summarize_cloud(
             upload_index = matching_upload if matching_upload is not None else (
                 preceding_uploads[-1] if preceding_uploads else session_uploads[-1]
             )
-            upload_ms, upload = events[upload_index]
+            upload = events[upload_index].fields
             status = _UPLOAD_EVENTS[upload["event"]]
             if status == "uploaded" and not _identifier(upload.get("fileUUID")):
                 status = "not_observed"
-            evidence.update(screenshot_status=status, screenshot_at=_time(upload_ms))
+            evidence.update(screenshot_status=status, screenshot_at=_time(events[upload_index].epoch_ms))
             for field, key in (("reason", "screenshot_reason"), ("fileUUID", "screenshot_file_uuid")):
                 if value := _identifier(upload.get(field)):
                     evidence[key] = value
@@ -160,15 +230,17 @@ def summarize_cloud(
         after = request_index if request_index is not None else min(session_uploads)
         # Once a unique session is identified, a reply can still be safely
         # attributed after another utterance starts. Untagged plans cannot.
-        reply = next((
-            (ms, fields) for ms, fields in (*events[after + 1:], *later_replies)
-            if ms >= events[after][0] and fields.get("stage") == "CLOUD"
+        replies = [
+            entry for entry in (*events[after + 1:], *later_replies)
+            if entry.epoch_ms >= events[after].epoch_ms and (fields := entry.fields).get("stage") == "CLOUD"
             and fields.get("clientSessionId") == session and _business_reply(fields)
-        ), None)
-        if reply:
-            reply_ms, fields = reply
+        ]
+        related.extend(replies)
+        if replies:
+            reply = replies[0]
+            fields = reply.fields
             evidence.update(
-                reply_status="received", reply_at=_time(reply_ms), reply_message_type=fields["messageType"],
+                reply_status="received", reply_at=_time(reply.epoch_ms), reply_message_type=fields["messageType"],
             )
             if task_id := _identifier(fields.get("taskId")):
                 evidence["reply_task_id"] = task_id
@@ -176,16 +248,19 @@ def summarize_cloud(
     plan, match = _cloud_execution(events, plans, session, request_index, traced)
     if plan:
         evidence.update(execution_plan=plan, execution_match=match)
+        related.extend(_plan_logs(events, plan))
         for i in plans[plan]:
-            ms, fields = events[i]
+            entry = events[i]
+            fields = entry.fields
             if fields.get("event") == "START":
-                evidence.update(execution_status="started", execution_started_at=_time(ms))
+                evidence.update(execution_status="started", execution_started_at=_time(entry.epoch_ms))
                 continue
             success = fields.get("success")
             if success in ("true", "false"):
                 evidence["execution_status"] = "succeeded" if success == "true" else "failed"
-            evidence["execution_finished_at"] = _time(ms)
+            evidence["execution_finished_at"] = _time(entry.epoch_ms)
             actions = fields.get("actions", "").strip("[]")
             if actions:
                 evidence["execution_actions"] = [action.strip() for action in actions.split(",") if action.strip()]
+    _attach_logs(evidence, related)
     return evidence, plan

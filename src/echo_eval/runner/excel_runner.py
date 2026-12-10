@@ -68,6 +68,7 @@ from echo_eval.stimulus.audio import play_audio_file
 from echo_eval.stimulus.cloud_tts import CloudTtsLibrary, task_tts_library
 from echo_eval.stimulus.tts import TtsResult, synthesize_with_library, wav_duration_sec
 from echo_eval.stimulus.wake_audio import WakeRecordingUnavailable, select_wake_audio
+from echo_eval.time_display import beijing_iso
 
 JudgeBackend = Literal["auto", "vl", "mock"]
 _WAKE_DIRECT_WAIT_SEC = 2.0
@@ -532,7 +533,7 @@ def _capture_one_case(
     judge_backend: JudgeBackend,
     wake_audio_cache: _WakeAudioCache | None,
 ) -> _DeviceCapture:
-    device_started_at = datetime.now(timezone.utc).isoformat()
+    device_started_at = beijing_iso()
     _prog_device(
         case,
         index=case_index,
@@ -782,7 +783,7 @@ def _capture_one_case(
         if observed < last_device_time:
             raise AdbError(f"设备系统时间回拨（{phase}），无法对齐指令与录屏")
         last_device_time = observed
-        return observed.isoformat(), round((observed - recording_reference).total_seconds(), 3)
+        return beijing_iso(observed), round((observed - recording_reference).total_seconds(), 3)
 
     try:
         for attempt in range(2 if use_scrcpy else 1):
@@ -824,7 +825,7 @@ def _capture_one_case(
             break
 
         last_device_time = recording_reference
-        timeline["record_started_at"] = recording_reference.isoformat()
+        timeline["record_started_at"] = beijing_iso(recording_reference)
         if recording_volume_settings:
             # scrcpy's output capture can move the media stream to an output
             # with its own volume index. Set the same baseline on that output.
@@ -1339,7 +1340,7 @@ def _capture_one_case(
     timeline["return_home_after_pull"] = home_after_pull
     if cfg.run.mute_after_case:
         timeline["volume_reset_after_case"] = _reset_case_volume(adb, case.case_id)
-    timeline["device_finished_at"] = datetime.now(timezone.utc).isoformat()
+    timeline["device_finished_at"] = beijing_iso()
     (run_dir / "timeline.json").write_text(
         json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -1855,7 +1856,7 @@ def run_excel(
     )
     summary = BatchSummary(
         excel=str(Path(excel_path).resolve()),
-        started_at=datetime.now(timezone.utc).isoformat(),
+        started_at=beijing_iso(),
     )
     total = len(cases)
     async_mode = bool(cfg.run.judge_async)
@@ -2050,7 +2051,7 @@ def run_excel(
             summary.results.append(results_by_index[idx])
         finish_batch()
 
-    summary.finished_at = datetime.now(timezone.utc).isoformat()
+    summary.finished_at = beijing_iso()
     out_dir = cfg.capture.local_root() / f"batch_{_run_id()}"
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_path = out_dir / "summary.json"

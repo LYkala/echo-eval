@@ -5,7 +5,6 @@ import hashlib
 import json
 import shutil
 from collections.abc import Callable
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +16,14 @@ from echo_eval.stimulus.tts import (
     synthesize,
     wav_duration_sec,
 )
+from echo_eval.time_display import beijing_iso
 
 INDEX_NAME = "index.json"
 DEFAULT_LIBRARY_DIR = "assets/tts_library"
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return beijing_iso()
 
 
 def text_hash(text: str) -> str:

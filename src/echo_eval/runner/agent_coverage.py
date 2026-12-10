@@ -5,11 +5,12 @@ import re
 import time
 import unicodedata
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from echo_eval.device.secperf import summarize_secperf
+from echo_eval.time_display import beijing_iso
 
 
 MAX_ACTIONS = 24
@@ -164,7 +165,7 @@ def run_coverage(
     parent_image: Path | None = None
 
     def event(kind: str, **fields: Any) -> None:
-        emit({"type": kind, "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), **fields})
+        emit({"type": kind, "at": beijing_iso(timespec="milliseconds"), **fields})
 
     def finish(outcome: str, reason: str) -> None:
         event(
@@ -251,8 +252,8 @@ def run_coverage(
             summary = summarize_secperf(
                 raw, [{
                     "index": step, "text": utterance,
-                    "broadcast_started_at": start.isoformat(),
-                    "broadcast_returned_at": end.isoformat(),
+                    "broadcast_started_at": beijing_iso(start),
+                    "broadcast_returned_at": beijing_iso(end),
                 }],
                 text_mode=True, enabled=False, window_sec=time.monotonic() - end_observed,
             )

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Union
 
 from echo_eval.cases.excel_cases import EvalCase, _expected_chunks_from_cell, _rows_from_csv, parse_cases_file
+from echo_eval.time_display import beijing_iso
 
 
 EVIDENCE_HEADERS = ("时延起点", "时延终点", "时延", "实际执行类型", "截图上传", "业务报文", "云侧回包", "云控执行")
@@ -40,7 +41,6 @@ CLOUD_STAGE_TEXT = {
 CLOUD_SESSION_TEXT = {
     "unavailable": "云会话不可用", "ambiguous": "云链路归属不明确", "unconfirmed": "云会话未确认",
 }
-DISPLAY_TIMEZONE = timezone(timedelta(hours=8))
 CellValue = Union[str, float, None]
 
 
@@ -151,8 +151,8 @@ def _datetime(value: Any) -> datetime | None:
 def _timestamp(reference: datetime | None, offset: float | None, *, exact: bool = False) -> str | None:
     if reference is None or offset is None:
         return None
-    stamp = (reference + timedelta(seconds=offset)).astimezone(DISPLAY_TIMEZONE)
-    return stamp.isoformat(timespec="microseconds" if exact and stamp.microsecond % 1000 else "milliseconds")
+    stamp = reference + timedelta(seconds=offset)
+    return beijing_iso(stamp, timespec="microseconds" if exact and stamp.microsecond % 1000 else "milliseconds")
 
 
 def _step_latency(step: dict, fallback: dict, recording_start: datetime | None) -> tuple[CellValue, ...]:

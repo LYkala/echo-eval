@@ -10,6 +10,7 @@ import type {
   AgentTaskSummary,
   AgentTaskView,
 } from "./agent-task-types";
+import { beijingIsoTimestamp } from "./beijing-time";
 import { ensureDir, repoRoot, webDataRoot } from "./paths";
 import { pythonChildEnv } from "./python-env";
 
@@ -147,12 +148,11 @@ function finishTask(
     reason = `任务进程异常退出（退出码 ${exitCode}）。`;
   }
 
+  const finished = new Date(result?.at || Date.now());
   const finalized: AgentTaskRecord = {
-    id: record.id,
-    task: record.task,
-    startedAt: record.startedAt,
+    ...taskSummary(record),
     status,
-    finishedAt: result?.at || new Date().toISOString(),
+    finishedAt: beijingIsoTimestamp(Number.isFinite(finished.getTime()) ? finished : undefined),
     reason,
   };
   writeRecord(finalized);
@@ -210,8 +210,9 @@ export function agentTaskName(selection: AgentTaskSelection): string {
 export function startAgentTask(task: string, selection?: AgentTaskSelection): AgentTaskView {
   if (hasActiveAgentTask()) throw new Error("已有任务式评测在运行，请先等待或停止该任务。");
 
-  const startedAt = new Date().toISOString();
-  const id = `agent_${startedAt.replace(/[:.]/g, "-")}_${randomUUID()}`;
+  const started = new Date();
+  const startedAt = beijingIsoTimestamp(started);
+  const id = `agent_${started.toISOString().replace(/[:.]/g, "-")}_${randomUUID()}`;
   const directory = taskDirectory(id);
   ensureDir(directory);
   const record: AgentTaskRecord = { id, task, selection, status: "running", startedAt };
@@ -224,7 +225,7 @@ export function startAgentTask(task: string, selection?: AgentTaskSelection): Ag
     stdout = fs.openSync(logPath(id), "a");
     stderr = fs.openSync(path.join(directory, "worker.log"), "a");
     child = spawn(
-      process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3"),
+      pythonBin(),
       ["-B", "-m", "echo_eval.runner.agent_task", "--run-dir", directory],
       { cwd: repoRoot(), env: pythonChildEnv(), stdio: ["pipe", stdout, stderr], windowsHide: true },
     );
@@ -250,7 +251,7 @@ export function startAgentTask(task: string, selection?: AgentTaskSelection): Ag
     if (stdout !== undefined) fs.closeSync(stdout);
     if (stderr !== undefined) fs.closeSync(stderr);
   }
-  return { id, task, status: "running", startedAt, events: [] };
+  return { ...taskSummary(record), events: [] };
 }
 
 export function stopAgentTask(id: string): AgentTaskView | null {
@@ -262,7 +263,8 @@ export function stopAgentTask(id: string): AgentTaskView | null {
 
 export async function readAgentTaskImage(id: string, image: string): Promise<Buffer | null> {
   if (!taskIdPattern.test(id) || !imageNamePattern.test(image) || !readRecord(id)) return null;
-  if (!readEvents(id).some((event) => event.type === "screenshot" && event.image === image)) return null;
+  if (!readEvents(id).some((event) => event.image === image &&
+    (event.type === "screenshot" || event.type === "entry" || event.type === "discovery" || event.type === "step"))) return null;
 
   try {
     const directory = await fs.promises.realpath(taskDirectory(id));

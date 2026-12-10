@@ -9,6 +9,8 @@ const taskIdPattern = /^job_[0-9A-Za-z_-]{1,96}$/;
 const maxSteps = 12;
 const maxAttempts = 4;
 const maxEvents = 2 + maxSteps * (2 + 2 * maxAttempts);
+const maxRawLogLines = 64;
+const maxRawLogChars = 24_000;
 const imageNamePattern = /^(?:initial|step-(?:0[1-9]|1[0-2])-attempt-0[1-4])\.png$/;
 const coverageImageNamePattern = /^(?:initial|restore)-[0-9]{2}-0[1-4]\.png$|^(?:before-[0-9]{2,3}|step-(?:0[1-9]|1[0-9]|2[0-4])-attempt-0[1-4])\.png$/;
 const statusByJob: Record<JobMeta["status"], AgentTaskStatus> = {
@@ -122,6 +124,18 @@ function parseCloudEvidence(value: unknown): CloudSecperfEvidence | undefined {
   }
   if (Array.isArray(row.execution_actions)) {
     output.execution_actions = row.execution_actions.filter((action): action is string => eventText(action, 240)).slice(0, 48);
+  }
+  if (Array.isArray(row.raw_log_lines) && row.raw_log_lines.length <= maxRawLogLines) {
+    let remaining = maxRawLogChars;
+    const bounded = row.raw_log_lines.every((line) => {
+      if (!eventText(line, remaining - 1)) return false;
+      remaining -= Array.from(line).length + 1;
+      return true;
+    });
+    if (bounded) {
+      output.raw_log_lines = row.raw_log_lines;
+      if (integerInRange(row.raw_log_omitted, 0, Number.MAX_SAFE_INTEGER)) output.raw_log_omitted = row.raw_log_omitted;
+    }
   }
   return output as CloudSecperfEvidence;
 }
