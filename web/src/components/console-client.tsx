@@ -10,6 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { CloudDeviceSelect, selectedCloudDevice, useCloudDevices } from "@/components/cloud-device-select";
+import { EvaluationLabelFilter, type EvaluationLabelFilterValue } from "@/components/evaluation-label-filter";
 import { MetricsChips } from "@/components/case-metrics";
 import { PageHeading } from "@/components/page-heading";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
@@ -229,14 +230,14 @@ const PARAM_FALLBACK: RunParams = {
   asr_interval_sec: 0.3,
   asr_early_stop: false,
   latency_enabled: true,
-  latency_window_sec: 12,
+  latency_window_sec: 8,
   mos_enabled: false,
   mos_window_sec: 5,
   mos_input_device: "",
   wake_enabled: true,
   wake_check_enabled: true,
   skip_launch_ads: false,
-  mute_after_case: false,
+  mute_after_case: true,
   use_text_interface: false,
   wake_text: "小翼管家",
   wake_wait_sec: 3,
@@ -286,8 +287,6 @@ export type ConsoleSection = "env" | "datasets" | "tts" | "calibrate" | "run";
 const DATASET_ID_KEY = "echo_eval_dataset_id";
 const DATASET_SELECT_CLASS = "h-9 rounded-md border border-input bg-card px-2.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30";
 
-type DatasetLabelFilter = "all" | "unlabeled" | EvaluationLabel;
-
 export function ConsoleClient({ section, cloud = false }: { section: ConsoleSection; cloud?: boolean }) {
   const router = useRouter();
   const [mounted, setMounted] = useState(false);
@@ -301,7 +300,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const [envProgress, setEnvProgress] = useState("点击开始检查，逐项确认运行环境");
   const [envError, setEnvError] = useState("");
   const [datasets, setDatasets] = useState<Dataset[]>([]);
-  const [datasetLabelFilter, setDatasetLabelFilter] = useState<DatasetLabelFilter>("all");
+  const [datasetLabelFilter, setDatasetLabelFilter] = useState<EvaluationLabelFilterValue>("all");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadLabel, setUploadLabel] = useState<EvaluationLabel>("sec-control");
   const [datasetId, setDatasetId] = useState(() => {
@@ -1486,16 +1485,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 <CardDescription className="mt-1">选中的数据集供预合成、校准和开测使用。</CardDescription>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Label htmlFor="dataset-label-filter">标签筛选</Label>
-                <select id="dataset-label-filter" className={DATASET_SELECT_CLASS} value={datasetLabelFilter}
-                  onChange={(e) => {
-                    const value = e.target.value;
-                    if (value === "all" || value === "unlabeled" || isEvaluationLabel(value)) setDatasetLabelFilter(value);
-                  }}>
-                  <option value="all">全部</option>
-                  {Object.entries(evaluationLabels).map(([label, name]) => <option key={label} value={label}>{name}</option>)}
-                  <option value="unlabeled">未标注</option>
-                </select>
+                <EvaluationLabelFilter value={datasetLabelFilter} onChange={setDatasetLabelFilter} includeUnlabeled />
                 <Badge variant="secondary">{visibleDatasets.length} 个评测集</Badge>
               </div>
             </CardHeader>

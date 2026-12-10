@@ -27,6 +27,16 @@ export function RunStatusBadge({ status, completed, pauseState }: {
   return <Badge variant="secondary">未完成</Badge>;
 }
 
+export function RunAutoRefresh({ enabled }: { enabled: boolean }) {
+  const router = useRouter();
+  useEffect(() => {
+    if (!enabled) return;
+    const timer = setInterval(() => router.refresh(), 1500);
+    return () => clearInterval(timer);
+  }, [enabled, router]);
+  return null;
+}
+
 export function RunTaskControls({ job, phase, disabled, onUpdate }: {
   job: Pick<JobMeta, "id" | "pauseSupported" | "pauseState">;
   phase?: string;
@@ -39,12 +49,6 @@ export function RunTaskControls({ job, phase, disabled, onUpdate }: {
   const wantsResume = job.pauseState === "pausing" || job.pauseState === "paused";
   const deviceDone = phase === "judging" || phase === "finished";
   const busy = !!pending || disabled;
-
-  useEffect(() => {
-    if (onUpdate) return;
-    const timer = setInterval(() => router.refresh(), 1500);
-    return () => clearInterval(timer);
-  }, [job.id, onUpdate, router]);
 
   async function send(action: "pause" | "resume" | "stop") {
     setPending(action);
@@ -66,6 +70,7 @@ export function RunTaskControls({ job, phase, disabled, onUpdate }: {
 
   return (
     <div className="space-y-1">
+      <RunAutoRefresh key={job.id} enabled={!onUpdate} />
       <div className="flex flex-wrap gap-2">
         {job.pauseSupported && (wantsResume || !deviceDone) && (
           <Button type="button" variant="outline" disabled={busy || job.pauseState === "resuming"}

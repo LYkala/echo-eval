@@ -45,14 +45,14 @@ function MetricTile({ label, value, Icon, color, count, countUnit = "条" }: {
 }
 
 const pathLatencyTiles = [
-  { path: "fast", label: "快路径平均时延", color: "bg-emerald-50 text-emerald-700" },
-  { path: "medium", label: "中路径平均时延", color: "bg-amber-50 text-amber-800" },
-  { path: "slow", label: "慢路径平均时延", color: "bg-orange-50 text-orange-800" },
+  { path: "fast", label: "实测快路径平均时延", color: "bg-emerald-50 text-emerald-700" },
+  { path: "medium", label: "实测中路径平均时延", color: "bg-amber-50 text-amber-800" },
+  { path: "slow", label: "实测慢路径平均时延", color: "bg-orange-50 text-orange-800" },
 ] as const;
 
 function PathLatencyTiles({ metrics }: { metrics?: JobPathLatency }) {
   return (
-    <section aria-label="按语料路径统计平均时延" aria-busy={!metrics} className="grid grid-cols-3 gap-2 sm:gap-3">
+    <section aria-label="按实测路径统计平均时延" aria-busy={!metrics} className="grid grid-cols-3 gap-2 sm:gap-3">
       {pathLatencyTiles.map(({ path, label, color }) => {
         const metric = metrics?.[path];
         return (
@@ -220,8 +220,8 @@ export default async function RunDetailPage({ params, searchParams }: {
           <div className="flex min-w-0 flex-wrap items-start gap-2">
             <RunRerunControls jobId={job.id} mode="failed" disabled={!resultCounts.get("failed")} />
             <RunRerunControls jobId={job.id} mode="error" disabled={!resultCounts.get("error")} />
+            <RunRerunControls jobId={job.id} mode="pending" />
             <RunRerunControls jobId={job.id} />
-            {job.taskType === "dialogue-voice" && <RunRerunControls jobId={job.id} mode="pending" />}
             {job.taskType !== "dialogue-voice" && <RunExportButton jobId={job.id} />}
           </div>
         ) : null}
@@ -251,7 +251,7 @@ export default async function RunDetailPage({ params, searchParams }: {
         <div role="alert" className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-800">
           <p className="font-semibold">ADB 查询超时，批次采集已中断</p>
           <p>{job.progress?.phase_label}</p>
-          <p>请检查 PC2 与 S50 的 ADB 连接。{running ? "正在收尾并保存已采集的结果。" : "恢复连接后，可重跑全部非成功用例，或只重跑未执行用例。"}</p>
+          <p>请检查 PC2 与 S50 的 ADB 连接。{running ? "正在收尾并保存已采集的结果。" : "恢复连接后，可重跑全部非成功用例，或选择重跑未执行用例。"}</p>
         </div>
       ) : !job.completed && job.error ? <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 [overflow-wrap:anywhere]">{job.error}</p> : null}
 

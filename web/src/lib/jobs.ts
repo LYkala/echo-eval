@@ -11,7 +11,7 @@ import { getCloudAgent } from "./cloud-agent-config";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
 import { getDataset, resolveDownload } from "./datasets";
 import { isEvaluationLabel, type EvaluationLabel } from "./evaluation-label";
-import { getJobCaseStatus, getManualCaseVerdict, type ManualCaseVerdict } from "./job-case-status";
+import { getJobCaseStatus, getManualCaseVerdict, hasJobCaseStarted, type ManualCaseVerdict } from "./job-case-status";
 import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
 import { pythonChildEnv } from "./python-env";
 import {
@@ -1262,10 +1262,10 @@ export function rerunJobOverwrite(
     caseIds = originalIds.filter((id) => {
       const result = resultById.get(id);
       const progress = progressById.get(id);
-      const status = getJobCaseStatus(result, progress, job.status, getManualCaseVerdict(job, id));
       if (mode === "pending") {
-        return status === "pending" && !progress?.started_at && !progress?.run_dir && !result?.started_at && !result?.run_dir;
+        return !hasJobCaseStarted(result, progress) && getJobCaseStatus(result, progress, job.status) === "pending";
       }
+      const status = getJobCaseStatus(result, progress, job.status, getManualCaseVerdict(job, id));
       return mode === "non_success" ? status !== "passed" : status === mode;
     });
     if (!caseIds.length) {

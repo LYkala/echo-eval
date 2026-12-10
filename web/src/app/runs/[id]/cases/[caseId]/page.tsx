@@ -15,6 +15,7 @@ import { VoiceCaseRefresh } from "@/components/voice-case-refresh";
 import { CaseMetricsPanels } from "@/components/case-metrics";
 import { CaseVerdictControl } from "@/components/case-verdict-control";
 import { PageHeading } from "@/components/page-heading";
+import { RunAutoRefresh } from "@/components/run-task-controls";
 
 export const dynamic = "force-dynamic";
 
@@ -43,7 +44,8 @@ export default async function CaseDetailPage({
   const automaticStatus = getJobCaseStatus(detail.result, progress, detail.job.status);
   const manualVerdict = getManualCaseVerdict(detail.job, detail.result.case_id);
   const status = manualVerdict ?? automaticStatus;
-  const canMark = !detail.job.demo && !["queued", "running"].includes(detail.job.status);
+  const active = detail.job.status === "queued" || detail.job.status === "running";
+  const canMark = !detail.job.demo && !active;
   const pathLabels = progress?.path_labels ?? detail.result.path_labels
     ?? (await loadJobPathLabels(detail.job)).get(detail.result.case_id);
 
@@ -68,6 +70,7 @@ export default async function CaseDetailPage({
 
   return (
     <div className="animate-rise space-y-6">
+      <RunAutoRefresh enabled={active && !detail.job.demo} />
       <PageHeading
         icon={ClipboardCheck}
         title={detail.result.case_id}

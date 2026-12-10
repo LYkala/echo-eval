@@ -249,7 +249,7 @@ class RunConfig:
     wake_wait_sec: float = 3.0
     skip_launch_ads: bool = False
     use_text_interface: bool = False
-    mute_after_case: bool = False
+    mute_after_case: bool = True
 
 
 @dataclass
@@ -284,7 +284,7 @@ class LatencyConfig:
     # Legacy image-analysis helpers still consume these camera parameters.
     fps: float = 10.0
     # Minimum wait after dispatch when latency measurement is enabled.
-    window_sec: float = 12.0
+    window_sec: float = 8.0
     bottom_band_ratio: float = 0.22
     # 上半屏灰度指纹平均绝对差阈值
     change_threshold: float = 6.0
@@ -532,7 +532,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         wake_check_enabled=wake_check_enabled,
         skip_launch_ads=bool(run_raw.get("skip_launch_ads", False)),
         use_text_interface=bool(run_raw.get("use_text_interface", False)),
-        mute_after_case=bool(run_raw.get("mute_after_case", False)),
+        mute_after_case=bool(run_raw.get("mute_after_case", RunConfig.mute_after_case)),
         wake_text=str(run_raw.get("wake_text") or "小翼管家").strip() or "小翼管家",
         wake_wait_sec=float(
             run_raw.get("wake_wait_sec")
@@ -636,7 +636,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         enabled=lat_enabled,
         fps=float(lat_raw.get("fps") if lat_raw.get("fps") is not None else 10.0),
         window_sec=float(
-            lat_raw.get("window_sec") if lat_raw.get("window_sec") is not None else 12.0
+            lat_raw.get("window_sec") if lat_raw.get("window_sec") is not None else LatencyConfig.window_sec
         ),
         bottom_band_ratio=min(
             0.5,

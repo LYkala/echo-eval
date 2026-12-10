@@ -8,6 +8,11 @@ export function getManualCaseVerdict(job: Pick<JobMeta, "manualVerdicts">, caseI
   return verdict === "passed" || verdict === "failed" ? verdict : undefined;
 }
 
+export function hasJobCaseStarted(result?: JobCaseResult, progress?: JobProgressCase): boolean {
+  return Boolean(progress?.started_at || progress?.finished_at || progress?.run_dir ||
+    result?.started_at || result?.finished_at || result?.run_dir || progress?.status === "running");
+}
+
 export function getJobCaseStatus(
   result?: JobCaseResult,
   progress?: JobProgressCase,
@@ -19,7 +24,7 @@ export function getJobCaseStatus(
   if (status === "skipped" || progress?.device_status === "skipped") return "skipped";
   if (status === "passed" || status === "failed" || status === "error") return status;
   if (status === "cancelled") {
-    return progress?.started_at || progress?.run_dir || result?.run_dir ? "cancelled" : "pending";
+    return hasJobCaseStarted(result, progress) ? "cancelled" : "pending";
   }
 
   const active = jobStatus === "queued" || jobStatus === "running";
@@ -29,7 +34,7 @@ export function getJobCaseStatus(
   if (result?.error) return "error";
   if (result?.passed === false) return "failed";
 
-  const started = progress?.started_at || progress?.run_dir || result?.run_dir || status === "running";
+  const started = hasJobCaseStarted(result, progress);
   if (started && jobStatus === "cancelled") return "cancelled";
   if (started && jobStatus === "error") return "error";
   return status === "running" ? "running" : "pending";

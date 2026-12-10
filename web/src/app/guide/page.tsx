@@ -156,7 +156,7 @@ export default function GuidePage() {
 
           <GuideSection id="results">
             <div className="space-y-4">
-              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。任务结束后可重跑单条用例，也可选择「重跑失败用例」「重跑错误用例」或「重跑全部非成功用例」。批量重跑按任务范围选取用例，重跑结果会覆盖对应的旧结果。</p>
+              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。任务结束后可重跑单条用例，也可重跑失败、错误、未执行或全部非成功用例。批量重跑按原任务范围选取用例，刷新相应用例的结果和执行起止时间。</p>
               <p>任务结束后，可在用例行或用例详情中手工标记通过或失败，也可恢复自动判定。手工标记用于任务详情筛选、统计和导出。</p>
               <dl className="divide-y rounded-xl border bg-secondary/25 [&>div]:grid [&>div]:gap-1 [&>div]:px-3 [&>div]:py-3 sm:[&>div]:grid-cols-[6.75rem_minmax(0,1fr)]">
                 <div><dt className="font-semibold text-primary">GUI 成功率</dt><dd>按预期结果评判界面证据。音量、亮度和静音先看截图，截图不足时参考当前轮次的 ADB 前后读数。</dd></div>

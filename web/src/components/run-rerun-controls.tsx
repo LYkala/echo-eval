@@ -8,7 +8,7 @@ import type { JobRerunMode } from "@/lib/jobs";
 const labels: Record<JobRerunMode, string> = {
   case: "重跑本条",
   non_success: "重跑全部非成功用例",
-  pending: "只重跑未执行用例",
+  pending: "重跑未执行用例",
   failed: "重跑失败用例",
   error: "重跑错误用例",
 };
@@ -32,7 +32,7 @@ export function RunRerunControls({
     if (busy || disabled) return;
     const scope = mode === "case" ? `重新执行用例 ${caseId}` : labels[mode];
     const details = mode === "non_success" ? "范围包括失败、错误、跳过、已停止和未执行的用例。"
-      : mode === "pending" ? "只选择没有开始执行记录的用例。已中断的多轮用例可单独重跑。" : "";
+      : mode === "pending" ? "范围为原任务中尚未开始执行的用例。已中断的多轮用例可单独重跑。" : "";
     if (!window.confirm(`${scope}？${details}重跑结果将覆盖对应的历史结果。`)) return;
     setBusy(true);
     setMsg("");
