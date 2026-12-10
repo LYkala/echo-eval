@@ -23,13 +23,16 @@
 
 ## 3. 启动云端
 
-在 ECS 安全组入方向为访问电脑的公网出口 IP 放行 TCP `8780`。在云主机的项目根目录运行启动脚本。
+在 ECS 安全组入方向为访问电脑的公网出口 IP 放行 TCP `8780`。在云主机的项目根目录用管理员权限运行启动脚本。
 
 ```bash
-./start-cloud.sh
+./start-cloud.sh --background
+journalctl -fu echo-eval-cloud.service
 ```
 
-重复运行同一条命令会先停止同一项目目录的旧服务，再构建并启动。目标端口若仍被其他服务占用，脚本会显示冲突并退出，可在 `.env` 修改 `ECHO_EVAL_WEB_PORT` 后再启动。
+看到 `Echo Eval is listening` 后即可访问。按 `Ctrl+C` 退出日志查看，服务由 systemd 继续运行。进程退出后 systemd 会等待 10 秒再启动，并在日志记录退出状态。自动恢复复用本次部署已经完成的构建，连续启动失败时由 systemd 限制重试频率。后台服务使用临时单元，云主机重启后可再次运行启动命令。
+
+重复运行后台启动命令会先停止同一项目目录的旧服务，再构建并启动。目标端口若仍被其他服务占用，脚本会显示冲突并退出，可在 `.env` 修改 `ECHO_EVAL_WEB_PORT` 后再启动。
 
 未保存公网模式时，脚本可读取华为云 ECS 的弹性公网 IP，启动公网 HTTP，并打印浏览器地址 `http://ECS公网IP:8780` 和 Agent 地址 `ws://ECS公网IP:8780`。首次运行会生成 `.env`、安装项目依赖并构建前端。新部署默认使用 `admin / 123456` 登录。已有 `.env` 的部署沿用其中的账号和端口。公网 HTTP 会明文传输凭据和评测证据，安全组应限制访问来源。 [华为云 ECS 元数据](https://support.huaweicloud.com/intl/en-us/usermanual-ecs/ecs_03_0166.html)
 
@@ -37,22 +40,21 @@
 
 在「环境检查」选择在线的现场设备并点击「开始检查」。云端通过 WebSocket 将检查发给所选笔记本，页面显示它返回的 ADB、S50 和录屏工具等检查结果。S50 未连通时也可以检查。使用该功能需更新笔记本 Agent，执行测试的同一台设备需等任务结束后再检查。
 
-默认以前台进程运行，保留该终端。另开终端检查监听状态和登录。
+另开终端检查监听状态和登录。
 
 ```bash
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8780/api/ping
 curl -fsS -u admin http://127.0.0.1:8780/api/ping
 ```
 
-第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。停止可用 `Ctrl+C`。如果要在关闭终端后继续运行，用下面的命令启动。
+第一条 `curl` 预期返回 `401`。第二条会提示输入管理密码，预期返回 `ok: true` 和 `hostRole: cloud_control_plane`。可用以下命令查看或停止后台服务。
 
 ```bash
-umask 077
-mkdir -p artifacts
-nohup ./start-cloud.sh > artifacts/cloud-console.log 2>&1 </dev/null &
+systemctl status echo-eval-cloud.service --no-pager
+systemctl stop echo-eval-cloud.service
 ```
 
-任务事件和 WebSocket 连接日志会写入云端启动终端。按上面的方式后台启动后，可用 `tail -f artifacts/cloud-console.log` 查看，按任务 ID 对照排队、领取、进度和结束事件。
+调试时，在停止后台服务后运行 `./start-cloud.sh` 可在前台启动。用 `Ctrl+C` 停止前台服务。查看后台任务事件和 WebSocket 连接日志可用 `journalctl -u echo-eval-cloud.service`，按任务 ID 对照排队、领取、进度和结束事件。
 
 笔记本每次启动 Agent 都会新建 `artifacts/agent/desktop/<启动会话>/desktop.log`，窗口只显示本次启动的内容。任务进程的完整日志在 `artifacts/agent/<任务ID>/<执行次数>/run.log`，Agent 在启动任务时会打印文件路径。独立 EXE 的工作目录是 `%LOCALAPPDATA%\EchoEvalAgent`。
 
@@ -69,10 +71,10 @@ ECHO_EVAL_PUBLIC_HTTPS_IP=
 之后在项目根目录运行启动脚本。
 
 ```bash
-./start-cloud.sh
+./start-cloud.sh --background
 ```
 
-脚本读取 `.env`，监听 `0.0.0.0:8780` 并自动将浏览器来源设为 `http://ECS公网IP:8780`。也可用 `./start-cloud.sh --public-http ECS公网IP` 指定本次的地址。只需本机监听时，运行 `./start-cloud.sh --local`，或把 `ECHO_EVAL_CLOUD_LOCAL=1` 保存到 `.env`。
+脚本读取 `.env`，监听 `0.0.0.0:8780` 并自动将浏览器来源设为 `http://ECS公网IP:8780`。也可用 `./start-cloud.sh --background --public-http ECS公网IP` 指定本次的地址。只需本机监听时，运行 `./start-cloud.sh --background --local`，或把 `ECHO_EVAL_CLOUD_LOCAL=1` 保存到 `.env`。
 
 ### 通过公网 IP 使用 HTTPS
 
@@ -180,7 +182,7 @@ tar -czf "$backup" .env artifacts assets/tts_library
 tar -tzf "$backup" >/dev/null
 ```
 
-升级时在原项目目录拉取新代码并运行 `sh ./start-cloud.sh`。回滚时可切回上一版原生启动的发布物，继续使用同一项目路径下的数据。
+升级时在原项目目录拉取新代码并运行 `./start-cloud.sh --background`。回滚时可切回上一版原生启动的发布物，继续使用同一项目路径下的数据。
 
 ## 本次验证范围
 
