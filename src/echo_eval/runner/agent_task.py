@@ -15,7 +15,7 @@ from echo_eval.judge.client import JudgeClientError, chat_vision
 from echo_eval.judge.gui_poll import encode_image
 from echo_eval.judge.model_config import ModelConfigError, load_vl_eval_config
 from echo_eval.judge.schema import parse_json_content
-from echo_eval.runner.agent_coverage import CoverageError, run_coverage
+from echo_eval.runner.agent_coverage import CoverageError, ModelResponseError, run_coverage
 from echo_eval.runner.agent_scope import configured_agent_apps, resolve_agent_scope
 from echo_eval.time_display import beijing_iso
 
@@ -55,6 +55,13 @@ TASK_VERIFY_PROMPT = """[S50_TASK_VERIFY]
 Event = dict[str, Any]
 Emit = Callable[[Event], None]
 Ask = Callable[[str, dict[str, Any], list[Path]], dict[str, Any]]
+
+
+_MODEL_STAGES = {
+    "[S50_COVERAGE_READY]": ("ready", "确认页面就绪", 512),
+    "[S50_COVERAGE_DISCOVER]": ("discovery", "识别页面控件", 4096),
+    "[S50_COVERAGE_VERIFY]": ("verification", "验证操作结果", 512),
+}
 
 
 class AgentTaskError(RuntimeError):
@@ -200,22 +207,82 @@ def _capture_png(adb: AdbClient, path: Path) -> None:
     path.write_bytes(png)
 
 
-def _ask_vision(config: dict[str, Any], prompt: str, context: dict[str, Any], images: list[Path]) -> dict[str, Any]:
+def _model_failure_reason(error: JudgeClientError) -> str:
+    cause = error.__cause__
+    status = getattr(cause, "status_code", None) or getattr(cause, "code", None)
+    if isinstance(status, int):
+        return f"模型服务返回 HTTP {status}"
+    if (
+        isinstance(cause, TimeoutError)
+        or isinstance(getattr(cause, "reason", None), TimeoutError)
+        or type(cause).__name__ == "APITimeoutError"
+    ):
+        return "模型请求超时"
+    if cause and type(cause).__name__ in ("APIConnectionError", "URLError"):
+        return "连接模型服务失败"
+    return "模型请求失败"
+
+
+def _vision_request_config(config: dict[str, Any], stage: str) -> dict[str, Any]:
+    model = str(config.get("model_id") or "").casefold().replace(".", "-")
+    if stage != "discovery" or not model.startswith("doubao-seed-2-1-"):
+        return config
+    extra = config.get("extra_body")
+    extra = extra if isinstance(extra, dict) else {}
+    if "thinking" in extra:
+        return config
+    return {**config, "extra_body": {**extra, "thinking": {"type": "disabled"}}}
+
+
+def coverage_model_options(config: dict[str, Any], prompt: str) -> tuple[dict[str, Any], int] | None:
+    profile = _MODEL_STAGES.get(prompt.split("\n", 1)[0])
+    if profile is None:
+        return None
+    stage, _, max_tokens = profile
+    return _vision_request_config(config, stage), max_tokens
+
+
+def _ask_vision(
+    config: dict[str, Any], prompt: str, context: dict[str, Any], images: list[Path], *, emit: Emit,
+) -> dict[str, Any]:
+    stage, label, _ = _MODEL_STAGES.get(prompt.split("\n", 1)[0], ("", "", 512))
+    started = time.monotonic()
+    step = context.get("step")
+    fields = {"step": step} if isinstance(step, int) else {}
+
+    def progress(state: str, **extras: Any) -> None:
+        if stage:
+            _event(emit, "model", stage=stage, state=state, elapsedMs=_elapsed_ms(started), **fields, **extras)
+
     content = [{"type": "text", "text": json.dumps(context, ensure_ascii=False)}]
     content.extend(
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encode_image(str(path))}"}}
         for path in images
     )
     timeout = min(120.0, max(5.0, float(config.get("timeout_sec") or config.get("timeout") or 75)))
-    response = chat_vision(
-        config,
-        [{"role": "system", "content": prompt}, {"role": "user", "content": content}],
-        max_tokens=4096 if prompt.startswith("[S50_COVERAGE_DISCOVER]") else 512,
-        timeout_sec=timeout,
-    )
+    request_config, max_tokens = coverage_model_options(config, prompt) or (config, 512)
+    progress("started")
+    try:
+        response = chat_vision(
+            request_config,
+            [{"role": "system", "content": prompt}, {"role": "user", "content": content}],
+            max_tokens=max_tokens,
+            timeout_sec=timeout,
+        )
+    except JudgeClientError as exc:
+        if not stage:
+            raise
+        reason = _model_failure_reason(exc)
+        progress("failed", reason=reason)
+        raise AgentTaskError(f"{label}失败：{reason}。") from exc
     data = parse_json_content(response)
     if not isinstance(data, dict):
-        raise AgentTaskError("视觉模型未返回有效的 JSON 对象。")
+        if not stage:
+            raise AgentTaskError("视觉模型未返回有效的 JSON 对象。")
+        reason = "模型未返回有效的 JSON 对象"
+        progress("failed", reason=reason)
+        raise ModelResponseError(f"{label}失败：{reason}。")
+    progress("finished")
     return data
 
 
@@ -240,7 +307,7 @@ def _execute(args: argparse.Namespace, emit: Emit) -> int:
             _capture_png(adb, path)
 
         def ask(prompt: str, context: dict[str, Any], images: list[Path]) -> dict[str, Any]:
-            return _ask_vision(model_cfg, prompt, context, images)
+            return _ask_vision(model_cfg, prompt, context, images, emit=emit)
 
         if "scope" in payload:
             state = adb.device_state()

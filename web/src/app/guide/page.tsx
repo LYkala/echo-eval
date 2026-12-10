@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { ArrowUpRight, AudioLines, BookOpen, ChartNoAxesCombined, CircleHelp, Database, List, Mic, Play, Plug, Terminal } from "lucide-react";
+import { ArrowUpRight, AudioLines, BookOpen, ChartNoAxesCombined, CircleHelp, Database, List, ListTodo, Mic, Play, Plug, Terminal } from "lucide-react";
 import { PageHeading } from "@/components/page-heading";
 import { Button } from "@/components/ui/button";
 import { cloudMode } from "@/lib/cloud-mode";
@@ -13,7 +13,8 @@ const sections = {
   dataset: { label: "数据集与预置", icon: Database },
   input: { label: "语音与文字模式", icon: AudioLines },
   run: { label: "开测与任务控制", icon: Play },
-  results: { label: "结果与指标", icon: ChartNoAxesCombined },
+  exploration: { label: "探索式评测", icon: ListTodo },
+  results: { label: "批量结果与指标", icon: ChartNoAxesCombined },
   troubleshooting: { label: "常见问题", icon: CircleHelp },
 } as const;
 
@@ -47,10 +48,11 @@ export default function GuidePage() {
       <PageHeading
         icon={BookOpen}
         title="使用指南"
-        description="连接 S50，选择输入方式，执行评测并回看证据。"
+        description="用数据集批量测试已知用例，或让模型根据 S50 截图发现并验证可见操作。"
         actions={(
           <>
             <Button asChild variant="outline"><Link href="/env"><Plug className="size-4" aria-hidden="true" />环境检查</Link></Button>
+            <Button asChild variant="outline"><Link href="/agent-task"><ListTodo className="size-4" aria-hidden="true" />探索式评测</Link></Button>
             <Button asChild><Link href="/run"><Play className="size-4" aria-hidden="true" />开始测试</Link></Button>
           </>
         )}
@@ -97,14 +99,14 @@ export default function GuidePage() {
               </>)}
               <li className="space-y-1 pt-4 pl-1.5">
                 <h3 className="font-semibold">配置大模型判分</h3>
-                <p>在「系统配置 → 模型配置」选中 <code>vl_eval</code>，填写支持图片输入的模型 ID、OpenAI 兼容 API 基础地址，以及该地址对应的 API Key，点击保存。「开始测试」默认勾选「开启模型评判秒控结果」。</p>
+                <p>在「系统配置 → 模型配置」选中 <code>vl_eval</code>，填写支持图片输入的模型 ID、OpenAI 兼容 API 基础地址，以及该地址对应的 API Key，点击保存。探索式评测和批量测试的模型评判均使用此配置。</p>
               </li>
             </ol>
           </GuideSection>
 
           <GuideSection id="dataset">
             <div className="space-y-3">
-              <p>在「数据集」上传 Excel 或 CSV，并选用本次评测集。重点检查用例 ID、文本语料和预期结果。同一用例 ID 的多行按顺序执行，每行填写对应语料和预期。</p>
+              <p>在「数据集」上传 Excel 或 CSV，并选用本次评测集。重点检查用例 ID、文本语料和预期结果。同一用例 ID 的多行按顺序执行，每行填写对应的文本语料、预期结果和用例分类。</p>
               <p>预置条件写每步的具体命令。可由 ADB 直接执行的预置会按规则处理。{cloud ? "需要界面回放的预置在现场通过 CLI 校准。" : "对需要界面回放的预置，在「预置校准」先点「查看覆盖情况」，按提示补做校准。"}启用覆盖检查时，预置未就绪的用例会被跳过。</p>
               <div className="flex flex-wrap gap-x-4 gap-y-1">
                 <PageLink href="/datasets">打开数据集</PageLink>
@@ -143,8 +145,8 @@ export default function GuidePage() {
           <GuideSection id="run">
             <div className="space-y-4">
               <p>在「开始测试」选好数据集和输入方式。填写用例编号可跑单条，留空则跑整份数据集。首次联调可先跑单条，也可用「打开演示任务」预览已有结果。</p>
-              <p>「开启模型评判秒控结果」默认勾选，使用系统配置中的 <code>vl_eval</code> 评判。取消勾选后，有截图且预期结果非空即判 GUI 通过。「TTS MOS」默认关闭，可按本次测试勾选。</p>
-              <p>用例表里的「等待时间」优先于页面的默认等待时间。遇到支持的 App 开屏广告时，可尝试启用「打开 App 后尝试点击开屏广告的『跳过』」。</p>
+              <p>「开启模型评判秒控结果」默认勾选，使用系统配置中的 <code>vl_eval</code> 评判。取消勾选后，有截图且预期结果非空即判 GUI 通过。「TTS MOS」默认关闭，「每条用例结束后将音量设为 0」默认勾选，可按需调整。</p>
+              <p>用例表里的「等待时间」优先于页面的默认等待时间。开启时延统计后，可单独调整「指令执行等待窗口」。遇到支持的 App 开屏广告时，可尝试启用「打开 App 后尝试点击开屏广告的『跳过』」。</p>
               <dl className="grid gap-3 sm:grid-cols-3 [&>div]:space-y-1 [&>div]:rounded-xl [&>div]:border [&>div]:bg-secondary/25 [&>div]:p-3">
                 <div><dt className="font-semibold">暂停</dt><dd className="text-muted-foreground">当前设备用例收尾后生效，已提交的评判继续完成。</dd></div>
                 <div><dt className="font-semibold">继续</dt><dd className="text-muted-foreground">从下一条待执行用例继续。</dd></div>
@@ -154,17 +156,33 @@ export default function GuidePage() {
             </div>
           </GuideSection>
 
+          <GuideSection id="exploration">
+            <ol className="list-decimal space-y-3 pl-6 marker:font-bold marker:text-primary">
+              <li className="pl-1.5"><strong>选择范围。</strong>{cloud ? "选择运行新版现场 Agent 且已连接 S50 的设备。" : null}选择 S50 首页、S50 设置、芒果TV或网易云音乐，然后点击「开始执行」。探索式评测使用 S50 文字接口下发语料。</li>
+              <li className="pl-1.5"><strong>观察执行。</strong>模型根据截图发现可见操作并生成语料。每句语料下发一次，之后可多次截图验证。当页面出现新内容时，模型可以继续发现操作。</li>
+              <li className="pl-1.5"><strong>复核结果。</strong>查看语料、截图、耗时和验证依据，可按成功或失败筛选。对已执行并可复核的语料可标记成功、失败或恢复自动判定。筛选和覆盖统计优先使用人工标记，执行记录保留模型证据。</li>
+            </ol>
+            <p className="mt-4">芒果TV支持测试一步倍速和搜索，网易云音乐支持测试一步收藏和搜索。搜索判定核对关键词对应的结果或明确的无结果提示。</p>
+            <p className="mt-3">点击「停止任务」可结束探索。已结束任务的执行记录和标记可在「历史任务」查看。</p>
+            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1">
+              <PageLink href="/agent-task">打开探索式评测</PageLink>
+              <PageLink href="/agent-task/history">查看历史任务</PageLink>
+            </div>
+          </GuideSection>
+
           <GuideSection id="results">
             <div className="space-y-4">
-              <p>在「任务管理」打开任务，再进入用例详情查看录屏、抽帧和判分理由。任务结束后可重跑单条用例，也可重跑失败、错误、未执行或全部非成功用例。批量重跑按原任务范围选取用例，刷新相应用例的结果和执行起止时间。</p>
-              <p>任务结束后，可在用例行或用例详情中手工标记通过或失败，也可恢复自动判定。手工标记用于任务详情筛选、统计和导出。</p>
+              <p>在「任务管理」打开任务，按 ID 或名称搜索用例，也可按结果和路径筛选。进入用例详情查看逐句时间线、录屏、抽帧和判分理由。任务结束后可重跑单条用例，也可重跑失败、错误、未执行或全部非成功用例。批量重跑按原任务范围选取用例，刷新相应用例的结果和执行起止时间。</p>
+              <p>任务结束后，可在用例行或用例详情中手工标记通过或失败，也可恢复自动判定。任务详情筛选、统计和导出优先使用手工标记。</p>
+              <p>点击「导出结果」可按原评测集格式下载秒控表格，包含执行结果、评判摘要、语料时延和实际执行类型。</p>
               <dl className="divide-y rounded-xl border bg-secondary/25 [&>div]:grid [&>div]:gap-1 [&>div]:px-3 [&>div]:py-3 sm:[&>div]:grid-cols-[6.75rem_minmax(0,1fr)]">
                 <div><dt className="font-semibold text-primary">GUI 成功率</dt><dd>按预期结果评判界面证据。音量、亮度和静音先看截图，截图不足时参考当前轮次的 ADB 前后读数。</dd></div>
                 <div><dt className="font-semibold text-primary">ASR 准确率</dt><dd>在语音模式下，将 S50 显示的识别结果与正式语料对比。</dd></div>
-                <div><dt className="font-semibold text-primary">时延</dt><dd>文字模式在调用接口前读取 S50 系统时间作为起点。语音模式在播放结束后立即读取。终点取 SecPerf 记录的目标动作开始时间。用例详情和导出表逐句展示实测快慢路径。</dd></div>
+                <div><dt className="font-semibold text-primary">时延</dt><dd>文字模式在调用接口前读取 S50 系统时间作为起点。语音模式在播放结束后立即读取。终点取 SecPerf 记录的目标动作开始时间。用例详情和导出表逐句展示实测路径。平均时延按实测路径汇总。</dd></div>
                 <div><dt className="font-semibold text-primary">MOS</dt><dd>评估设备回复音质。音频可从 scrcpy 录屏或电脑麦克风获得；无有效回复时可显示 N/A。</dd></div>
               </dl>
               <p className="break-words text-muted-foreground">任务日志默认在 <code>artifacts/web/jobs/</code>，用例录屏、时间线和评判内容在各用例的输出目录。清理任务媒体可释放磁盘空间并保留文字评判结果。</p>
+              <p className="text-muted-foreground">在「系统配置 → 设备与评测 → 录屏与抽帧」调整「送模画面变化阈值（%）」，可减少提交给 GUI 评判模型的重复画面。</p>
             </div>
           </GuideSection>
 

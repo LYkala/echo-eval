@@ -23,10 +23,10 @@ export default async function AgentTaskHistoryDetail({
   const back = page ? { pathname: "/agent-task/history", query: { page } } : "/agent-task/history";
 
   return (
-    <div className="animate-rise space-y-6">
+    <div className="animate-rise flex min-h-0 flex-1 flex-col gap-4 sm:gap-6">
       <PageHeading
         icon={ClipboardList}
-        title="历史任务详情"
+        title="探索任务详情"
         actions={<Button variant="outline" asChild><Link href={back}><ArrowLeft className="size-4" aria-hidden="true" />返回历史任务</Link></Button>}
       />
       <AgentTaskExecution job={job} />

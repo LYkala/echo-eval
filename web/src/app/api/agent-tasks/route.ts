@@ -45,9 +45,9 @@ export async function POST(request: Request) {
     const job = cloud ? startCloudAgentTask(task, agentId, selection) : startAgentTask(task, selection);
     return NextResponse.json({ job }, { status: 202 });
   } catch (error) {
-    console.warn("启动任务式评测失败", error);
+    console.warn("启动探索式评测失败", error);
     return NextResponse.json({
-      error: error instanceof Error ? error.message : "无法启动任务式评测",
+      error: error instanceof Error ? error.message : "无法启动探索式评测",
     }, { status: 409 });
   }
 }

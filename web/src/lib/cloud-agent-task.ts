@@ -1,13 +1,14 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { AgentCandidate, AgentCoverage, AgentEvent, AgentTaskHistoryPage, AgentTaskSelection, AgentTaskStatus, AgentTaskSummary, AgentTaskView } from "./agent-task-types";
+import { isFinalAgentVerification, type AgentCandidate, type AgentCoverage, type AgentEvent, type AgentStepVerdict, type AgentTaskHistoryPage, type AgentTaskSelection, type AgentTaskStatus, type AgentTaskSummary, type AgentTaskView } from "./agent-task-types";
 import type { CloudSecperfEvidence } from "./secperf-cloud-types";
 import { cloudMode } from "./cloud-mode";
-import { cancelJob, jobDir, listJobs, queueCloudAgentTask, readJob, type JobMeta } from "./jobs";
+import { cancelJob, jobDir, listJobs, queueCloudAgentTask, readJob, writeJob, type JobMeta } from "./jobs";
 
 const taskIdPattern = /^job_[0-9A-Za-z_-]{1,96}$/;
 const maxSteps = 12;
 const maxAttempts = 4;
+const maxCoverageSteps = 24;
 const maxEvents = 2 + maxSteps * (2 + 2 * maxAttempts);
 const maxRawLogLines = 64;
 const maxRawLogChars = 24_000;
@@ -95,14 +96,15 @@ function parseCoverage(value: unknown): AgentCoverage | undefined {
 function parseCandidate(value: unknown): AgentCandidate | null {
   const row = recordOf(value);
   if (!row) return null;
-  const { target, action, utterance, expected, direction, blockedReason } = row;
+  const { target, action, utterance, expected, direction, blockedReason, candidateId } = row;
   if (!eventText(target, 120) || !eventText(utterance, 80) || !eventText(expected, 300)) return null;
-  if (action !== "click" && action !== "scroll") return null;
+  if (action !== "click" && action !== "scroll" && action !== "reveal" && action !== "media" && action !== "search") return null;
   if (action === "scroll" && (typeof direction !== "string" || !["up", "down", "left", "right"].includes(direction))) return null;
   return {
     target, action, utterance, expected,
     ...(typeof direction === "string" && direction ? { direction } : {}),
     ...(eventText(blockedReason, 240) ? { blockedReason } : {}),
+    ...(eventText(candidateId, 120) ? { candidateId } : {}),
   };
 }
 
@@ -151,6 +153,12 @@ function parseCoverageEvent(value: unknown): AgentEvent | null {
   const image = typeof rawImage === "string" && coverageImageNamePattern.test(rawImage) ? rawImage : undefined;
   if (rawImage !== undefined && image === undefined) return null;
   const coverage = parseCoverage(row.coverage);
+  const warningList = Array.isArray(row.warnings)
+    ? row.warnings.filter((warning): warning is string => eventText(warning, 600)).slice(0, 96)
+    : undefined;
+  const diagnostics = typeof row.error === "string" && eventText(row.error.slice(0, 2000), 2000)
+    ? { error: row.error.slice(0, 2000) } : {};
+  const stage = row.stage === "ready" || row.stage === "discovery" || row.stage === "verification" ? row.stage : undefined;
 
   if (type === "result") {
     const result = parseEvent(value);
@@ -164,15 +172,35 @@ function parseCoverageEvent(value: unknown): AgentEvent | null {
       Array.isArray(row.candidates) && row.candidates.length <= 96) {
     const candidates = row.candidates.map(parseCandidate);
     if (!candidates.every((candidate): candidate is AgentCandidate => candidate !== null)) return null;
-    return { type, ...timing, image, page, candidates, coverage };
+    return { type, ...timing, image, page, candidates, coverage, ...(warningList ? { warnings: warningList } : {}) };
   }
   if (type === "screenshot" && image && (phase === "initial" || phase === "restore" || phase === "before")) {
     return { type, ...timing, phase, image, ...(phase === "initial" ? { step: 0 } : {}) };
   }
-  if (!integerInRange(step, 1, 24)) return null;
+  if (type === "queue" && eventText(page, 120) && eventText(row.view, 160) &&
+      integerInRange(row.remaining, 0, 10_000) && integerInRange(row.tested, 0, maxCoverageSteps) &&
+      integerInRange(row.deferred, 0, 10_000)) {
+    return {
+      type, ...timing, page, view: row.view, remaining: row.remaining, tested: row.tested, deferred: row.deferred,
+      ...(eventText(row.nextTarget, 120) ? { nextTarget: row.nextTarget } : {}),
+    };
+  }
+  if (type === "model" && stage && (row.state === "started" || row.state === "retrying" ||
+      row.state === "finished" || row.state === "failed")) {
+    return {
+      type, ...timing, stage, state: row.state,
+      ...(integerInRange(step, 1, maxCoverageSteps) ? { step } : {}),
+      ...(eventText(reason, 600) ? { reason } : {}), ...diagnostics,
+    };
+  }
+  if (!integerInRange(step, 1, maxCoverageSteps)) return null;
+  if (type === "step_error" && diagnostics.error) return { type, ...timing, step, stage, ...diagnostics };
   if (type === "step" && image && eventText(utterance, 80) && eventText(expected, 300) &&
       eventText(target, 120) && eventText(page, 120)) {
-    return { type, ...timing, step, utterance, expected, target, page, image };
+    return {
+      type, ...timing, step, utterance, expected, target, page, image,
+      ...(eventText(row.candidateId, 120) ? { candidateId: row.candidateId } : {}),
+    };
   }
   if (type === "dispatch") return { type, ...timing, step };
   if (type === "secperf") {
@@ -181,11 +209,23 @@ function parseCoverageEvent(value: unknown): AgentEvent | null {
     return typeof row.error === "string" && row.error.trim() ? { type, ...timing, step, error: row.error.slice(0, 2000) } : null;
   }
   if (!integerInRange(attempt, 1, maxAttempts)) return null;
+  if (type === "verification_prep" && eventText(reason, 600) &&
+      (eventText(utterance, 80) || (utterance == null && diagnostics.error))) {
+    return { type, ...timing, step, attempt, ...(typeof utterance === "string" ? { utterance } : {}), reason, ...diagnostics };
+  }
   const expectedImage = "step-" + String(step).padStart(2, "0") + "-attempt-" + String(attempt).padStart(2, "0") + ".png";
   if (image !== expectedImage) return null;
   if (type === "screenshot") return { type, ...timing, step, attempt, image };
   if (type === "verification" && (outcome === "passed" || outcome === "failed" || outcome === "inconclusive") &&
-      eventText(reason, 600)) return { type, ...timing, step, attempt, image, outcome, reason };
+      eventText(reason, 600)) {
+    const { final, viewChange } = row;
+    return {
+      type, ...timing, step, attempt, image, outcome, reason,
+      ...(typeof final === "boolean" ? { final } : {}),
+      ...(viewChange === "same" || viewChange === "page" || viewChange === "content" || viewChange === "unknown" ? { viewChange } : {}),
+      ...diagnostics,
+    };
+  }
   return null;
 }
 
@@ -222,7 +262,7 @@ function toView(job: JobMeta): AgentTaskView | null {
   const summary = toSummary(job);
   if (!summary || !job.agentTask) return null;
   return {
-    ...summary, events: job.agentTask.events,
+    ...summary, events: job.agentTask.events, manualVerdicts: job.agentTask.manualVerdicts,
     stopRequested: summary.status === "running" && job.remote?.command === "stop",
   };
 }
@@ -231,6 +271,25 @@ function findAgentTask(id: string): JobMeta | null {
   if (!taskIdPattern.test(id)) return null;
   const job = readJob(id, { includeAgentTasks: true });
   return job?.taskType === "agent-task" ? job : null;
+}
+
+export function setCloudAgentStepVerdict(
+  id: string, step: number, verdict: AgentStepVerdict | null,
+): "saved" | "missing" | "pending" {
+  const job = findAgentTask(id);
+  if (!job?.agentTask) return "missing";
+  const events = job.agentTask.events.filter((event) => event.step === step);
+  if (!events.some((event) => event.type === "step" && event.utterance)) return "missing";
+  const complete = events.some((event) => event.type === "step_error" || isFinalAgentVerification(event));
+  const active = job.status === "queued" || job.status === "running";
+  if (!complete && (active || !events.some((event) => event.type === "dispatch"))) return "pending";
+
+  const manualVerdicts = { ...job.agentTask.manualVerdicts };
+  if (verdict === null) delete manualVerdicts[step];
+  else manualVerdicts[step] = verdict;
+  job.agentTask.manualVerdicts = manualVerdicts;
+  writeJob(job);
+  return "saved";
 }
 
 export function startCloudAgentTask(task: string, agentId?: string, selection?: AgentTaskSelection): AgentTaskView {

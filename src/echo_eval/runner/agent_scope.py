@@ -10,6 +10,7 @@ from echo_eval.device.adb import AdbClient
 
 
 _DEFAULT_SETTINGS_PACKAGE = "com.android.speaker.settings"
+_SUPPORTED_APPS = ("芒果TV", "网易云音乐")
 _HOME_QUERY = "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME"
 _COMPONENT = re.compile(r"([A-Za-z_][A-Za-z0-9_.]*)/([A-Za-z0-9_.$]+)")
 
@@ -31,7 +32,11 @@ def _app_packages(packages: dict[str, str]) -> dict[str, str]:
         packages.get("设置"),
         packages.get("系统设置"),
     }
-    return {name: package for name, package in packages.items() if package not in settings_packages}
+    return {
+        name: package
+        for name in _SUPPORTED_APPS
+        if (package := packages.get(name)) and package not in settings_packages
+    }
 
 
 def configured_agent_apps() -> list[str]:

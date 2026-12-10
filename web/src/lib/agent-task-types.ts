@@ -1,7 +1,7 @@
 import type { CloudSecperfEvidence } from "./secperf-cloud-types";
 
 export type AgentTaskStatus = "queued" | "running" | "succeeded" | "interrupted" | "error" | "cancelled";
-type AgentTaskOutcome = Exclude<AgentTaskStatus, "queued" | "running">;
+export type AgentStepVerdict = "passed" | "failed";
 
 export type AgentTaskSelection =
   | { scope: "app"; app: string }
@@ -9,11 +9,12 @@ export type AgentTaskSelection =
 
 export type AgentCandidate = {
   target: string;
-  action: "click" | "scroll";
+  action: "click" | "scroll" | "reveal" | "media" | "search";
   utterance: string;
   expected: string;
   direction?: string;
   blockedReason?: string;
+  candidateId?: string;
 };
 
 export type AgentCoverage = {
@@ -26,23 +27,34 @@ export type AgentCoverage = {
 };
 
 export type AgentEvent = {
-  type: "entry" | "discovery" | "screenshot" | "step" | "dispatch" | "verification" | "secperf" | "result";
+  type: "entry" | "discovery" | "queue" | "model" | "screenshot" | "step" | "dispatch" | "verification_prep" | "verification" | "step_error" | "secperf" | "result";
   at: string;
   step?: number;
   utterance?: string;
   expected?: string;
+  target?: string;
+  candidateId?: string;
+  viewChange?: "same" | "page" | "content" | "unknown";
+  page?: string;
+  view?: string;
+  remaining?: number;
+  tested?: number;
+  deferred?: number;
+  nextTarget?: string;
   image?: string;
   attempt?: number;
+  final?: boolean;
+  stage?: "ready" | "discovery" | "verification";
+  state?: "started" | "retrying" | "finished" | "failed";
   elapsedMs?: number;
   reason?: string;
-  target?: string;
-  page?: string;
   phase?: "initial" | "restore" | "before";
   candidates?: AgentCandidate[];
+  warnings?: string[];
   coverage?: AgentCoverage;
   cloud?: CloudSecperfEvidence | null;
   error?: string;
-  outcome?: "passed" | "failed" | "inconclusive" | AgentTaskOutcome;
+  outcome?: "passed" | "failed" | "inconclusive" | Exclude<AgentTaskStatus, "queued" | "running">;
 };
 
 export type AgentTaskSummary = {
@@ -52,14 +64,20 @@ export type AgentTaskSummary = {
   status: AgentTaskStatus;
   startedAt: string;
   finishedAt?: string;
-  reason?: string;
   agentId?: string;
+  reason?: string;
 };
 
 export type AgentTaskView = AgentTaskSummary & {
   events: AgentEvent[];
   stopRequested?: boolean;
+  manualVerdicts?: Record<number, AgentStepVerdict>;
 };
+
+export function isFinalAgentVerification(event: AgentEvent | undefined): boolean {
+  return event?.type === "verification" &&
+    (event.outcome === "passed" || (event.final ?? (event.attempt === 4)));
+}
 
 export type AgentTaskHistoryPage = {
   items: AgentTaskSummary[];
