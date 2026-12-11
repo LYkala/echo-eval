@@ -84,9 +84,10 @@ def needs_cer_review(asr):
 
 
 @contextmanager
-def open_report(target: Path, *, encoding="utf-8", newline=None):
+def open_report(target: Path, *, encoding="utf-8", newline=None, binary=False):
     """Close the completed report before retrying only its atomic replacement."""
-    tmp = NamedTemporaryFile("w", dir=target.parent, delete=False, encoding=encoding, newline=newline)
+    tmp = NamedTemporaryFile("wb" if binary else "w", dir=target.parent, delete=False,
+                            encoding=None if binary else encoding, newline=None if binary else newline)
     source = Path(tmp.name)
     try:
         with tmp:

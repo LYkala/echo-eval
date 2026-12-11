@@ -63,7 +63,7 @@ def first_text(meta, events, earliest_ms):
     return min(candidates) if candidates else None
 
 
-def clear_speech_start(path, levels, start_ms):
+def clear_speech_start(path, levels, start_ms, *, candidates=None):
     """Reject short impulses and narrow-band sounds before the first clear phrase."""
     gate = max(18., quantile(levels, .15)*4)
     with wave.open(str(path), "rb") as wav:
@@ -115,6 +115,8 @@ def clear_speech_start(path, levels, start_ms):
             return None
 
         values = [find(f) for f in (.75,1,1.5)]
+        if candidates is not None:
+            candidates.extend(values)
         return values[1] if None not in values and max(values)-min(values) <= 20 else None
 
 
@@ -163,9 +165,9 @@ def _local_reply_allowed(meta):
             and all(o.get("source_turn") == meta.get("turn") for o in owner.get("outputs", [])))
 
 
-def _first_reply_onset(path, mic, tail):
+def _first_reply_onset(path, mic, tail, *, candidates=None):
     """Search from the recorded tail, never from a projected device timestamp."""
-    onset = clear_speech_start(path, mic, tail)
+    onset = clear_speech_start(path, mic, tail, candidates=candidates)
     if onset is None or not 180 <= onset - tail <= 20000:
         return None
     gate = max(18., quantile(mic, .15)*4)
@@ -175,6 +177,50 @@ def _first_reply_onset(path, mic, tail):
             sum(x >= gate for x in gap[i:i+10]) >= 6 for i in range(len(gap))):
         return None
     return onset
+
+
+def _supported_onset(mic, tail, candidates, output_delta_ms):
+    """Corroborate a gradual speech attack without substituting a log time."""
+    if len(candidates) != 3 or not numeric(output_delta_ms):
+        return None
+    low, mid, high = candidates
+    if mid is None:
+        return None
+    near = [v for v in (low, high) if v is not None and abs(v-mid) <= 100]
+    if not near:
+        return None
+    onset = min(mid, *near)
+    delta = onset-tail
+    # The device's first output precedes acoustic playback. A late phrase
+    # or earlier environmental sound must not be promoted to first response.
+    if not 180 <= delta <= 20000 or not -250 <= delta-output_delta_ms <= 1500:
+        return None
+    gap = mic[tail//10:onset//10]
+    gate = max(18., quantile(mic, .15)*4)
+    if (sum(x >= gate for x in gap[-12:]) > 2
+            or any(sum(x >= gate for x in gap[i:i+10]) >= 6 for i in range(len(gap)))):
+        return None
+    return onset
+
+
+def _linked_tail(mic, active, onset, gate):
+    """Separate short, low-level noise from the last phrase of an idle player."""
+    groups = []
+    for i in active:
+        if not groups or i-groups[-1][-1] > 8:
+            groups.append([])
+        groups[-1].append(i)
+    phrases = [g for g in groups if len(g) >= 12 or
+               (len(g) >= 4 and max(mic[i] for i in g) >= 2.5*gate)]
+    if (sum(map(len, phrases)) < 30 or phrases[0][0]*10-onset > 120
+            or any(b[0]-a[-1] > 150 for a,b in zip(phrases, phrases[1:]))):
+        return None
+    last = phrases[-1][-1]
+    # Retain soft final syllables, without extending the window repeatedly.
+    end = max(i for i in active if i <= last+35) + 1
+    if len(mic)-end < 20 or sum(x >= gate for x in mic[end:end+20]) > 3:
+        return None
+    return end*10
 
 
 def measure_owned_audio(directory, meta):
@@ -328,16 +374,42 @@ def independent_audio(directory, meta, events, result):
     offset = material_mark(meta.get("speech_offset_ms"))
     projected = lag + (offset if offset and 0 < offset <= duration else last*10)
     tail = aligned_tail(ref,mic,first,last,lag,projected,result)
-    onset = _first_reply_onset(media/"microphone.wav", mic, tail)
+    candidates = []
+    onset = _first_reply_onset(media/"microphone.wav", mic, tail, candidates=candidates)
+    def token(e):
+        return e.get("session_id"), e.get("record_seq"), e.get("output_epoch")
+    owned = {token(o) for o in review.get("outputs", [])}
+    linked = (meta.get("match_status") == "matched" and meta.get("tts_first_output")
+              and outputs and token(outputs[0]) in owned and confidence >= .65
+              and all(s and seq is not None for s,seq,_ in owned))
+    source = "推定·录音独立定位"
+    if onset is None and linked:
+        hint = (meta.get("voice_metrics") or {}).get("first_output_from_tail_ms")
+        onset = _supported_onset(mic, tail, candidates, hint)
+        if onset is not None:
+            source = "推定·本轮首播佐证录音起音"
+            result["onset_candidates_ms"] = candidates
     if onset is None:
         return
     gate = max(18.,quantile(mic,.15)*4)
-    result.update(first_audio_ms=onset-tail, audio_source="推定·录音独立定位")
+    result.update(first_audio_ms=onset-tail, audio_source=source)
     result.update(acoustic_onset_ms=onset,question_tail_ms=tail,alignment=confidence)
     active = [i for i in range(onset//10,len(mic)) if mic[i]>=gate]
     if (len(active)>=25 and len(mic)-active[-1]>=50
             and all(b-a<=150 for a,b in zip(active,active[1:]))):
         result["acoustic_end_ms"] = (active[-1]+1)*10
+    if linked:
+        # MOS needs a clean tail too. Do not use a second, unlinked output.
+        if (owned == {token(o) for o in outputs}
+                and (meta.get("playback_end_confirmed")
+                     or (meta.get("followup_device_state") or {}).get("playback") == "IDLE")):
+            end = _linked_tail(mic, active, onset, gate)
+            stamps = [o.get("output_ms") for o in review["outputs"]]
+            bounds = meta.get("mic_start_device_bounds_ms")
+            if (end is not None and isinstance(bounds, list) and len(bounds)==2
+                    and all(numeric(x) for x in bounds+stamps) and 0 <= bounds[1]-bounds[0] <= 1000
+                    and end >= max(stamps)-bounds[1]-100):
+                result["linked_clip_end_ms"] = end
 
 
 def turn_timing(directory, meta, events):

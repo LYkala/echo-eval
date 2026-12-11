@@ -1,5 +1,6 @@
 import json
 from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -37,7 +38,8 @@ class RelayFixture:
         name = json.loads(request.data)["name"]
         self.requests.append(name)
         if name in self.missing:
-            raise HTTPError(request.full_url, 404, "missing", {}, None)
+            # Model an empty but closeable HTTP response on Python 3.9 too.
+            raise HTTPError(request.full_url, 404, "missing", {}, BytesIO())
         if name in self.unavailable:
             raise URLError("test disconnect")
         out = self.root / name

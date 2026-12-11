@@ -231,6 +231,42 @@ def partial_text(meta, events):
     return candidates[-1]["text"]
 
 
+def mos_caption(meta, events, prior):
+    """A non-final caption is a pronunciation aid only, never a text answer."""
+    review = meta.get("attribution") or {}
+    linked = review.get("outputs") or []
+    if (meta.get("match_status") != "matched" or not meta.get("tts_first_output")
+            or meta.get("match_exclusion") in ("mixed_final", "previous_turn_only")
+            or review.get("reply_reassigned") or review.get("reply_source_turns")
+            or not linked or any(o.get("source_turn") != meta.get("turn") for o in linked)):
+        return ""
+    rows = window(meta, events)
+    bot = [e for e in rows if e.get("event") == "TTS_TEXT"]
+    if not bot or any(e.get("complete") for e in bot):
+        return ""
+    last = bot[-1]
+    sid, turn = last.get("session_id"), last.get("turn")
+    if (not sid or not turn or (sid, turn) in prior
+            or any((e.get("session_id"),e.get("turn")) != (sid,turn) for e in bot)
+            or any(e.get("event")=="ASR_FINAL" and _units(e.get("text") or "") in WAKE for e in rows)):
+        return ""
+    owners = set(review.get("asr_turns") or [])
+    if meta.get("asr_turn"):
+        owners.add(meta["asr_turn"])
+    outputs = [e for e in rows if e.get("event") == "TTS_FIRST_OUTPUT"]
+    def token(e):
+        return (e.get("session_id"), e.get("record_seq"), e.get("output_epoch"))
+    if (not owners or not outputs or {token(e) for e in outputs} != {token(o) for o in linked}
+            or any(o.get("session_id") != sid or o.get("record_seq") is None for o in linked)
+            or any(e.get("request_turn") and e["request_turn"] not in owners for e in bot + outputs)):
+        return ""
+    parts = [e for e in bot if all(e.get(k)==last.get(k) for k in ("revision","text_id","utterance"))]
+    text = joined_parts(parts) or ""
+    if not text.strip() or any(w in _units(text)[:9] for w in WAKE):
+        return ""
+    return text
+
+
 def window_reply(meta, events, prior):
     """Keep only a unique complete, non-wake bot response in this PC window."""
     rows = window(meta,events)

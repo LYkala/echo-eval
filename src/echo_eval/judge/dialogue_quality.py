@@ -15,10 +15,11 @@ import subprocess
 import sys
 import threading
 import time
-from tempfile import NamedTemporaryFile
 import wave
+from http.client import IncompleteRead
+
 from echo_eval.judge.dialogue_asr_ownership import case_reviews
-from echo_eval.judge.dialogue_independent import supplement, partial_text, window_reply
+from echo_eval.judge.dialogue_independent import supplement, partial_text, window_reply, mos_caption
 
 from echo_eval.judge.client import JudgeClientError, chat_vision
 from echo_eval.judge.dialogue_mos_gateway import environment_profile, submit_audio
@@ -29,7 +30,11 @@ from echo_eval.judge.dialogue_table import open_report, write_table
 from echo_eval.judge.dialogue_wer import late_asr_note
 from echo_eval.judge.dialogue_evidence import asr_score, caption_index, final_reply, read_json, scored_clip, turn_directories
 from echo_eval.judge.model_config import DEFAULT_MODEL_PATH, ModelConfigError, load_vl_eval_config
-from echo_eval.judge.voice_first_sound import write_atomic
+
+
+def write_atomic(path, value):
+    with open_report(path) as tmp:
+        json.dump(value, tmp, ensure_ascii=False, allow_nan=False)
 
 
 DIMENSIONS = ("task_completion", "correctness", "relevance", "contextual_coherence")
@@ -99,20 +104,38 @@ def evaluate(kind, model, data, old, audio=None):
     prompt = PROMPTS[kind]
     settings = {k:model.get(k) for k in ("base_url","model_id","temperature","max_tokens","extra_body")}
     digest = hashlib.sha256(json.dumps([prompt,settings,data], ensure_ascii=False,sort_keys=True).encode())
-    if audio is not None:
+    if isinstance(audio, tuple):
+        for part in audio:
+            digest.update(len(part).to_bytes(8, "big"))
+            digest.update(part)
+    elif audio is not None:
         digest.update(audio)
     key = digest.hexdigest()
     if old.get("status")=="scored" and old.get("fingerprint")==key:
         return old
     if audio is not None and model.get("_audio_rejected"):
         return dict(status="unsupported_audio", reason="网关明确拒绝该模型的音频输入", model=model["model_id"])
+    attempts = 0
     try:
-        result = request_score(model, kind, data, audio)
+        while True:
+            attempts += 1
+            try:
+                result = request_score(model, kind, data, audio)
+                break
+            except JudgeClientError as exc:
+                code = re.search(r"(?:HTTP\s+|Error code:\s*)(\d{3})", str(exc), re.I)
+                transient = (int(code[1]) in {408, 429, 500, 502, 503, 504} if code else
+                             isinstance(exc.__cause__, (OSError, IncompleteRead)))
+                if audio is None or not transient or attempts >= 3:
+                    raise
+                time.sleep(2 ** (attempts - 1))
     except JudgeClientError as exc:
         # Provider messages may echo credentials or input audio. Persist only a safe category.
         message = str(exc)
         code = re.search(r"(?:HTTP\s+|Error code:\s*)(\d{3})", message, re.I)
         reason = f"评分网关 HTTP {code[1]}" if code else "模型请求失败，请检查网络、模型和超时设置"
+        if message in ("音频模型请求超时", "音频模型网络传输失败"):
+            reason = message
         if audio is not None and code and code[1] in ("400", "422") and any(
             x in message.casefold() for x in ("audio input is not supported", "does not support audio", "不支持音频输入")
         ):
@@ -122,7 +145,7 @@ def evaluate(kind, model, data, old, audio=None):
             result = dict(status="error",reason=reason)
     except (ValueError, TypeError, IndexError, KeyError):
         result = dict(status="error", reason="模型未返回可解析的有效评分或评分依据")
-    return dict(result, model=model["model_id"], fingerprint=key)
+    return dict(result, model=model["model_id"], fingerprint=key, attempts=attempts)
 
 
 def missing(reason):
@@ -147,10 +170,12 @@ def score_session(directories, records, model, dest, cached):
         if None in info["estimated_gaps_ms"]:
             data["录音拼接说明"]="间隔为 null 的位置按轮序衔接，真实间隔未知，请勿据此推断响应速度。"
         transmitted, encoding = session_mos.transport_audio(audio,model)
-        result = evaluate("e2e_mos", model, data, old, transmitted)
-        with NamedTemporaryFile("wb", dir=dest, delete=False) as tmp:
+        if isinstance(transmitted, tuple):
+            data["连续录音"] = f"共 {len(transmitted)} 段，按输入顺序无缝拼接为同一场会话。分段不代表停顿或换轮，请只给一组整场评分。"
+            info["audio_parts"] = len(transmitted)
+        with open_report(dest/"session.wav", binary=True) as tmp:
             tmp.write(audio)
-        Path(tmp.name).replace(dest/"session.wav")
+        result = evaluate("e2e_mos", model, data, old, transmitted)
         result.update(clip="session.wav", encoding=encoding, **info)
     except (ValueError, OSError, EOFError, wave.Error) as exc:
         result = missing(str(exc))
@@ -167,6 +192,84 @@ def is_inferred(r,key):
     if key=="first_audio_ms":
         return "推定" in r["timing"].get("audio_source","")
     return "推定" in r.get("reply_basis","") or (key=="mos" and "推定" in r["mos"].get("end_basis",""))
+
+
+def recover_session(case_dir, dest, model):
+    """Fill a missing session MOS from a completed capture, without regrading turns."""
+    original = case_dir.parent / "quality" / case_dir.name
+    if dest.resolve().is_relative_to((case_dir.parent / "quality").resolve()) or dest.resolve().is_relative_to(case_dir.resolve()):
+        raise ValueError("补评需要独立的输出目录")
+    dest.mkdir(parents=True, exist_ok=True)
+    directories = turn_directories(case_dir)
+    metas = [read_json(d/"voice.json") for d in directories]
+    ident = metas[0]["case_id"]
+    source = {"capture": str(case_dir.resolve()), "case_id": ident, "rounds": len(directories)}
+    with exclusive(dest/"worker.lock"):
+        marker = dest/"source.json"
+        if marker.exists() and read_json(marker) != source:
+            raise ValueError("补评目录已用于另一场录音")
+        if not marker.exists() and (dest/"session.json").exists():
+            raise ValueError("无法核实旧补评的来源")
+        for file in (original/"session.json", dest/"session.json"):
+            if file.is_file():
+                old = read_json(file)
+                if old.get("case_id") != ident or old.get("rounds") != len(directories):
+                    raise ValueError("会话评分与原始录音不匹配")
+                if old.get("status") == "scored" and type(old.get("score")) in (int,float) and 1 <= old["score"] <= 5:
+                    return old
+        write_atomic(marker, source)
+        records = []
+        for d,m in zip(directories, metas):
+            saved = original / d.relative_to(case_dir) / "metrics.json"
+            if saved.is_file():
+                record = read_json(saved)
+                if (record["case_id"], record["turn"]) != (ident, m["turn"]):
+                    raise ValueError("原评分与录音轮次不匹配")
+            else:
+                # A worker crash can leave PCM without a saved turn evaluation.
+                # The model must rely on the audio when no verified caption exists.
+                record = dict(case_id=ident, turn=m["turn"], question=m.get("expected_text") or "", reply="")
+            records.append(record)
+        return score_session(directories, records, model, dest, dest/"session.json")
+
+
+def recover_batch_sessions(batch, out, model):
+    """Resume just missing session scores. Only consider cases listed in the final capture manifest."""
+    if out.resolve().is_relative_to((batch/"quality").resolve()) or out.resolve() == batch.resolve():
+        raise ValueError("补评目录不能覆盖采集批次或原评分目录")
+    if out.resolve().is_relative_to(batch.resolve()) and out.resolve().relative_to(batch.resolve()).parts[0].isdecimal():
+        raise ValueError("补评不能写入用例采集目录")
+    manifest = read_json(batch/"summary.json")
+    completed = manifest.get("results") or []
+    if not completed:
+        raise ValueError("采集批次尚无已结束的用例")
+    out.mkdir(parents=True, exist_ok=True)
+    rows = []
+    with exclusive(out/"worker.lock"):
+        marker = out/"batch-source.json"
+        if marker.exists():
+            if read_json(marker).get("batch") != str(batch.resolve()):
+                raise ValueError("补评输出目录已关联其他批次")
+        elif (out/"summary.json").exists():
+            raise ValueError("输出目录已有其他报告，请另选目录")
+        else:
+            write_atomic(marker, {"batch": str(batch.resolve())})
+        for item in completed:
+            folder = str(item["run_dir"]).replace("\\", "/").rstrip("/").split("/")[-1]
+            if not folder.isdecimal() or any(r["folder"] == folder for r in rows):
+                raise ValueError("批次用例目录重复或无效")
+            capture = batch/folder
+            meta = read_json(capture/"voice.json")
+            if str(meta["case_id"]) != str(item["case_id"]) or meta.get("outcome") == "in_progress":
+                raise ValueError("采集记录与批次用例不一致或尚未结束")
+            result = recover_session(capture, out/folder, model)
+            rows.append(dict(case_id=meta["case_id"], folder=folder, status=result["status"],
+                             score=result.get("score"), reason=result.get("reason") if result["status"]!="scored" else None))
+        scores = [r["score"] for r in rows if r["status"]=="scored"]
+        summary = dict(e2e_mos_status=dict(Counter(r["status"] for r in rows)),
+                       e2e_mos_mean=sum(scores)/len(scores) if scores else None, results=rows)
+        write_atomic(out/"summary.json", summary)
+        return summary
 
 
 def publish(out, records, planned, state):
@@ -309,6 +412,7 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                                 asr["reason"] = "仅有中间识别文本，未计入正式准确率"
                     except (OSError,ValueError,TypeError,KeyError):
                         asr = missing("无法解析本轮识别证据")
+                    audio_caption = ""
                     try:
                         # Current captures have a case-end attribution review. Legacy
                         # captures keep their existing event-based reply association.
@@ -319,6 +423,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                         if not reply:
                             reply,reply_basis = window_reply(meta,events,prior_bots)
                             meta["independent_reply"] = bool(reply)
+                        if not reply:
+                            audio_caption = mos_caption(meta,events,prior_bots)
                         prior_bots.update((e.get("session_id"),e.get("turn")) for e in events
                                           if e.get("event")=="TTS_TEXT")
                     except (OSError,ValueError,TypeError,KeyError):
@@ -333,11 +439,14 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     r["played"] = bool(meta.get("question_playback_completed"))
                     r["reply_basis"] = reply_basis
                     r["timing"] = turn_timing(d, meta, events)
+                    caption_hash = hashlib.sha256(audio_caption.encode()).hexdigest() if audio_caption else None
                     if report_only:
                         if old and (old.get("case_id"),old.get("turn")) != (case,turn):
                             raise ValueError(f"{d} 与已保存评分的轮次不符")
                         for name in ("mos", "text"):
                             same = old.get("question")==r["question"] and old.get("reply")==reply
+                            if name == "mos" and not reply:
+                                same = same and bool(caption_hash) and (old.get("mos") or {}).get("caption_sha256")==caption_hash
                             r[name] = (old.get(name) if same else None) or missing("待评")
                         write_atomic(path, r)
                         records.append(r)
@@ -353,16 +462,21 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     else:
                         r["text"] = missing("缺少可归属的完整回复或问句")
                     write_atomic(path,dict(r,mos=old.get("mos",{})))
-                    if not reply:
-                        r["mos"] = missing("缺少可归属的最终播报字幕")
+                    if not (reply or audio_caption):
+                        r["mos"] = missing("缺少可归属的播报字幕")
                     else:
                         try:
                             wav,bounds = scored_clip(d,meta,r["timing"])
                             clip_path = dest/"reply.wav"
-                            with NamedTemporaryFile("wb",dir=dest,delete=False) as tmp:
+                            with open_report(clip_path, binary=True) as tmp:
                                 tmp.write(wav)
-                            Path(tmp.name).replace(clip_path)
-                            r["mos"] = evaluate("mos",models["mos"],mos_input(reply,bounds),old.get("mos",{}),wav)
+                            payload = mos_input(reply or audio_caption,bounds)
+                            if audio_caption:
+                                payload["字幕说明"] = "仅有本轮最新非终稿字幕，仅作辅助。只评实际录音的清晰度、自然度及可核实的读音，字幕差异或缺失不扣分。"
+                                bounds["end_basis"] += " · 推定字幕（非终稿）"
+                                bounds["caption_source"] = "window_partial"
+                                bounds["caption_sha256"] = caption_hash
+                            r["mos"] = evaluate("mos",models["mos"],payload,old.get("mos",{}),wav)
                             r["mos"].update(clip="reply.wav",**bounds)
                         except (ValueError,OSError,EOFError,wave.Error) as exc:
                             r["mos"] = missing(str(exc))
@@ -454,10 +568,16 @@ def add_score_arguments(parser):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--follow", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--report-only", action="store_true", help="使用本批已保存的模型结果重建统一表格")
+    modes.add_argument("--sessions-only", action="store_true", help="仅补缺失的整场 MOS，输出到独立目录")
 
 
 def run_score(args):
     try:
+        if getattr(args, "sessions_only", False):
+            summary = recover_batch_sessions(args.batch, args.output or args.batch/"session-recovery",
+                                             configured(args.model_config,args.audio_profile))
+            print(json.dumps(summary,ensure_ascii=False))
+            return int(any(s not in ("scored","skipped") for s in summary["e2e_mos_status"]))
         summary = score_batch(args.batch,args.output or args.batch/"quality",args.model_config,args.audio_profile,args.text_profile,args.follow,args.report_only)
     except (RuntimeError,ValueError,OSError) as exc:
         print(str(exc),file=sys.stderr)

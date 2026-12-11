@@ -1,6 +1,7 @@
 """Agent RPC and streamed file transfer on one persistent WebSocket."""
 from __future__ import annotations
 
+from io import BytesIO
 import json
 import threading
 import time
@@ -33,7 +34,8 @@ def agent_origin(value: str) -> str:
 
 class CloudResponseError(HTTPError):
     def __init__(self, path: str, status: int, body: Any):
-        super().__init__(path, status, "云端请求失败", hdrs=None, fp=None)
+        # Python 3.9 skips HTTPError.url and close() initialization for fp=None.
+        super().__init__(path, status, "云端请求失败", hdrs=None, fp=BytesIO())
         self.body = body
 
 

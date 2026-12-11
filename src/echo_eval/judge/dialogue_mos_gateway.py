@@ -4,8 +4,16 @@ import json
 import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from http.client import IncompleteRead
 
 from echo_eval.judge.client import JudgeClientError
+
+
+class AudioGatewayError(JudgeClientError):
+    """Expose only the status, never the provider body or credentials."""
+    def __init__(self, status):
+        super().__init__(f"MOS HTTP {status}")
+        self.status = status
 
 
 def environment_profile():
@@ -29,15 +37,23 @@ def response_text(payload):
     return "".join(block.get("text", "") for block in content if isinstance(block, dict))
 
 
-def submit_audio(model, prompt, wav):
+def audio_item(wav):
     encoding = "flac" if wav.startswith(b"fLaC") else "wav"
     uri = "data:audio/" + encoding + ";base64," + base64.b64encode(wav).decode("ascii")
     if len(uri) >= 10_000_000:
         raise ValueError("音频超过网关内联上限")
+    return {"audio": uri}
+
+
+def submit_audio(model, prompt, wav):
+    parts = wav if isinstance(wav, tuple) else (wav,)
+    if not 1 <= len(parts) <= 16:
+        raise ValueError("整场音频分段数量无效")
     payload = {"model": model["model_id"], "input": {"messages": [
-        {"role": "user", "content": [{"audio": uri}, {"text": prompt}]}
+        {"role": "user", "content": [audio_item(part) for part in parts] + [{"text": prompt}]}
     ]}, "parameters": {"incremental_output": True}}
-    request = Request(model["base_url"], data=json.dumps(payload).encode(), headers={
+    body = json.dumps(payload, ensure_ascii=False).encode()
+    request = Request(model["base_url"], data=body, headers={
         "Authorization": "Bearer " + model["api_key"], "Content-Type": "application/json",
         "X-DashScope-SSE": "enable",
     })
@@ -56,6 +72,10 @@ def submit_audio(model, prompt, wav):
                     chunks.append(response_text(json.loads(data)))
             return "".join(chunks)
     except HTTPError as exc:
-        raise JudgeClientError(f"MOS HTTP {exc.code}") from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        raise JudgeClientError("百炼 MOS 请求失败") from exc
+        if exc.fp is not None:
+            exc.fp.close()
+        raise AudioGatewayError(exc.code) from exc
+    except (OSError, IncompleteRead) as exc:
+        cause = exc.reason if isinstance(exc, URLError) else exc
+        raise JudgeClientError("音频模型请求超时" if isinstance(cause, TimeoutError)
+                               else "音频模型网络传输失败") from exc

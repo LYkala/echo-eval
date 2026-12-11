@@ -102,6 +102,17 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
   }
   assert.deepEqual(reportedChecks, envMessages);
 
+  // A 22-minute session can exceed the legacy 25 MiB frame limit.
+  const pathForAudio = "/api/agent/model/job_test/claim/chat/completions";
+  const largeAudio = "A".repeat(25 * 1024 * 1024 + 512);
+  for (const [profile, expected] of [["audio_mos", 200], ["vl_eval", 413]]) {
+    const id = messageId();
+    send({ id, method: "POST", path: pathForAudio, body: { profile, messages: [largeAudio] } });
+    const response = await nextMessage();
+    assert.equal(response.id, id);
+    assert.equal(response.status, expected);
+  }
+
   const downloadId = messageId();
   send({ id: downloadId, method: "GET", path: "/api/agent?kind=dataset", download: true });
   assert.deepEqual(await nextMessage(), { type: "response", id: downloadId, status: 200, binary: true });

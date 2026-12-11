@@ -150,3 +150,78 @@ def test_model_inputs_do_not_require_asr_or_output(tmp_path,monkeypatch):
     assert summary["coverage"]["text"]==dict(total=1,scored=1,inferred=1)
     assert summary["coverage"]["mos"]["inferred"]==1
     assert summary["coverage"]["asr"]["scored"]==0
+
+
+def test_supported_onset_does_not_use_clock_as_latency():
+    from echo_eval.judge.dialogue_timing import _supported_onset
+    mic = [0]*200+[150]*70
+    assert _supported_onset(mic,1000,[2000,2060,2090],450)==2000
+    assert _supported_onset(mic,1000,[2000,2160,2290],450) is None
+    assert _supported_onset(mic,1000,[2000,2060,2090],None) is None
+    assert _supported_onset(mic,1000,[2000,2060,2090],3200) is None
+    mic[145:155] = [300]*10
+    assert _supported_onset(mic,1000,[2000,2060,2090],450) is None
+
+
+def test_idle_tail_rejects_cutoff_and_second_phrase_but_tolerates_noise():
+    from echo_eval.judge.dialogue_timing import _linked_tail
+    def end(mic):
+        return _linked_tail(mic,[i for i,v in enumerate(mic) if v>=20],0,20)
+    first = [130]*50
+    assert end(first+[0]*200+[26]*6+[0]*40)==500
+    assert end(first+[0]*200+[130]*20+[0]*40) is None
+    assert end(first+[0]*9) is None
+    assert end([0]*120) is None
+
+
+def test_nonfinal_mos_caption_needs_local_uncontested_output():
+    from echo_eval.judge.dialogue_independent import mos_caption
+    o = dict(event(3,"","TTS_FIRST_OUTPUT"),request_turn="u",output_epoch=3)
+    m = dict(row(),match_status="matched",tts_first_output=True,asr_turn="u",
+             attribution=dict(outputs=[dict(o,source_turn=1)]))
+    bot = dict(event(2,"明天多云","TTS_TEXT","b"),complete=False)
+    first = dict(bot,revision="1",text="明天")
+    assert mos_caption(m,[first,bot,o],set())=="明天多云"
+    assert not mos_caption(m,[bot,o],{("s","b")})
+    for bad in (dict(bot,parts=2),dict(bot,request_turn="other"),dict(bot,complete=True),
+                dict(bot,session_id="other"),dict(bot,text="小翼管家")):
+        assert not mos_caption(m,[bad,o],set())
+    assert not mos_caption(m,[bot,o,dict(o,output_epoch=4)],set())
+    assert not mos_caption(m,[bot,dict(bot,turn="b2"),o],set())
+    assert not mos_caption(dict(m,match_status="empty_asr"),[bot,o],set())
+    assert not mos_caption(dict(m,attribution=dict(outputs=[dict(o,source_turn=2)])),[bot,o],set())
+
+
+def test_partial_caption_with_clear_audio_scores_only_mos(tmp_path,monkeypatch):
+    d=tmp_path/"1"
+    d.mkdir()
+    audio(d)
+    o=dict(event(3,"","TTS_FIRST_OUTPUT"),request_turn="u",output_epoch=3)
+    m=dict(row(),match_status="matched",tts_first_output=True,asr_turn="u",playback_end_confirmed=True,
+           mic_start_device_bounds_ms=[1000,1010],voice_metrics={"version":2},
+           attribution=dict(outputs=[dict(o,source_turn=1,output_ms=3610)]))
+    bot=dict(event(2,"今天晴天","TTS_TEXT","b"),complete=False)
+    (d/"voice.json").write_text(json.dumps(m),encoding="utf8")
+    (d/"timeline.json").write_text(json.dumps([bot,o]),encoding="utf8")
+    calls=[]
+    def fake(kind,model,data,old,audio=None):
+        calls.append((kind,data,audio))
+        return dict(status="scored",score=4)
+    monkeypatch.setattr(quality,"configured",lambda *args:{})
+    monkeypatch.setattr(quality,"evaluate",fake)
+    monkeypatch.setattr(quality,"score_session",lambda *args:{"status":"skipped"})
+    out=tmp_path/"quality"
+    summary=quality.score_batch(tmp_path,out,None,"","")
+    assert [c[0] for c in calls]==["mos"]
+    assert calls[0][1]["subtitle"]=="今天晴天" and "字幕说明" in calls[0][1]
+    assert calls[0][2].startswith(b"RIFF")
+    result=json.loads((out/"1/metrics.json").read_bytes())
+    assert not result["reply"] and result["mos"]["caption_source"]=="window_partial"
+    assert result["mos"]["start_ms"]==2620 and result["mos"]["end_ms"]==3220
+    assert summary["coverage"]["mos"]["inferred"]==1
+    assert summary["coverage"]["text"]["scored"]==0
+    replay=quality.score_batch(tmp_path,out,None,"","",report_only=True)
+    assert replay["coverage"]["mos"]["scored"]==1
+    (d/"timeline.json").write_text(json.dumps([dict(bot,text="另一条字幕"),o]),encoding="utf8")
+    replay=quality.score_batch(tmp_path,out,None,"","",report_only=True)
+    assert replay["coverage"]["mos"]["scored"]==0

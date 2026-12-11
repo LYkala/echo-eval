@@ -12,6 +12,7 @@ from urllib.error import URLError
 from echo_eval.cloud_transport import CloudResponseError
 
 MAX_REQUEST_BYTES = 24 * 1024 * 1024
+MAX_AUDIO_REQUEST_BYTES = 32 * 1024 * 1024
 
 
 @contextmanager
@@ -46,7 +47,7 @@ def local_model_proxy(client, job: dict):
             self.connection.settimeout(10)
             try:
                 length = int(self.headers.get("Content-Length", ""))
-                if not 0 < length <= MAX_REQUEST_BYTES:
+                if not 0 < length <= (MAX_AUDIO_REQUEST_BYTES if audio else MAX_REQUEST_BYTES):
                     self.reply(413, {"error": "模型请求大小无效"})
                     return
                 body = json.loads(self.rfile.read(length))

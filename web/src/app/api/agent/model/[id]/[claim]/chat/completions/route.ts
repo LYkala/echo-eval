@@ -11,6 +11,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const maxBodyBytes = 24 * 1024 * 1024;
+const maxAudioBytes = 32 * 1024 * 1024;
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string; claim: string }> }) {
   if (!isAgentBridgeRequest(req)) return NextResponse.json({ error: "请通过 /ws/agent 连接" }, { status: 426 });
@@ -26,14 +27,15 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string; cl
   const reader = req.body?.getReader();
   if (!reader) return NextResponse.json({ error: "缺少模型输入" }, { status: 400 });
   const chunks: Uint8Array[] = [];
+  const limit = job.taskType === "dialogue-voice" ? maxAudioBytes : maxBodyBytes;
   let size = 0;
   for (;;) {
     const next = await reader.read();
     if (next.done) break;
     size += next.value.length;
-    if (size > maxBodyBytes) {
+    if (size > limit) {
       void reader.cancel();
-      return NextResponse.json({ error: "模型输入超过 24 MiB" }, { status: 413 });
+      return NextResponse.json({ error: "模型输入超过大小限制" }, { status: 413 });
     }
     chunks.push(next.value);
   }
@@ -44,6 +46,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string; cl
     messages = body.messages;
     if (body.profile === "audio_mos" || body.profile === "wake") profile = body.profile;
   } catch { /* error below */ }
+  if (profile !== "audio_mos" && size > maxBodyBytes)
+    return NextResponse.json({ error: "模型输入超过 24 MiB" }, { status: 413 });
   if (job.backend === "mock" && profile !== "wake") {
     return NextResponse.json({ error: "此任务仅启用唤醒确认模型" }, { status: 409 });
   }
@@ -76,7 +80,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string; cl
     child.on("close", (code) => {
       clearTimeout(timeout);
       if (code === 0) {
-        try { return resolve(NextResponse.json(JSON.parse(output))); } catch { /* error below */ }
+        try {
+          const result = JSON.parse(output);
+          if (profile === "audio_mos" && Number.isInteger(result?.audioError)) {
+            const status = result.audioError >= 400 && result.audioError <= 599 ? result.audioError : 502;
+            return resolve(NextResponse.json({ error: "音频模型请求失败", upstreamStatus: status }, { status }));
+          }
+          return resolve(NextResponse.json(result));
+        } catch { /* error below */ }
       }
       resolve(NextResponse.json({ error: "云端模型评判失败，请核对系统模型配置" }, { status: 502 }));
     });

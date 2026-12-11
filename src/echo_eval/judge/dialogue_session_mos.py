@@ -131,19 +131,50 @@ def session_audio(directories, records):
     return buffer.getvalue(), dict(info,duration_ms=round(count*500/rate),estimated_gaps_ms=gaps,alignment=origins)
 
 
+INLINE_BYTES = 7_490_000
+
+
+def _flac(wav, output):
+    try:
+        subprocess.run(["ffmpeg","-hide_banner","-loglevel","error","-y","-i","pipe:0","-map_metadata","-1",
+                        "-c:a","flac","-compression_level","8",str(output)],input=wav,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,check=True,timeout=90)
+    except (OSError,subprocess.SubprocessError) as exc:
+        raise ValueError("整场 WAV 超出内联上限，未能用 ffmpeg 无损压缩") from exc
+    return output.read_bytes()
+
+
+def _lossless_parts(wav, output):
+    # Split PCM frames, never encoded bytes. Every part is independently decodable.
+    with wave.open(io.BytesIO(wav), "rb") as src:
+        frame_bytes = src.getsampwidth() * src.getnchannels()
+        frames = src.getnframes()
+        parts = []
+        while src.tell() < frames:
+            n = min((INLINE_BYTES - 44) // frame_bytes, frames - src.tell())
+            pcm = src.readframes(n)
+            if n <= 0 or len(pcm) != n * frame_bytes:
+                raise ValueError("整场音频分段时发现录音不完整")
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as out:
+                out.setparams(src.getparams())
+                out.writeframes(pcm)
+            chunk = buf.getvalue()
+            encoded = _flac(chunk, output)
+            parts.append(encoded if len(encoded) < len(chunk) else chunk)
+    return tuple(parts)
+
+
 def transport_audio(wav, model):
-    if len(wav) <= 7_490_000:
+    if len(wav) <= INLINE_BYTES:
         return wav, "wav"
     if model.get("api_format") != "dashscope":
         raise ValueError("当前传输配置无法内联整场录音")
     with TemporaryDirectory() as temp:
         output = Path(temp)/"session.flac"
-        try:
-            subprocess.run(["ffmpeg","-hide_banner","-loglevel","error","-i","pipe:0","-map_metadata","-1",
-                            "-c:a","flac","-compression_level","8",str(output)],input=wav,
-                           stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,check=True,timeout=90)
-        except (OSError,subprocess.SubprocessError) as exc:
-            raise ValueError("整场 WAV 超出内联上限，未能用 ffmpeg 无损压缩") from exc
-        if output.stat().st_size > 7_490_000:
-            raise ValueError("整场无损 FLAC 仍超过音频接口内联上限")
-        return output.read_bytes(), "flac"
+        encoded = _flac(wav, output)
+        if len(encoded) <= INLINE_BYTES:
+            return encoded, "flac"
+        if not str(model.get("model_id", "")).startswith(("qwen3.5-omni-", "qwen3.8-omni-")):
+            raise ValueError("整场无损 FLAC 超出内联上限，当前模型未确认支持多段音频")
+        return _lossless_parts(wav, output), "lossless_parts"

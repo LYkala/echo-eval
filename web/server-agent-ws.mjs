@@ -14,6 +14,8 @@ const actions = new Set([
 const maxFile = 256 * 1024 * 1024;
 const maxChunk = 256 * 1024;
 const maxMessage = 25 * 1024 * 1024;
+// 32 MiB of session audio JSON plus the authenticated request envelope.
+const maxAudioMessage = 33 * 1024 * 1024;
 const maxRequests = 8;
 const uploadTimeoutMs = 45_000;
 const statusRequestTimeoutMs = 8_000;
@@ -223,7 +225,7 @@ async function handleRequest(session, origin, message) {
 
 export function attachAgentGateway(server, { origin, bridgeKey, serverId = randomUUID() }) {
   const sessions = new Map();
-  const wss = new WebSocketServer({ noServer: true, maxPayload: maxMessage, perMessageDeflate: false });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: maxAudioMessage, perMessageDeflate: false });
   let scheduled;
   let closed = false;
 
@@ -353,6 +355,12 @@ export function attachAgentGateway(server, { origin, bridgeKey, serverId = rando
       if (message?.type !== "request" || typeof message.id !== "string" || !requestId.test(message.id) ||
           session.requests.has(message.id) || session.discardedUploads.has(message.id)) {
         closeSession(session, "invalid-request", 1008, "Invalid request");
+        return;
+      }
+      if (frame.length > maxMessage && !(message.method === "POST" &&
+          modelPath.test(message.path) && message.body?.profile === "audio_mos")) {
+        void send(ws, { type: "response", id: message.id, status: 413, body: { error: "Agent 请求过大" } })
+          .catch(() => closeSession(session, "response-send-failed"));
         return;
       }
       if (session.requests.size >= maxRequests) {

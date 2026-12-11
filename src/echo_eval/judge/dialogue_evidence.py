@@ -215,10 +215,19 @@ def reply_clip(directory: Path, meta):
 
 def scored_clip(directory, meta, timing):
     """Use the legacy path for linked outputs, otherwise require isolated local speech."""
+    start = timing.get("acoustic_onset_ms")
+    basis = "推定·录音独立切分"
     if meta.get("match_status")=="matched" and meta.get("tts_first_output"):
-        return reply_clip(directory,meta)
-    start,end = timing.get("acoustic_onset_ms"),timing.get("acoustic_end_ms")
-    if not meta.get("independent_reply") or start is None or end is None or end<=start:
+        try:
+            return reply_clip(directory,meta)
+        except ValueError:
+            end = timing.get("linked_clip_end_ms")
+            if start is None or end is None:
+                raise
+            basis = "推定·同轮首播与录音静音切分"
+    else:
+        end = timing.get("acoustic_end_ms") if meta.get("independent_reply") else None
+    if start is None or end is None or end<=start:
         raise ValueError("缺少可独立分离的本轮播报音频")
     media = directory/"steps" if (directory/"steps").is_dir() else directory
     buf = io.BytesIO()
@@ -231,4 +240,4 @@ def scored_clip(directory, meta, timing):
     with wave.open(buf,"wb") as dst:
         dst.setparams((1,2,rate,0,"NONE",""))
         dst.writeframes(raw)
-    return buf.getvalue(),dict(start_ms=start,end_ms=end,source="microphone.wav",end_basis="推定·录音独立切分")
+    return buf.getvalue(),dict(start_ms=start,end_ms=end,source="microphone.wav",end_basis=basis)
