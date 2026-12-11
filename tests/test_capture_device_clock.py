@@ -183,9 +183,11 @@ def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkey
         "epochMs=1577836800600 trace=first stage=ASR event=ENTRY requestId=adb-asr-one text=滑动到播客",
         "epochMs=1577836800650 trace=first stage=CONTROL event=START plan=turn_one",
         "epochMs=1577836800700 trace=first stage=ACTION event=START action=gui_scroll",
+        "epochMs=1577836800755 trace=first stage=ACTION event=END action=gui_scroll",
         "epochMs=1577836803050 trace=second stage=ASR event=ENTRY requestId=adb-asr-two text=返回",
         "epochMs=1577836803200 trace=second stage=CONTROL event=START plan=turn_two",
         "epochMs=1577836803525 trace=second stage=ACTION event=START action=sys_back",
+        "epochMs=1577836803550 trace=second stage=ACTION event=END action=sys_back",
     ])
 
     def read_clock():
@@ -244,11 +246,15 @@ def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkey
     assert judge.call_args.kwargs["case_context"]["input_mode"] == "text"
     summary = json.loads((capture.run_dir / "latency_summary.json").read_text(encoding="utf-8"))
     assert summary["start_event"] == "text_broadcast_start"
+    assert summary["end_event"] == "action_end"
     assert summary["mode"] == "secperf"
-    assert [row["latency_sec"] for row in summary["utterances"]] == [0.45, 0.525]
+    assert [row["latency_sec"] for row in summary["utterances"]] == [0.505, 0.55]
     assert [row["actual_path"] for row in summary["utterances"]] == ["fast", "fast"]
     assert summary["utterances"][0]["action_started_at"] == "2020-01-01T08:00:00.700000+08:00"
-    assert "调用接口前读取 S50 时间" in (capture.run_dir / "report.md").read_text(encoding="utf-8")
+    assert summary["utterances"][0]["action_ended_at"] == "2020-01-01T08:00:00.755000+08:00"
+    report = (capture.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "调用接口前读取 S50 时间 → 目标动作接口返回" in report
+    assert "end=`2020-01-01T08:00:00.755000+08:00`" in report
     adb.read_secperf_log.assert_called_once()
     assert not (capture.run_dir / "asr_summary.json").exists()
 

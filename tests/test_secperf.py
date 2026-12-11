@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
+import pytest
+
 from echo_eval.device.secperf import summarize_secperf
 
 
@@ -22,7 +24,8 @@ def operation(ms, trace, plan, action):
     return [
         event(ms - 1, trace, "CONTROL", "START", f"plan={plan}"),
         event(ms, trace, "ACTION", "START", f"seq=0 action={action}"),
-        event(ms + 1, trace, "CONTROL", "END", f"plan={plan} success=true"),
+        event(ms + 8, trace, "ACTION", "END", f"seq=0 action={action} success=true"),
+        event(ms + 9, trace, "CONTROL", "END", f"plan={plan} success=true"),
     ]
 
 
@@ -34,6 +37,15 @@ def text_step(index, text, before, after):
         "broadcast_started_at": start,
         "broadcast_returned_at": (BASE + timedelta(milliseconds=after)).isoformat(),
         "latency_started_at": start,
+    }
+
+
+def voice_step(index, text, before, after):
+    return {
+        "index": index,
+        "text": text,
+        "play_started_at": (BASE + timedelta(milliseconds=before)).isoformat(),
+        "play_ended_at": (BASE + timedelta(milliseconds=after)).isoformat(),
     }
 
 
@@ -52,9 +64,11 @@ def test_same_utterance_uses_its_own_trace_and_ignores_preparation_screenshot():
     rows = summary["utterances"]
     assert [row["trace"] for row in rows] == ["cloud", "local"]
     assert [row["actual_path"] for row in rows] == ["slow", "fast"]
-    assert [row["latency_sec"] for row in rows] == [9.1, 0.2]
+    assert [row["latency_sec"] for row in rows] == [9.108, 0.208]
     assert rows[0]["action_started_at"] == "2026-12-02T14:00:09.600000+08:00"
-    assert summary["mean_sec"] == 4.65
+    assert rows[0]["action_ended_at"] == "2026-12-02T14:00:09.608000+08:00"
+    assert rows[0]["end_event"] == summary["end_event"] == "action_end"
+    assert summary["mean_sec"] == 4.658
     assert rows[0]["cloud"]["raw_log_lines"] == [
         entry(600, "cloud", "点击播放"),
         *operation(9600, "cloud", "cloud_click", "gui_click_by_point"),
@@ -65,7 +79,11 @@ def test_same_utterance_uses_its_own_trace_and_ignores_preparation_screenshot():
     assert all(row["latency_sec"] is None for row in types_only["utterances"])
 
 
-def test_voice_mixed_timezones_and_early_action_retains_signed_delta():
+@pytest.mark.parametrize(("action_started_ms", "status", "latency_sec"), [
+    (340, "action_before_start", -0.008345),
+    (350, "measured", 0.001655),
+])
+def test_voice_uses_action_end_even_if_action_starts_during_playback(action_started_ms, status, latency_sec):
     step = {
         "index": 1, "text": "点第一个视频",
         "play_started_at": "2026-12-02T14:00:00.001+08:00",
@@ -73,17 +91,131 @@ def test_voice_mixed_timezones_and_early_action_retains_signed_delta():
     }
     raw = "\n".join([
         entry(100, "ignored", step["text"]),
+        entry(120, "background", "点错别的了", request_id="voice-other"),
         entry(250, "voice", "点第一个视频。", request_id="voice-fixture"),
-        *operation(350, "voice", "turn_click", "gui_click_by_message"),
+        *operation(action_started_ms, "voice", "turn_click", "gui_click_by_message"),
     ])
     summary = summarize_secperf(raw, [step], text_mode=False, enabled=True, window_sec=12)
 
     row = summary["utterances"][0]
     assert row["start_at"] == "2026-12-02T14:00:00.356345+08:00"
+    assert row["end_event"] == summary["end_event"] == "action_end"
+    assert row["action_ended_at"] == (
+        BASE + timedelta(milliseconds=action_started_ms + 8)
+    ).astimezone(BEIJING).isoformat()
     assert row["actual_path"] == "fast"
-    assert row["status"] == "action_before_start"
-    assert row["latency_sec"] == -0.006345
-    assert summary["mean_sec"] is None
+    assert "match_source" not in row
+    assert row["status"] == status
+    assert row["latency_sec"] == latency_sec
+    assert summary["mean_sec"] == (latency_sec if status == "measured" else None)
+    assert summary["measured"] == (1 if status == "measured" else 0)
+
+
+@pytest.mark.parametrize("asr_text", ["点击推见", "点推见"])
+def test_voice_window_links_unique_mismatched_trace_to_its_own_late_action(asr_text):
+    steps = [
+        voice_step(1, "点击推荐", 100, 300),
+        {"index": 2, "text": "缺少播放时间"},
+        voice_step(3, "返回", 800, 1000),
+    ]
+    raw = "\n".join([
+        entry(70, "outside", "点击节目", request_id="voice-earlier"),
+        entry(200, "first", asr_text, request_id="voice-first"),
+        entry(205, "first", asr_text, request_id="voice-first"),
+        entry(210, "adb", "点击推荐"),
+        entry(800, "second", "返回。", request_id="voice-second"),
+        *operation(1020, "second", "turn_back", "sys_back"),
+        *operation(1100, "first", "cloud_click", "gui_click_by_point"),
+    ])
+    first, missing_clock, following = summarize_secperf(
+        raw, steps, text_mode=False, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert (first["trace"], first["match_source"], first["asr_text"]) == ("first", "asr_window", asr_text)
+    assert first["action_ended_at"] == "2026-12-02T14:00:01.108000+08:00"
+    assert (first["actual_path"], first["latency_sec"]) == ("slow", 0.808)
+    assert missing_clock["status"] == "invalid_clock"
+    assert (following["trace"], following["actual_path"], following["latency_sec"]) == ("second", "fast", 0.028)
+    assert "match_source" not in following
+
+
+def test_voice_window_does_not_choose_between_mismatched_traces():
+    raw = "\n".join([
+        entry(180, "one", "点击推见", request_id="voice-one"),
+        entry(200, "two", "打开推荐", request_id="voice-two"),
+        *operation(240, "one", "turn_click", "gui_click_by_message"),
+    ])
+    [row] = summarize_secperf(
+        raw, [voice_step(1, "点击推荐", 100, 220)], text_mode=False, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert row["status"] == "ambiguous_trace"
+    assert row["latency_sec"] is row["action_ended_at"] is None
+    assert "trace" not in row
+
+
+def test_window_fallback_excludes_late_voice_entries_and_text_mode():
+    late_voice_log = "\n".join([
+        entry(501, "late", "点击推见", request_id="voice-late"),
+        *operation(510, "late", "turn_click", "gui_click_by_message"),
+    ])
+    adb_log = "\n".join([
+        entry(150, "adb", "点击推见"),
+        *operation(170, "adb", "turn_click", "gui_click_by_message"),
+    ])
+    [voice] = summarize_secperf(
+        late_voice_log, [voice_step(1, "点击推荐", 100, 300)], text_mode=False, enabled=True, window_sec=0.2,
+    )["utterances"]
+    [adb] = summarize_secperf(
+        adb_log, [text_step(1, "点击推荐", 100, 160)], text_mode=True, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert voice["status"] == adb["status"] == "no_trace"
+    assert voice["latency_sec"] is adb["latency_sec"] is None
+
+
+def test_text_end_matches_action_sequence_on_its_control_thread():
+    raw = "\n".join([
+        entry(150, "local", "返回"),
+        event(160, "local", "CONTROL", "START", "thread=agent plan=turn_back"),
+        event(170, "local", "ACTION", "START", "thread=agent seq=0 action=sys_back"),
+        event(180, "local", "ACTION", "END", "thread=other seq=0 action=sys_back success=true"),
+        event(190, "local", "ACTION", "END", "thread=agent seq=1 action=sys_back success=true"),
+        event(200, "local", "ACTION", "END", "thread=agent seq=0 action=sys_back success=false"),
+        event(210, "local", "CONTROL", "END", "thread=agent plan=turn_back success=false"),
+    ])
+    [row] = summarize_secperf(
+        raw, [text_step(1, "返回", 100, 250)], text_mode=True, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert row["status"] == "measured"
+    assert row["latency_sec"] == 0.1
+    assert row["action_ended_at"] == "2026-12-02T14:00:00.200000+08:00"
+
+
+@pytest.mark.parametrize("text_mode", [True, False])
+def test_requires_end_of_first_target_action(text_mode):
+    raw = "\n".join([
+        entry(150, "local", "返回", request_id="adb-asr-fixture" if text_mode else "voice-fixture"),
+        event(160, "local", "CONTROL", "START", "plan=turn_first"),
+        event(170, "local", "ACTION", "START", "seq=0 action=sys_back"),
+        event(180, "local", "CONTROL", "END", "plan=turn_first success=true"),
+        *operation(200, "local", "turn_second", "sys_back"),
+    ])
+    step = text_step(1, "返回", 100, 140)
+    if not text_mode:
+        step["play_started_at"] = step["broadcast_started_at"]
+        step["play_ended_at"] = step["broadcast_returned_at"]
+    summary = summarize_secperf(
+        raw, [step], text_mode=text_mode, enabled=True, window_sec=8,
+    )
+    [row] = summary["utterances"]
+
+    assert row["actual_path"] == "fast"
+    assert row["action_started_at"] == "2026-12-02T14:00:00.170000+08:00"
+    assert row["action_ended_at"] is None
+    assert row["latency_sec"] is None
+    assert row["status"] == "no_action_end"
     assert summary["measured"] == 0
 
 
@@ -145,10 +277,12 @@ def test_compact_text_log_matches_fast_and_cloud_actions_when_trace_is_absent():
     assert fast["status"] == "measured"
     assert fast["start_at"] == "2026-12-02T14:00:00.100000+08:00"
     assert fast["action_started_at"] == "2026-12-02T14:00:00.172000+08:00"
-    assert fast["latency_sec"] == 0.072
+    assert fast["action_ended_at"] == "2026-12-02T14:00:00.180000+08:00"
+    assert fast["latency_sec"] == 0.08
     assert slow["status"] == "measured"
     assert slow["action_started_at"] == "2026-12-02T14:00:01.720000+08:00"
-    assert slow["latency_sec"] == 0.72
+    assert slow["action_ended_at"] == "2026-12-02T14:00:01.728000+08:00"
+    assert slow["latency_sec"] == 0.728
     assert [fast["actual_path"], slow["actual_path"]] == ["fast", "slow"]
     assert [fast["match_source"], slow["match_source"]] == ["intent_window", "intent_window"]
     assert slow["intent_started_at"] == "2026-12-02T14:00:01.050000+08:00"
@@ -175,7 +309,7 @@ def test_reprocessing_legacy_text_timeline_preserves_broadcast_bracket():
 
     summary = summarize_secperf(raw, [step], text_mode=True, enabled=True, window_sec=8)
 
-    assert summary["utterances"][0]["latency_sec"] == 0.072
+    assert summary["utterances"][0]["latency_sec"] == 0.08
     assert summary["utterances"][0]["status"] == "measured"
 
 
@@ -302,7 +436,7 @@ def test_raw_cloud_log_keeps_order_and_bounds_streaming_records():
     ]
     actions = compact_operation(750, "cloud_command", "gui_click_by_point")
     other_action = event(751, "-", "ACTION", "END", "thread=other seq=0 action=sys_volume_up")
-    all_lines = [*intent, *cloud[:2], *streaming, cloud[-1], *actions[:-1], other_action, actions[-1]]
+    all_lines = [*intent, *cloud[:2], *streaming, cloud[-1], *actions[:2], other_action, *actions[2:]]
     [row] = summarize_secperf(
         "\n".join(all_lines), [text_step(1, "点击播放", 100, 250)],
         text_mode=True, enabled=True, window_sec=8,
@@ -311,7 +445,7 @@ def test_raw_cloud_log_keeps_order_and_bounds_streaming_records():
     evidence = row["cloud"]
     logs = evidence["raw_log_lines"]
     assert logs[:4] == [*intent, *cloud[:2]]
-    assert logs[-3:] == actions
+    assert logs[-len(actions):] == actions
     assert other_action not in logs
     assert len(logs) == 64
     assert evidence["raw_log_omitted"] == len(all_lines) - len(logs) - 1

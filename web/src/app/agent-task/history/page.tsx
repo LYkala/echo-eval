@@ -27,14 +27,14 @@ export default async function AgentTaskHistoryPage({
     <div className="animate-rise space-y-6">
       <PageHeading
         icon={History}
-        title="历史任务"
-        description="回看任务式评测的结果、语料、截图和每步验证记录。"
-        actions={<Button variant="outline" asChild><Link href="/agent-task"><ArrowLeft className="size-4" aria-hidden="true" />返回任务式评测</Link></Button>}
+        title="探索式评测历史"
+        description="回看模型生成的语料、每步执行截图、验证结果和人工标记。"
+        actions={<Button variant="outline" asChild><Link href="/agent-task"><ArrowLeft className="size-4" aria-hidden="true" />返回探索式评测</Link></Button>}
       />
       <Card>
         {items.length ? (
           <>
-            <ul className="divide-y" aria-label="已结束的任务式评测">
+            <ul className="divide-y" aria-label="已结束的探索式评测">
               {items.map((job) => (
                 <li key={job.id} className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 sm:px-6">
                   <div className="min-w-0 flex-1 basis-72 space-y-1.5">

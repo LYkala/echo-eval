@@ -8,17 +8,21 @@ from echo_eval.runner import agent_scope
 
 def test_apps_use_the_exact_configured_name_and_keep_settings_separate(monkeypatch):
     monkeypatch.setattr(agent_scope, "load_packages_map", lambda: {
+        "网易云音乐": "com.netease.cloudmusic.iot",
         "芒果TV": "com.mgtv.auto",
         "设置": "com.android.speaker.settings",
         "设置别名": "com.android.speaker.settings",
         "爱奇艺": "com.qiyi.video.speaker",
     })
     adb = Mock()
-    assert agent_scope.configured_agent_apps() == ["芒果TV", "爱奇艺"]
+    assert agent_scope.configured_agent_apps() == ["芒果TV", "网易云音乐"]
     assert agent_scope.resolve_agent_scope(adb, {"scope": "app", "app": "芒果TV"}) == agent_scope.AgentScope(
         "芒果TV", "打开芒果TV", "com.mgtv.auto"
     )
-    for name in ("芒果", "设置", ["芒果TV"]):
+    assert agent_scope.resolve_agent_scope(adb, {"scope": "app", "app": "网易云音乐"}) == agent_scope.AgentScope(
+        "网易云音乐", "打开网易云音乐", "com.netease.cloudmusic.iot"
+    )
+    for name in ("芒果", "设置", "爱奇艺", "设置别名", ["芒果TV"]):
         with pytest.raises(agent_scope.AgentScopeError, match="应用列表"):
             agent_scope.resolve_agent_scope(adb, {"scope": "app", "app": name})
     with pytest.raises(agent_scope.AgentScopeError, match="评测范围"):

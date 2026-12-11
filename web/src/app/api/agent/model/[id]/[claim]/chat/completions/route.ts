@@ -91,6 +91,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string; cl
       }
       resolve(NextResponse.json({ error: "云端模型评判失败，请核对系统模型配置" }, { status: 502 }));
     });
-    child.stdin.end(JSON.stringify({ messages, profile }));
+    child.stdin.end(JSON.stringify({ messages, profile, agentTask: job.taskType === "agent-task" }));
   });
 }

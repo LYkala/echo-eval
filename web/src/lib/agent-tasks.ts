@@ -4,12 +4,14 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   AgentEvent,
+  AgentStepVerdict,
   AgentTaskHistoryPage,
   AgentTaskSelection,
   AgentTaskStatus,
   AgentTaskSummary,
   AgentTaskView,
 } from "./agent-task-types";
+import { isFinalAgentVerification } from "./agent-task-types";
 import { beijingIsoTimestamp } from "./beijing-time";
 import { ensureDir, repoRoot, webDataRoot } from "./paths";
 import { pythonChildEnv } from "./python-env";
@@ -18,8 +20,7 @@ type AgentTaskRecord = AgentTaskSummary & { pid?: number };
 
 const taskIdPattern = /^agent_[a-z0-9_-]{1,80}$/i;
 const imageNamePattern = /^[a-z0-9_-][a-z0-9_.-]{0,79}\.png$/i;
-const eventTypes = new Set<AgentEvent["type"]>(["entry", "discovery", "screenshot", "step", "dispatch", "verification", "secperf", "result"]);
-
+const eventTypes = new Set<AgentEvent["type"]>(["entry", "discovery", "queue", "model", "screenshot", "step", "dispatch", "verification_prep", "verification", "step_error", "secperf", "result"]);
 const appCatalog = new Map<string, { mtimeMs: number; apps: string[] }>();
 
 function pythonBin(): string {
@@ -41,7 +42,7 @@ export function listAgentApps(): string[] {
     timeout: 5000,
   });
   if (result.error || result.status !== 0) {
-    console.warn("无法读取任务式评测的 App 列表", result.error ?? result.status);
+    console.warn("无法读取探索式评测的 App 列表", result.error ?? result.status);
     return [];
   }
   try {
@@ -68,6 +69,62 @@ function logPath(id: string): string {
 
 function stopPath(id: string): string {
   return path.join(taskDirectory(id), "stop.requested");
+}
+
+function verdictDirectory(id: string): string {
+  return path.join(taskDirectory(id), "manual-verdicts");
+}
+
+function readManualVerdicts(id: string): Record<number, AgentStepVerdict> | undefined {
+  const directory = verdictDirectory(id);
+  const verdicts: Record<number, AgentStepVerdict> = {};
+  let files: string[];
+  try {
+    files = fs.readdirSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  for (const file of files) {
+    if (!/^[1-9]\d*\.txt$/.test(file)) continue;
+    try {
+      const value = fs.readFileSync(path.join(directory, file), "utf8");
+      if (value === "passed" || value === "failed") verdicts[Number.parseInt(file, 10)] = value;
+    } catch (error) {
+      // A review can be cleared while a live poll is reading it.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return verdicts;
+}
+
+export function setAgentStepVerdict(
+  id: string, step: number, verdict: AgentStepVerdict | null,
+): "saved" | "missing" | "pending" {
+  const record = readRecord(id);
+  if (!record) return "missing";
+  const events = readEvents(id).filter((event) => event.step === step);
+  if (!events.some((event) => event.type === "step" && event.utterance)) return "missing";
+  const completed = events.some((event) => event.type === "step_error" || isFinalAgentVerification(event));
+  const running = record.status === "running" && isPidAlive(record.pid);
+  if (!completed && (running || !events.some((event) => event.type === "dispatch"))) return "pending";
+
+  const directory = verdictDirectory(id);
+  const filename = path.join(directory, `${step}.txt`);
+  if (verdict === null) {
+    fs.rmSync(filename, { force: true });
+  } else {
+    ensureDir(directory);
+    const temporary = path.join(directory, `${randomUUID()}.tmp`);
+    // Each step has its own file so simultaneous reviewers of different steps cannot overwrite each other.
+    try {
+      fs.writeFileSync(temporary, verdict, "utf8");
+      fs.renameSync(temporary, filename);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+  }
+  return "saved";
 }
 
 function readRecord(id: string): AgentTaskRecord | null {
@@ -200,6 +257,8 @@ export function readAgentTask(id?: string): AgentTaskView | null {
     ...taskSummary(current),
     reason: current.status === "running" && fs.existsSync(stopPath(candidate)) ? "已请求停止，正在等待当前操作结束。" : current.reason,
     events,
+    manualVerdicts: readManualVerdicts(candidate),
+    stopRequested: current.status === "running" && fs.existsSync(stopPath(candidate)),
   };
 }
 
@@ -208,7 +267,7 @@ export function agentTaskName(selection: AgentTaskSelection): string {
 }
 
 export function startAgentTask(task: string, selection?: AgentTaskSelection): AgentTaskView {
-  if (hasActiveAgentTask()) throw new Error("已有任务式评测在运行，请先等待或停止该任务。");
+  if (hasActiveAgentTask()) throw new Error("已有探索式评测在运行，请先等待或停止该任务。");
 
   const started = new Date();
   const startedAt = beijingIsoTimestamp(started);
@@ -236,7 +295,7 @@ export function startAgentTask(task: string, selection?: AgentTaskSelection): Ag
         const current = readRecord(id);
         if (current?.status === "running") finishTask(current, readEvents(id), exitCode, startupError);
       } catch (error) {
-        console.error("无法保存任务式评测结果", id, error);
+        console.error("无法保存探索式评测结果", id, error);
       }
     });
     child.stdin?.on("error", () => { /* The process can exit before reading its input. */ });
@@ -258,7 +317,7 @@ export function stopAgentTask(id: string): AgentTaskView | null {
   const job = readAgentTask(id);
   if (job?.status !== "running") return job;
   fs.writeFileSync(stopPath(id), "");
-  return { ...job, reason: "已请求停止，正在等待当前操作结束。" };
+  return { ...job, stopRequested: true, reason: "已请求停止，正在等待当前操作结束。" };
 }
 
 export async function readAgentTaskImage(id: string, image: string): Promise<Buffer | null> {

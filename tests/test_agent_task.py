@@ -7,7 +7,9 @@ from unittest.mock import Mock
 
 import pytest
 
+from echo_eval import cloud_model_relay
 from echo_eval.runner import agent_task
+from echo_eval.runner.agent_coverage import DISCOVER_PROMPT, READY_PROMPT
 from echo_eval.runner.agent_task import AgentTaskError, run_task
 
 
@@ -181,3 +183,98 @@ def test_coverage_error_is_persisted_as_worker_result(tmp_path, monkeypatch):
     result = json.loads(output.getvalue())
     assert result["outcome"] == "error"
     assert result["reason"] == "候选列表格式无效"
+
+
+def test_discovery_uses_doubao_direct_output_without_modifying_other_requests(monkeypatch):
+    emit = Mock()
+    chat = Mock(return_value='{"candidates":[]}')
+    monkeypatch.setattr(agent_task, "chat_vision", chat)
+    config = {"model_id": "doubao-seed-2.1-pro", "extra_body": {"other": True}}
+
+    assert agent_task._ask_vision(config, DISCOVER_PROMPT, {}, [], emit=emit) == {"candidates": []}
+    assert chat.call_args.args[0]["extra_body"] == {"other": True, "thinking": {"type": "disabled"}}
+    assert config["extra_body"] == {"other": True}
+    assert [(event.args[0]["stage"], event.args[0]["state"]) for event in emit.call_args_list] == [
+        ("discovery", "started"), ("discovery", "finished"),
+    ]
+
+    agent_task._ask_vision(config, READY_PROMPT, {}, [], emit=emit)
+    assert chat.call_args.args[0] is config
+    explicit = {"model_id": config["model_id"], "extra_body": {"thinking": {"type": "enabled"}}}
+    agent_task._ask_vision(explicit, DISCOVER_PROMPT, {}, [], emit=emit)
+    assert chat.call_args.args[0] is explicit
+
+
+def test_model_timeout_is_reported_with_stage_without_remote_error_body(monkeypatch):
+    emit = Mock()
+
+    def fail(*_args, **_kwargs):
+        raise agent_task.JudgeClientError("private provider response") from TimeoutError("private URL")
+
+    monkeypatch.setattr(agent_task, "chat_vision", fail)
+    with pytest.raises(agent_task.AgentTaskError, match="识别页面控件失败：模型请求超时") as error:
+        agent_task._ask_vision({}, DISCOVER_PROMPT, {}, [], emit=emit)
+
+    assert "private" not in str(error.value)
+    assert emit.call_args.args[0]["stage"] == "discovery"
+    assert emit.call_args.args[0]["state"] == "failed"
+    assert emit.call_args.args[0]["reason"] == "模型请求超时"
+
+
+@pytest.mark.parametrize("is_agent_task", [True, False])
+def test_cloud_relay_uses_stage_options_only_for_validated_agent_tasks(monkeypatch, capsys, is_agent_task):
+    messages = [{"role": "system", "content": DISCOVER_PROMPT}, {"role": "user", "content": "页面截图"}]
+    request = {"messages": messages, "agentTask": is_agent_task, "extra_body": {"thinking": {"type": "enabled"}}}
+    config = {"model_id": "doubao-seed-2.1-pro"}
+    chat = Mock(return_value='{"candidates":[]}')
+    monkeypatch.setattr(cloud_model_relay, "sys", SimpleNamespace(stdin=io.StringIO(json.dumps(request))))
+    monkeypatch.setattr(cloud_model_relay, "load_vl_eval_config", lambda: config)
+    monkeypatch.setattr(cloud_model_relay, "chat_vision", chat)
+
+    cloud_model_relay.main()
+
+    if is_agent_task:
+        chat.assert_called_once_with(
+            {**config, "extra_body": {"thinking": {"type": "disabled"}}},
+            messages, timeout_sec=90, max_tokens=4096,
+        )
+    else:
+        chat.assert_called_once_with(config, messages, timeout_sec=90)
+    assert json.loads(capsys.readouterr().out)["choices"][0]["message"]["content"] == '{"candidates":[]}'
+
+
+def test_cloud_worker_writes_model_events_to_the_job_events_file(tmp_path, monkeypatch):
+    input_file = tmp_path / "task-input.json"
+    events_file = tmp_path / "events.jsonl"
+    config_file = tmp_path / "agent-device.json"
+    payload = {"scope": "app", "app": "芒果TV"}
+    input_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    output = worker_input(monkeypatch, [
+        "--run-dir", str(tmp_path), "--input-file", str(input_file), "--events-file", str(events_file),
+        "--config", str(config_file),
+    ])
+    adb = Mock()
+    adb.device_state.return_value = SimpleNamespace(ok=True)
+    load_config = Mock(return_value=SimpleNamespace(adb=SimpleNamespace(resolved_serial="test-s50", adb_path="")))
+    monkeypatch.setattr(agent_task, "load_config", load_config)
+    monkeypatch.setattr(agent_task, "load_vl_eval_config", lambda: {})
+    monkeypatch.setattr(agent_task, "AdbClient", Mock(return_value=adb))
+    scope = SimpleNamespace(name="芒果TV", entry_utterance="打开芒果TV", package="com.mgtv.auto")
+    resolve = Mock(return_value=scope)
+    monkeypatch.setattr(agent_task, "resolve_agent_scope", resolve)
+    monkeypatch.setattr(agent_task, "chat_vision", Mock(return_value='{"candidates":[]}'))
+
+    def run_coverage(_name, _utterance, _directory, **callbacks):
+        assert callbacks["ask"](DISCOVER_PROMPT, {"step": 1}, []) == {"candidates": []}
+        callbacks["emit"]({"type": "result", "outcome": "succeeded"})
+
+    monkeypatch.setattr(agent_task, "run_coverage", run_coverage)
+
+    assert agent_task.main() == 0
+    load_config.assert_called_once_with(config_file)
+    resolve.assert_called_once_with(adb, payload)
+    assert not output.getvalue()
+    started, finished, result = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines()]
+    assert (started["type"], started["stage"], started["state"], started["step"]) == ("model", "discovery", "started", 1)
+    assert (finished["state"], finished["step"]) == ("finished", 1)
+    assert result == {"type": "result", "outcome": "succeeded"}

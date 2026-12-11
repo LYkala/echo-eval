@@ -23,7 +23,11 @@ type LatencyUtterance = {
   action_frame?: string;
   actual_path?: "fast" | "slow" | null;
   start_at?: string;
-  action_started_at?: string;
+  end_event?: string;
+  action_started_at?: string | null;
+  action_ended_at?: string | null;
+  match_source?: string;
+  asr_text?: string;
   error?: string;
   cloud?: CloudSecperfEvidence | null;
 };
@@ -48,6 +52,7 @@ type LatencySummary = {
   enabled?: boolean;
   mode?: string;
   start_event?: string;
+  end_event?: string;
   total?: number;
   measured?: number;
   no_action?: number;
@@ -57,6 +62,7 @@ type LatencySummary = {
 
 const latencyStatuses: Record<string, string> = {
   action_before_start: "动作早于起点",
+  no_action_end: "未匹配到目标动作结束日志",
   no_trace: "未匹配到语料日志",
   ambiguous_trace: "匹配到多条日志",
   log_unavailable: "日志读取失败",
@@ -64,8 +70,8 @@ const latencyStatuses: Record<string, string> = {
   skipped: "时延统计已关闭",
 };
 
-function displayLatencyTime(iso?: string) {
-  if (!Number.isFinite(parseBeijingTimestamp(iso))) return "—";
+function displayLatencyTime(iso?: string | null) {
+  if (!iso || !Number.isFinite(parseBeijingTimestamp(iso))) return "—";
   return (
     <time dateTime={iso} title={`${formatBeijingTime(iso, { milliseconds: true, preserveFraction: true })}（北京时间）`}>
       {formatBeijingTime(iso, { date: false, milliseconds: true })}
@@ -115,8 +121,14 @@ export function CaseMetricsPanels({
   const startsBeforeBroadcast = latency?.start_event === "text_broadcast_start";
   const startsAfterBroadcast = latency?.start_event === "text_broadcast_return";
   const textBroadcast = startsBeforeBroadcast || startsAfterBroadcast;
+  const startsAfterPlayback = latency?.start_event === "voice_playback_end";
+  const endEvent = latency?.end_event ?? latency?.utterances?.find((row) => row.end_event)?.end_event;
+  const latencyTarget = fromSecperf
+    ? `${endEvent === "action_end" ? "目标动作接口调用结束" : "目标动作开始"}（北京时间）`
+    : "画面首变";
   const latencyReference = textBroadcast
-    ? `广播${startsBeforeBroadcast ? "发送前" : "返回后"}读取 S50 时间 → ${fromSecperf ? "目标动作开始（北京时间）" : "画面首变"}`
+    ? `广播${startsBeforeBroadcast ? "发送前" : "返回后"}读取 S50 时间 → ${latencyTarget}`
+    : fromSecperf && startsAfterPlayback ? `播放结束后读取 S50 时间 → ${latencyTarget}`
     : fromSecperf ? "S50 SecPerf · 北京时间" : "说完 → 画面首变（忽略底部文字）";
   const showMos = mos && (mos.enabled !== false || (mos.total ?? 0) > 0);
   if (!showAsr && !showLat && !showMos) {
@@ -222,13 +234,19 @@ export function CaseMetricsPanels({
                       {u.latency_sec != null ? ` · ${u.latency_sec}s` : ""}
                     </Badge>
                   )}
+                  {fromSecperf && u.match_source === "asr_window" ? (
+                    <Badge variant="secondary">按时间窗口关联</Badge>
+                  ) : null}
                 </div>
                 {fromSecperf ? (
                   <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
                     <span>起点 {displayLatencyTime(u.start_at)}</span>
-                    <span>终点 {displayLatencyTime(u.action_started_at)}</span>
+                    <span>终点 {displayLatencyTime((u.end_event ?? latency.end_event) === "action_end" ? u.action_ended_at : u.action_started_at)}</span>
                     {u.error ? <span className="break-all">{formatBeijingLog(u.error)}</span> : null}
                   </div>
+                ) : null}
+                {fromSecperf && u.match_source === "asr_window" && u.asr_text ? (
+                  <div className="mt-0.5 text-xs text-muted-foreground">日志转写 {u.asr_text}</div>
                 ) : null}
                 {u.cloud && <div className="mt-2"><SecPerfCloudStatus evidence={u.cloud} /></div>}
                 {u.action_frame ? (

@@ -10,9 +10,11 @@ type Latency = StepKey & {
   actual_path?: ActualPath | null;
   mode?: string;
   start_event?: string;
+  end_event?: string;
   status?: string;
   start_at?: string;
-  action_started_at?: string;
+  action_started_at?: string | null;
+  action_ended_at?: string | null;
   start_offset_sec?: number;
   latency_start_offset_sec?: number;
   play_end_offset_sec?: number;
@@ -26,7 +28,7 @@ type TimelineStep = StepKey & {
   latency_start_offset_sec?: number;
   play_end_offset_sec?: number;
 };
-type LatencySummary = { mode?: string; start_event?: string; enabled?: boolean; utterances?: Latency[] };
+type LatencySummary = { mode?: string; start_event?: string; end_event?: string; enabled?: boolean; utterances?: Latency[] };
 type Sample = { actualPath: ActualPath; milliseconds: number };
 
 const cache = new Map<string, { version: string; until: number; stats: Promise<JobPathLatency> }>();
@@ -69,7 +71,10 @@ function latencyMilliseconds(row: Latency, step: TimelineStep | undefined, summa
   const broadcastStart = startEvent === "text_broadcast_start" ? timestamp(step?.broadcast_started_at) : undefined;
   const start = timestamp(row.start_at) ?? timestamp(recorded?.start_at) ?? broadcastStart
     ?? timestamp(step?.latency_started_at) ?? timestamp(step?.play_ended_at);
-  const end = timestamp(row.action_started_at) ?? timestamp(recorded?.action_started_at);
+  const endEvent = row.end_event ?? recorded?.end_event ?? summary?.end_event;
+  const end = endEvent === "action_end"
+    ? timestamp(row.action_ended_at) ?? timestamp(recorded?.action_ended_at)
+    : timestamp(row.action_started_at) ?? timestamp(recorded?.action_started_at);
   if (start && end) {
     return end.epochMs - start.epochMs + (end.fractionUs - start.fractionUs) / 1000;
   }

@@ -52,7 +52,7 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
       setJob(current);
       if (current?.selection) {
         setScope(current.selection.scope);
-        if (current.selection.scope === "app") setApp(current.selection.app);
+        if (current.selection.scope === "app") setApp(apps.includes(current.selection.app) ? current.selection.app : "");
       }
     }).catch((err: Error) => {
       if (!controller.signal.aborted) setConnectionError(err.message);
@@ -60,7 +60,7 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
-  }, []);
+  }, [apps]);
 
   useEffect(() => {
     if (!activeId || operation) return;
@@ -123,19 +123,19 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
   }
 
   return (
-    <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[minmax(17rem,0.8fr)_minmax(0,1.65fr)]">
-      <Card className="min-w-0">
-        <CardHeader>
+    <div className="grid min-h-0 min-w-0 flex-1 grid-rows-[fit-content(43%)_minmax(0,1fr)] gap-4 md:grid-cols-[minmax(15rem,0.8fr)_minmax(0,1.65fr)] md:grid-rows-[minmax(0,1fr)] md:gap-5">
+      <Card className="min-h-0 overflow-y-auto overscroll-y-contain md:max-h-full md:self-start">
+        <CardHeader className="p-4 sm:p-5">
           <CardTitle>评测范围</CardTitle>
           <CardDescription>先进入所选范围，再根据 S50 截图测试可见操作。</CardDescription>
         </CardHeader>
-        <CardContent>
-          <form className="space-y-4" onSubmit={start}>
+        <CardContent className="px-4 pb-4 sm:px-5 sm:pb-5">
+          <form className="space-y-3 md:space-y-4" onSubmit={start}>
             {cloud && <CloudDeviceSelect id="agent-task-device" label="现场设备" devices={supportedDevices}
               value={selectedDevice?.agentId ?? ""} disabled={active || operation !== null || !supportedDevices.length}
               help={deviceHelp} onChange={setPickedId} />}
-            <fieldset disabled={loading || active || operation !== null} className="space-y-3">
-              <div className="space-y-2">
+            <fieldset disabled={loading || active || operation !== null} className="grid grid-cols-2 gap-3 md:grid-cols-1">
+              <div className={scope === "app" ? "min-w-0 space-y-1.5" : "col-span-full space-y-1.5"}>
                 <Label htmlFor="agent-task-scope">评测对象</Label>
                 <select id="agent-task-scope" className={selectClassName} value={scope}
                   onChange={(event) => setScope(event.target.value as AgentTaskSelection["scope"])}>
@@ -145,7 +145,7 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
                 </select>
               </div>
               {scope === "app" && (
-                <div className="space-y-2">
+                <div className="min-w-0 space-y-1.5">
                   <Label htmlFor="agent-task-app">应用</Label>
                   <select id="agent-task-app" className={selectClassName} value={app} onChange={(event) => setApp(event.target.value)} required>
                     <option value="" disabled>请选择 App</option>
