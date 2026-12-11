@@ -5,6 +5,7 @@ import re
 import unicodedata
 from bisect import bisect_left
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote_plus
@@ -38,23 +39,43 @@ def _normalize(text: str) -> str:
     return re.sub(r"[\s,，、。!！?？]", "", text)
 
 
-def _target_actions(events: list[SecPerfEvent]) -> list[tuple[int, str, str]]:
-    plan = ""
-    actions = []
+@dataclass
+class _TargetAction:
+    started_ms: int
+    name: str
+    plan: str
+    ended_ms: int | None = None
+
+
+def _target_actions(events: list[SecPerfEvent]) -> list[_TargetAction]:
+    plans: dict[str, str] = {}
+    pending: dict[str, dict[tuple[str, str], _TargetAction]] = defaultdict(dict)
+    actions: list[_TargetAction] = []
     for entry in events:
         fields = entry.fields
         stage, event = fields.get("stage"), fields.get("event")
+        thread = fields.get("thread", "")
         if stage == "CONTROL":
             if event == "START":
-                plan = fields.get("plan", "")
+                plans[thread] = fields.get("plan", "")
+                pending.pop(thread, None)
             elif event == "END":
-                plan = ""
-        elif stage == "ACTION" and event == "START":
-            action = fields.get("action", "")
-            # Preparation screenshots use separate plans. A screenshot matched
-            # by a local intent rule can itself be the target action.
-            if action and (action != "gui_screenshot" or plan.startswith(_LOCAL_PLANS)):
-                actions.append((entry.epoch_ms, action, plan))
+                plans.pop(thread, None)
+                pending.pop(thread, None)
+        elif stage == "ACTION":
+            name = fields.get("action", "")
+            key = (fields.get("seq", ""), name)
+            if event == "START":
+                plan = plans.get(thread, "")
+                # A locally requested screenshot can be a target action.
+                if name and (name != "gui_screenshot" or plan.startswith(_LOCAL_PLANS)):
+                    action = _TargetAction(entry.epoch_ms, name, plan)
+                    pending[thread][key] = action
+                    actions.append(action)
+            elif event == "END":
+                action = pending[thread].pop(key, None)
+                if action is not None:
+                    action.ended_ms = entry.epoch_ms
     return actions
 
 
@@ -64,7 +85,7 @@ def _is_intent_start(fields: dict[str, str]) -> bool:
 
 def _match_compact_step(
     events: list[SecPerfEvent], intent_deadline: int, text: str, later_events: tuple[SecPerfEvent, ...],
-) -> tuple[dict[str, Any], list[tuple[int, str, str]]]:
+) -> tuple[dict[str, Any], list[_TargetAction]]:
     intent_indices = [
         i for i, entry in enumerate(events)
         if entry.epoch_ms < intent_deadline and _is_intent_start(entry.fields)
@@ -114,9 +135,9 @@ def _match_compact_step(
     # for its remaining intent. Keep the log order of the accepted actions.
     return result, [
         action for action in actions
-        if action[2] == cloud_plan or (
-            action[2].startswith(_LOCAL_PLANS)
-            and resolved.get("matched") == "true" and action[1] in resolved_actions
+        if action.plan == cloud_plan or (
+            action.plan.startswith(_LOCAL_PLANS)
+            and resolved.get("matched") == "true" and action.name in resolved_actions
         )
     ]
 
@@ -133,6 +154,7 @@ def summarize_secperf(
     """Set step latency evidence and return the case summary in Beijing time."""
     before_key = "broadcast_started_at" if text_mode else "play_started_at"
     start_event = "text_broadcast_start" if text_mode else "voice_playback_end"
+    end_event = "action_end"
     inputs = [_read_time(step.get(before_key)) for step in steps]
     floor = _epoch_ms(first) if (first := next((value for value in inputs if value), None)) else 0
     traces: dict[str, list[SecPerfEvent]] = defaultdict(list)
@@ -182,8 +204,10 @@ def summarize_secperf(
             "mode": "secperf",
             "status": "no_trace",
             "start_event": start_event,
+            "end_event": end_event,
             "start_at": beijing_iso(start) if start else None,
             "action_started_at": None,
+            "action_ended_at": None,
             "latency_sec": None,
             "actual_path": None,
         }
@@ -231,19 +255,32 @@ def summarize_secperf(
                 row.update(evidence)
 
             if actions:
-                epoch_ms, action, plan = actions[0]
-                end = _EPOCH + timedelta(milliseconds=epoch_ms)
-                path = "slow" if any(p.startswith("cloud_") for _, _, p in actions) else (
-                    "fast" if plan.startswith(_LOCAL_PLANS) else None
+                action = actions[0]
+                action_start = _EPOCH + timedelta(milliseconds=action.started_ms)
+                action_end = (
+                    _EPOCH + timedelta(milliseconds=action.ended_ms)
+                    if action.ended_ms is not None else None
                 )
-                row.update(action_started_at=beijing_iso(end), action=action, plan=plan, actual_path=path)
-                elapsed = (end - start).total_seconds()
+                path = "slow" if any(item.plan.startswith("cloud_") for item in actions) else (
+                    "fast" if action.plan.startswith(_LOCAL_PLANS) else None
+                )
                 row.update(
-                    status=("action_before_start" if elapsed < 0 else "measured") if enabled else "skipped",
-                    latency_sec=elapsed if enabled else None,
+                    action_started_at=beijing_iso(action_start),
+                    action_ended_at=beijing_iso(action_end) if action_end is not None else None,
+                    action=action.name, plan=action.plan, actual_path=path,
                 )
-                if enabled and elapsed >= 0:
-                    measured.append(elapsed)
+                if not enabled:
+                    row["status"] = "skipped"
+                elif action_end is None:
+                    row["status"] = "no_action_end"
+                else:
+                    elapsed = (action_end - start).total_seconds()
+                    row.update(
+                        status="action_before_start" if elapsed < 0 else "measured",
+                        latency_sec=elapsed,
+                    )
+                    if elapsed >= 0:
+                        measured.append(elapsed)
         else:
             row["status"] = "invalid_clock"
 
@@ -254,6 +291,7 @@ def summarize_secperf(
         "enabled": enabled,
         "mode": "secperf",
         "start_event": start_event,
+        "end_event": end_event,
         "total": len(utterances),
         "measured": len(measured),
         "no_action": sum(row["status"] == "no_action" for row in utterances),

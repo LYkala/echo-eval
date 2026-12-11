@@ -242,10 +242,11 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
 
     lat = payload.get("latency") or {}
     if lat:
+        endpoint = "目标动作接口返回" if lat.get("end_event") == "action_end" else "目标动作开始"
         latency_heading = {
-            "text_broadcast_start": "## 文字指令时延（调用接口前读取 S50 时间 → 目标动作开始）",
-            "text_broadcast_return": "## 文字指令时延（接口返回后读取 S50 时间 → 目标动作开始）",
-        }.get(lat.get("start_event"), "## 端到端时延（播放结束后读取 S50 时间 → 目标动作开始）")
+            "text_broadcast_start": f"## 文字指令时延（调用接口前读取 S50 时间 → {endpoint}）",
+            "text_broadcast_return": f"## 文字指令时延（接口返回后读取 S50 时间 → {endpoint}）",
+        }.get(lat.get("start_event"), f"## 端到端时延（播放结束后读取 S50 时间 → {endpoint}）")
         lines.extend(
             [
                 "",
@@ -262,10 +263,12 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
         for row in lat.get("utterances") or []:
             if not isinstance(row, dict):
                 continue
+            end_event = row.get("end_event") or lat.get("end_event")
+            end_at = row.get("action_ended_at" if end_event == "action_end" else "action_started_at")
             lines.append(
                 f"- step{row.get('index')}: status=`{row.get('status')}` "
                 f"latency_sec=`{row.get('latency_sec')}` "
-                f"start=`{row.get('start_at') or '—'}` end=`{row.get('action_started_at') or '—'}` "
+                f"start=`{row.get('start_at') or '—'}` end=`{end_at or '—'}` "
                 f"path=`{row.get('actual_path') or '—'}` action=`{row.get('action') or '—'}`"
             )
             cloud = row.get("cloud")
