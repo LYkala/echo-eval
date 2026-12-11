@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { jobsRoot } from "./paths";
 import { scoringStatus, type VoiceScoringSignal } from "./voice-scoring";
+import type { DashboardMetric, DashboardMetrics } from "./evaluation-dashboard-types";
 
 export const voiceReports: Record<string,string> = {
   "turns.html":"quality/turns.html", "turns.csv":"quality/turns.csv", "ASR待复核.csv":"quality/ASR待复核.csv",
@@ -54,5 +55,33 @@ export function readDisplayMetrics(dir: string): [string, string][] {
     return Object.entries(display_metrics ?? {}).filter((row): row is [string, string] => typeof row[1] === "string");
   } catch {
     return [];
+  }
+}
+
+export function readDialogueDashboardMetrics(dir: string): DashboardMetrics {
+  try {
+    const file = path.join(dir, "batch", "quality", "summary.json");
+    const report = JSON.parse(fs.readFileSync(file, "utf8"));
+    const metrics: DashboardMetrics = {};
+    function add(key: DashboardMetric, value: unknown, count: unknown, unit: string, evidence?: unknown) {
+      if (typeof value !== "number" || !Number.isFinite(value) || typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0) return;
+      const inferred = typeof evidence === "number" && Number.isSafeInteger(evidence) && evidence > 0 && evidence <= count
+        ? ` · 推定 ${evidence}` : "";
+      metrics[key] = { value, samples: `${count} ${unit}${inferred}` };
+    }
+
+    // The per-language numeric summaries mix character and word error rates.
+    // The display metric applies the existing character-based report definition to all languages.
+    const display = report?.display_metrics?.["ASR 字符准确率"];
+    const asr = typeof display === "string" ? /^(-?\d+(?:\.\d+)?)%（(\d+) 轮）$/.exec(display) : null;
+    if (asr) add("asrAccuracy", Number(asr[1]), Number(asr[2]), "轮", report.coverage?.asr?.inferred);
+    add("replyQuality", report?.text_mean, report?.text_status?.scored, "轮", report?.coverage?.text?.inferred);
+    add("firstAudio", report?.first_audio_ms_mean, report?.first_audio_ms_count, "轮", report?.coverage?.first_audio_ms?.inferred);
+    add("asrFirst", report?.asr_first_ms_mean, report?.asr_first_ms_count, "轮", report?.coverage?.asr_first_ms?.inferred);
+    add("ttsMos", report?.mos_mean, report?.mos_status?.scored, "轮", report?.coverage?.mos?.inferred);
+    add("dialogueMos", report?.e2e_mos_mean, report?.e2e_mos_status?.scored, "场");
+    return metrics;
+  } catch {
+    return {};
   }
 }

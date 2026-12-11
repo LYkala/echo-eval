@@ -7,6 +7,11 @@ export type AgentTaskSelection =
   | { scope: "app"; app: string }
   | { scope: "home" | "settings" };
 
+export const AGENT_GOAL_MAX_LENGTH = 500;
+export const AGENT_RECENT_HISTORY_LIMIT = 5;
+
+export type AgentTaskOptions = { useTextInterface: boolean; goal: string };
+
 export type AgentCandidate = {
   target: string;
   action: "click" | "scroll" | "reveal" | "media" | "search";
@@ -15,6 +20,7 @@ export type AgentCandidate = {
   direction?: string;
   blockedReason?: string;
   candidateId?: string;
+  goalRole?: "target" | "explore";
 };
 
 export type AgentCoverage = {
@@ -34,6 +40,7 @@ export type AgentEvent = {
   expected?: string;
   target?: string;
   candidateId?: string;
+  goalRole?: "target" | "explore";
   viewChange?: "same" | "page" | "content" | "unknown";
   page?: string;
   view?: string;
@@ -57,7 +64,7 @@ export type AgentEvent = {
   outcome?: "passed" | "failed" | "inconclusive" | Exclude<AgentTaskStatus, "queued" | "running">;
 };
 
-export type AgentTaskSummary = {
+export type AgentTaskSummary = AgentTaskOptions & {
   id: string;
   task: string;
   selection?: AgentTaskSelection;

@@ -42,7 +42,9 @@ export default async function AgentTaskHistoryPage({
                       <p className="font-semibold [overflow-wrap:anywhere]">{job.task}</p>
                       <AgentTaskStatusBadge status={job.status} />
                     </div>
+                    {job.goal && <p className="line-clamp-2 text-sm [overflow-wrap:anywhere]">{job.goal}</p>}
                     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
+                      <span>{job.useTextInterface ? "ADB 文字" : "语音外放"}</span>
                       <span>开始 <time dateTime={job.startedAt}>{formatBeijingTime(job.startedAt)}</time></span>
                       {job.finishedAt && <span>结束 <time dateTime={job.finishedAt}>{formatBeijingTime(job.finishedAt)}</time></span>}
                       {job.agentId && <span>设备 {job.agentId}</span>}

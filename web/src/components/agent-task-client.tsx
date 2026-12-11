@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
+import { formatBeijingTime } from "@/lib/beijing-time";
 import { useEffect, useState, type FormEvent } from "react";
-import { Play, Square } from "lucide-react";
-import type { AgentTaskSelection, AgentTaskView } from "@/lib/agent-task-types";
+import { ChevronRight, Play, Square } from "lucide-react";
+import { AGENT_GOAL_MAX_LENGTH, AGENT_RECENT_HISTORY_LIMIT, type AgentTaskSelection, type AgentTaskSummary, type AgentTaskView } from "@/lib/agent-task-types";
 import { AgentTaskExecution } from "@/components/agent-task-execution";
 import { CloudDeviceSelect, selectedCloudDevice, useCloudDevices } from "@/components/cloud-device-select";
 import { Button } from "@/components/ui/button";
@@ -10,6 +12,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Label } from "@/components/ui/label";
 
 const selectClassName = "block h-10 w-full rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-70";
+
+type RecentTask = Pick<AgentTaskSummary, "id" | "task" | "startedAt" | "goal">;
 
 async function requestJob(url: string, options?: RequestInit): Promise<AgentTaskView | null> {
   const response = await fetch(url, { ...options, cache: "no-store" });
@@ -22,9 +26,50 @@ function isActive(job: AgentTaskView | null) {
   return job?.status === "queued" || job?.status === "running";
 }
 
-export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolean }) {
+function RecentAgentHistory({ tasks }: { tasks: RecentTask[] }) {
+  return (
+    <Card className="flex min-h-0 flex-col overflow-hidden md:flex-1">
+      <CardHeader className="flex shrink-0 flex-row items-center justify-between space-y-0 border-b px-4 py-3 sm:px-5">
+        <CardTitle>历史任务</CardTitle>
+        <Button asChild variant="ghost" size="sm" className="h-7 px-2 text-xs">
+          <Link href="/agent-task/history">查看全部</Link>
+        </Button>
+      </CardHeader>
+      {tasks.length ? (
+        <ul aria-label="近期探索任务" className="min-h-0 flex-1 divide-y overflow-y-auto overscroll-y-contain">
+          {tasks.map((task) => (
+            <li key={task.id}>
+              <Link
+                href={`/agent-task/history/${task.id}`} prefetch={false}
+                className="flex items-center justify-between gap-2 px-4 py-2.5 hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-5"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <p className="truncate text-sm font-medium">{task.task}</p>
+                  <time dateTime={task.startedAt} title="开始时间（北京时间）" className="block text-xs tabular-nums text-muted-foreground">
+                    {formatBeijingTime(task.startedAt)}
+                  </time>
+                  {task.goal && (
+                    <p className="line-clamp-2 break-words text-xs text-muted-foreground" title={task.goal}>目标 · {task.goal}</p>
+                  )}
+                </div>
+                <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              </Link>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="px-4 py-3 text-sm text-muted-foreground sm:px-5">暂无已结束的任务。</p>
+      )}
+    </Card>
+  );
+}
+
+export function AgentTaskClient({ apps, cloud, initialHistory }: { apps: string[]; cloud: boolean; initialHistory: RecentTask[] }) {
   const [scope, setScope] = useState<AgentTaskSelection["scope"]>("home");
   const [app, setApp] = useState("");
+  const [useTextInterface, setUseTextInterface] = useState(true);
+  const [goal, setGoal] = useState("");
+  const [history, setHistory] = useState(initialHistory);
   const [job, setJob] = useState<AgentTaskView | null>(null);
   const [loading, setLoading] = useState(true);
   const [operation, setOperation] = useState<"start" | "stop" | null>(null);
@@ -32,8 +77,9 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
   const [connectionError, setConnectionError] = useState("");
   const [pickedId, setPickedId] = useState("");
   const { devices, loadError } = useCloudDevices(cloud);
-  const supportedDevices = (devices ?? []).filter(({ enabled, online, deviceOk, agentTask, agentTaskCoverage }) =>
-    enabled && online && deviceOk && (agentTaskCoverage || (isActive(job) && agentTask && job?.selection === undefined)),
+  const supportedDevices = (devices ?? []).filter(({ enabled, online, deviceOk, agentTask, agentTaskCoverage, agentTaskOptions }) =>
+    enabled && online && deviceOk && (agentTaskCoverage || (isActive(job) && agentTask && job?.selection === undefined)) &&
+    (isActive(job) || (!goal.trim() && useTextInterface) || agentTaskOptions),
   );
   const active = isActive(job);
   const canStart = !loading && !operation && !active && (scope !== "app" || apps.includes(app));
@@ -46,10 +92,20 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
     : undefined;
 
   useEffect(() => {
+    if (!job || isActive(job)) return;
+    const { id, task, startedAt, goal } = job;
+    setHistory((previous) => previous[0]?.id === id ? previous : [
+      { id, task, startedAt, goal }, ...previous.filter((entry) => entry.id !== id),
+    ].slice(0, AGENT_RECENT_HISTORY_LIMIT));
+  }, [job]);
+
+  useEffect(() => {
     const controller = new AbortController();
     requestJob("/api/agent-tasks", { signal: controller.signal }).then((current) => {
       if (controller.signal.aborted) return;
       setJob(current);
+      setUseTextInterface(current?.useTextInterface ?? true);
+      setGoal(current?.goal ?? "");
       if (current?.selection) {
         setScope(current.selection.scope);
         if (current.selection.scope === "app") setApp(apps.includes(current.selection.app) ? current.selection.app : "");
@@ -97,7 +153,7 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
       const current = await requestJob("/api/agent-tasks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scope, app: scope === "app" ? app : undefined, agentId: cloud ? selectedDevice?.agentId : undefined }),
+        body: JSON.stringify({ scope, goal, useTextInterface, app: scope === "app" ? app : undefined, agentId: cloud ? selectedDevice?.agentId : undefined }),
       });
       if (!current) throw new Error("启动后未收到任务记录");
       setJob(current);
@@ -124,7 +180,8 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
 
   return (
     <div className="grid min-h-0 min-w-0 flex-1 grid-rows-[fit-content(43%)_minmax(0,1fr)] gap-4 md:grid-cols-[minmax(15rem,0.8fr)_minmax(0,1.65fr)] md:grid-rows-[minmax(0,1fr)] md:gap-5">
-      <Card className="min-h-0 overflow-y-auto overscroll-y-contain md:max-h-full md:self-start">
+      <div className="flex min-h-0 flex-col gap-4 overflow-y-auto">
+      <Card className="shrink-0">
         <CardHeader className="p-4 sm:p-5">
           <CardTitle>评测范围</CardTitle>
           <CardDescription>先进入所选范围，再根据 S50 截图测试可见操作。</CardDescription>
@@ -153,6 +210,16 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
                   </select>
                 </div>
               )}
+              <div className="col-span-full space-y-1">
+                <Label htmlFor="agent-task-goal">任务目标（可选）</Label>
+                <textarea id="agent-task-goal" rows={2} maxLength={AGENT_GOAL_MAX_LENGTH}
+                  className="block w-full rounded-md border border-input bg-background p-2 text-sm"
+                  value={goal} onChange={(event) => setGoal(event.target.value)} />
+              </div>
+              <label className="col-span-full flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={useTextInterface} onChange={(event) => setUseTextInterface(event.target.checked)} />
+                使用 S50 文字接口（ADB）
+              </label>
             </fieldset>
             <div className="flex flex-wrap gap-2">
               <Button type="submit" disabled={!canStart || (cloud && !selectedDevice)}>
@@ -166,6 +233,8 @@ export function AgentTaskClient({ apps, cloud }: { apps: string[]; cloud: boolea
           </form>
         </CardContent>
       </Card>
+      <RecentAgentHistory tasks={history} />
+      </div>
 
       <AgentTaskExecution job={job} loading={loading} connectionError={connectionError} />
     </div>

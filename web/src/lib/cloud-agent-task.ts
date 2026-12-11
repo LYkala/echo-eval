@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { isFinalAgentVerification, type AgentCandidate, type AgentCoverage, type AgentEvent, type AgentStepVerdict, type AgentTaskHistoryPage, type AgentTaskSelection, type AgentTaskStatus, type AgentTaskSummary, type AgentTaskView } from "./agent-task-types";
+import { isFinalAgentVerification, type AgentCandidate, type AgentCoverage, type AgentEvent, type AgentStepVerdict, type AgentTaskHistoryPage, type AgentTaskOptions, type AgentTaskSelection, type AgentTaskStatus, type AgentTaskSummary, type AgentTaskView } from "./agent-task-types";
 import type { CloudSecperfEvidence } from "./secperf-cloud-types";
 import { cloudMode } from "./cloud-mode";
 import { cancelJob, jobDir, listJobs, queueCloudAgentTask, readJob, writeJob, type JobMeta } from "./jobs";
@@ -105,6 +105,7 @@ function parseCandidate(value: unknown): AgentCandidate | null {
     ...(typeof direction === "string" && direction ? { direction } : {}),
     ...(eventText(blockedReason, 240) ? { blockedReason } : {}),
     ...(eventText(candidateId, 120) ? { candidateId } : {}),
+    ...(row.goalRole === "target" || row.goalRole === "explore" ? { goalRole: row.goalRole } : {}),
   };
 }
 
@@ -251,7 +252,8 @@ function toSummary(job: JobMeta): AgentTaskSummary | null {
   const status = statusByJob[job.status];
   const result = agentTaskResult(job.agentTask.events);
   return {
-    id: job.id, task: job.agentTask.task, selection: job.agentTask.selection, status, startedAt: job.startedAt ?? job.createdAt,
+    id: job.id, task: job.agentTask.task, selection: job.agentTask.selection, status,
+    goal: job.agentTask.options?.goal ?? "", useTextInterface: job.agentTask.options?.useTextInterface ?? true, startedAt: job.startedAt ?? job.createdAt,
     finishedAt: job.finishedAt,
     agentId: job.remote?.targetAgentId ?? job.remote?.agentId,
     reason: job.note || job.error || (result?.outcome === status ? result?.reason : undefined),
@@ -292,14 +294,14 @@ export function setCloudAgentStepVerdict(
   return "saved";
 }
 
-export function startCloudAgentTask(task: string, agentId?: string, selection?: AgentTaskSelection): AgentTaskView {
+export function startCloudAgentTask(task: string, agentId?: string, selection?: AgentTaskSelection, options: AgentTaskOptions = { goal: "", useTextInterface: true }): AgentTaskView {
   if (!cloudMode()) throw new Error("任务式评测需要云端运行模式");
   if (!eventText(task, 1000)) throw new Error("请输入 1 到 1000 个字符的任务");
   const active = listJobs({ includeMetrics: false, includeAgentTasks: true }).find(
     (job) => job.taskType === "agent-task" && (job.status === "queued" || job.status === "running"),
   );
   if (active) throw new Error("已有任务式评测在运行，请先等待或停止该任务。");
-  return toView(queueCloudAgentTask(task, agentId, selection))!;
+  return toView(queueCloudAgentTask(task, agentId, selection, options))!;
 }
 
 export function readCloudAgentTask(id?: string): AgentTaskView | null {

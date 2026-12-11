@@ -29,6 +29,11 @@ def available_wake_audio(root: Path | None = None) -> list[Path]:
     ]
 
 
+def require_wake_audio() -> None:
+    if not available_wake_audio():
+        raise TtsError("尚无唤醒录音，请在「唤醒语音管理」上传录音，或关闭用例前唤醒")
+
+
 def select_wake_audio(out: Path, *, root: Path | None = None) -> dict:
     candidates = available_wake_audio(root)
     random.shuffle(candidates)

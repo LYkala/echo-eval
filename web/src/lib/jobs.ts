@@ -4,7 +4,8 @@ import path from "path";
 import { randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
 import type { VoiceScoringSignal } from "./voice-scoring";
-import type { AgentEvent, AgentTaskSelection, AgentStepVerdict } from "./agent-task-types";
+import type { AgentEvent, AgentTaskSelection, AgentStepVerdict, AgentTaskOptions } from "./agent-task-types";
+import { invalidateJobMetrics, readJobMetric, saveJobMetric, type JobMetric } from "./job-metric-snapshots";
 import { hasActiveAgentTask } from "./agent-tasks";
 import { agentOfflineSince, getAgentState, selectReadyCloudAgent } from "./agent-state";
 import { beijingIsoTimestamp } from "./beijing-time";
@@ -101,7 +102,7 @@ export type JobMeta = {
   voiceScoringByAttempt?: Record<number, VoiceScoringSignal>;
   taskType?: "sec-control" | "dialogue-voice" | "agent-task";
   evaluationLabel?: EvaluationLabel;
-  agentTask?: { task: string; selection?: AgentTaskSelection; events: AgentEvent[]; manualVerdicts?: Record<number, AgentStepVerdict> };
+  agentTask?: { task: string; selection?: AgentTaskSelection; options?: AgentTaskOptions; events: AgentEvent[]; manualVerdicts?: Record<number, AgentStepVerdict> };
   datasetSha256?: string;
   id: string;
   datasetId: string;
@@ -306,6 +307,20 @@ export function writeJob(job: JobMeta): void {
   fs.writeFileSync(`${target}.tmp`, JSON.stringify(snapshot, null, 2));
   fs.renameSync(`${target}.tmp`, target);
   if (cloudMode()) notifyAgentGateway("job");
+}
+
+export function writeFinishedJob(job: JobMeta, verdictOnly = false): void {
+  writeJob(job);
+  if (job.taskType === "agent-task") return;
+  summarizeJobVerdicts(job);
+  if (job.taskType === "dialogue-voice") return;
+  const tasks: Promise<unknown>[] = [
+    import("./job-path-success").then(({ readJobsPathSuccess }) => readJobsPathSuccess([job])),
+  ];
+  if (!verdictOnly) {
+    tasks.push(import("./job-path-latency").then(({ readJobPathLatency }) => readJobPathLatency(job)));
+  }
+  void Promise.all(tasks).catch((error) => console.warn("无法刷新任务指标", job.id, error));
 }
 
 function readProgress(id: string): JobProgress | undefined {
@@ -723,6 +738,35 @@ export function readJob(id: string, { includeAgentTasks = false, includeMetrics 
   return job && (job.taskType !== "agent-task" || includeAgentTasks) ? hydrateJob(job, includeMetrics) : null;
 }
 
+export function readJobDashboardNote(id: string): string {
+  try {
+    return fs.readFileSync(path.join(jobDir(id), "dashboard-note.txt"), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
+  }
+}
+
+export function setJobDashboardNote(id: string, note: string): boolean {
+  if (!id.startsWith("job_") || safeId(id) !== id) return false;
+  const job = readStoredRunJob(id);
+  if (!job || job.id !== id || job.demo || job.taskType === "agent-task" || job.status === "queued" || job.status === "running") return false;
+
+  const destination = path.join(jobDir(id), "dashboard-note.txt");
+  if (!note) {
+    fs.rmSync(destination, { force: true });
+    return true;
+  }
+  const temporary = path.join(jobDir(id), `dashboard-note-${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temporary, note, { encoding: "utf8", flag: "wx" });
+    fs.renameSync(temporary, destination);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  return true;
+}
+
 export function setJobCaseVerdict(id: string, caseId: string, verdict: ManualCaseVerdict | null): boolean {
   const job = readStoredRunJob(id);
   if (!job) return false;
@@ -740,7 +784,8 @@ export function setJobCaseVerdict(id: string, caseId: string, verdict: ManualCas
   } else {
     job.manualVerdicts = { ...job.manualVerdicts, [caseId]: verdict };
   }
-  writeJob(job);
+  job.progress = progress;
+  writeFinishedJob(job, true);
   return true;
 }
 
@@ -785,6 +830,12 @@ export function listJobs({ includeMetrics = true, includeAgentTasks = false } = 
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
+export function listJobsForMetrics(...metrics: JobMetric[]): JobMeta[] {
+  return Array.from(storedRunJobs())
+    .filter((job) => job.taskType !== "agent-task")
+    .map((job) => metrics.every((metric) => readJobMetric(job, metric) !== undefined) ? job : hydrateJob(job, false));
+}
+
 export function agentHasActiveJob(agentId: string, includeQueued = false): boolean {
   return listJobs({ includeMetrics: false, includeAgentTasks: true }).some(({ status, remote }) =>
     (status === "running" && (remote?.agentId === agentId || remote?.targetAgentId === agentId)) ||
@@ -792,7 +843,7 @@ export function agentHasActiveJob(agentId: string, includeQueued = false): boole
   );
 }
 
-function summarizeJobVerdicts(job: JobMeta) {
+function calculateJobVerdicts(job: JobMeta) {
   const results = new Map((job.results ?? []).map((row) => [row.case_id, row]));
   const progress = new Map((job.progress?.cases ?? []).map((row) => [row.case_id, row]));
   const caseIds = new Set([...results.keys(), ...progress.keys()]);
@@ -811,6 +862,14 @@ function summarizeJobVerdicts(job: JobMeta) {
     scoredCount,
     successRate: scoredCount > 0 ? counts.passed / scoredCount : null,
   };
+}
+
+function summarizeJobVerdicts(job: JobMeta) {
+  const saved = readJobMetric<ReturnType<typeof calculateJobVerdicts>>(job, "case-success");
+  if (saved) return saved;
+  const verdicts = calculateJobVerdicts(job);
+  saveJobMetric(job, "case-success", verdicts);
+  return verdicts;
 }
 
 export function listJobSummaries() {
@@ -876,10 +935,10 @@ function newJobId(): string {
   return `job_${stamp}${cloudMode() ? `-${randomUUID().slice(0, 8)}` : ""}`;
 }
 
-export function queueCloudAgentTask(task: string, agentId?: string, selection?: AgentTaskSelection): JobMeta {
-  const targetAgentId = selectReadyCloudAgent(agentId, { agentTask: true, agentTaskCoverage: Boolean(selection) });
+export function queueCloudAgentTask(task: string, agentId?: string, selection?: AgentTaskSelection, options: AgentTaskOptions = { goal: "", useTextInterface: true }): JobMeta {
+  const targetAgentId = selectReadyCloudAgent(agentId, { agentTask: true, agentTaskCoverage: Boolean(selection), agentTaskOptions: Boolean(options.goal || !options.useTextInterface) });
   const job: JobMeta = {
-    id: newJobId(), taskType: "agent-task", agentTask: { task, selection, events: [] },
+    id: newJobId(), taskType: "agent-task", agentTask: { task, selection, options, events: [] },
     datasetId: "", datasetName: "任务式评测", caseId: null, backend: "vl",
     status: "queued", createdAt: beijingIsoTimestamp(), results: [],
     remote: { attempt: 1, targetAgentId }, note: "已加入队列，等待指定现场 Agent 领取",
@@ -986,6 +1045,7 @@ export function ensureDemoJob(opts?: { force?: boolean }): JobMeta {
 
   let results: JobCaseResult[];
   if (needSeed) {
+    invalidateJobMetrics(id);
     // Drop legacy single-case layout (demo_case/ / weather demo).
     const legacy = path.join(dir, "demo_case");
     if (fs.existsSync(legacy)) fs.rmSync(legacy, { recursive: true, force: true });
@@ -1204,7 +1264,7 @@ export function createAndStartJob(opts: {
         "已停止"
       );
       if (latest.progress) writeProgress(id, latest.progress);
-      writeJob(latest);
+      writeFinishedJob(latest);
       return;
     }
     if (code === 0) latest.status = "passed";
@@ -1213,7 +1273,7 @@ export function createAndStartJob(opts: {
       latest.status = (latest.errors || 0) > 0 || !latest.results.length ? "error" : "failed";
       if (!latest.error) latest.error = `进程退出码 ${code}`;
     } else latest.status = "failed";
-    writeJob(latest);
+    writeFinishedJob(latest);
   });
 
   return job;
@@ -1517,7 +1577,7 @@ export function rerunJobOverwrite(
         "已停止"
       );
       if (latest.progress) writeProgress(job.id, latest.progress);
-      writeJob(latest);
+      writeFinishedJob(latest);
       return;
     }
 
@@ -1528,7 +1588,7 @@ export function rerunJobOverwrite(
       const rerunErrors = newRows.filter((row) => row.passed === null).length;
       latest.error = `本次重跑已完成，${rerunErrors} 条用例执行出错。可筛选「错误」查看详情。`;
     }
-    writeJob(latest);
+    writeFinishedJob(latest);
   });
 
   return job;
@@ -1732,7 +1792,7 @@ export function cancelJob(id: string, options?: { includeAgentTasks?: boolean })
   job.finishedAt = beijingIsoTimestamp();
   job.progress = markProgressInterrupted(job.progress);
   if (job.progress) writeProgress(id, job.progress);
-  writeJob(job);
+  writeFinishedJob(job);
   live.delete(id);
   return job;
 }

@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { JobMeta } from "./jobs";
+import { completedMetricKey, readJobMetric, saveJobMetric } from "./job-metric-snapshots";
 
 type ActualPath = "fast" | "medium" | "slow";
 export type JobPathLatency = Record<ActualPath, { count: number; meanMs: number | null }>;
@@ -31,7 +32,7 @@ type TimelineStep = StepKey & {
 type LatencySummary = { mode?: string; start_event?: string; end_event?: string; enabled?: boolean; utterances?: Latency[] };
 type Sample = { actualPath: ActualPath; milliseconds: number };
 
-const cache = new Map<string, { version: string; until: number; stats: Promise<JobPathLatency> }>();
+const pending = new Map<string, Promise<JobPathLatency>>();
 
 async function readJson<T>(dir: string, filename: string): Promise<T | undefined> {
   try {
@@ -147,20 +148,18 @@ async function aggregate(captures: string[]): Promise<JobPathLatency> {
 }
 
 export async function readJobPathLatency(job: JobMeta): Promise<JobPathLatency> {
-  const captures = currentCaptures(job);
-  if (job.status === "queued" || job.status === "running") return aggregate(captures);
+  const saved = readJobMetric<JobPathLatency>(job, "path-latency");
+  if (saved) return saved;
+  const version = completedMetricKey(job, "path-latency");
+  if (!version) return aggregate(currentCaptures(job));
 
-  const version = JSON.stringify([job.startedAt, job.finishedAt, captures]);
-  const now = Date.now();
-  const cached = cache.get(job.id);
-  if (cached && cached.version === version && cached.until > now) return cached.stats;
-
-  const stats = aggregate(captures);
-  cache.delete(job.id);
-  if (cache.size >= 64) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(job.id, { version, until: now + 60_000, stats });
-  return stats;
+  const key = JSON.stringify([job.id, version]);
+  const previous = pending.get(key);
+  if (previous) return previous;
+  const result = aggregate(currentCaptures(job)).then((value) => {
+    saveJobMetric(job, "path-latency", value);
+    return value;
+  }).finally(() => pending.delete(key));
+  pending.set(key, result);
+  return result;
 }

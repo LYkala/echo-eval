@@ -6,6 +6,7 @@ import type {
   AgentEvent,
   AgentStepVerdict,
   AgentTaskHistoryPage,
+  AgentTaskOptions,
   AgentTaskSelection,
   AgentTaskStatus,
   AgentTaskSummary,
@@ -16,7 +17,7 @@ import { beijingIsoTimestamp } from "./beijing-time";
 import { ensureDir, repoRoot, webDataRoot } from "./paths";
 import { pythonChildEnv } from "./python-env";
 
-type AgentTaskRecord = AgentTaskSummary & { pid?: number };
+type AgentTaskRecord = Omit<AgentTaskSummary, keyof AgentTaskOptions> & Partial<AgentTaskOptions> & { pid?: number };
 
 const taskIdPattern = /^agent_[a-z0-9_-]{1,80}$/i;
 const imageNamePattern = /^[a-z0-9_-][a-z0-9_.-]{0,79}\.png$/i;
@@ -224,8 +225,8 @@ export function hasActiveAgentTask(): boolean {
 }
 
 function taskSummary(record: AgentTaskRecord): AgentTaskSummary {
-  const { id, task, selection, status, startedAt, finishedAt, reason } = record;
-  return { id, task, selection, status, startedAt, finishedAt, reason };
+  const { id, task, selection, status, startedAt, finishedAt, reason, goal = "", useTextInterface = true } = record;
+  return { id, task, selection, status, startedAt, finishedAt, reason, goal, useTextInterface };
 }
 
 export function listAgentTaskHistory(requestedPage: number, pageSize = 20): AgentTaskHistoryPage {
@@ -266,7 +267,7 @@ export function agentTaskName(selection: AgentTaskSelection): string {
   return selection.scope === "app" ? selection.app : selection.scope === "home" ? "S50 首页" : "S50 设置";
 }
 
-export function startAgentTask(task: string, selection?: AgentTaskSelection): AgentTaskView {
+export function startAgentTask(task: string, selection?: AgentTaskSelection, options: AgentTaskOptions = { goal: "", useTextInterface: true }): AgentTaskView {
   if (hasActiveAgentTask()) throw new Error("已有探索式评测在运行，请先等待或停止该任务。");
 
   const started = new Date();
@@ -274,7 +275,7 @@ export function startAgentTask(task: string, selection?: AgentTaskSelection): Ag
   const id = `agent_${started.toISOString().replace(/[:.]/g, "-")}_${randomUUID()}`;
   const directory = taskDirectory(id);
   ensureDir(directory);
-  const record: AgentTaskRecord = { id, task, selection, status: "running", startedAt };
+  const record: AgentTaskRecord = { id, task, selection, ...options, status: "running", startedAt };
   writeRecord(record);
 
   let stdout: number | undefined;
@@ -301,7 +302,7 @@ export function startAgentTask(task: string, selection?: AgentTaskSelection): Ag
     child.stdin?.on("error", () => { /* The process can exit before reading its input. */ });
     record.pid = child.pid;
     writeRecord(record);
-    child.stdin?.end(JSON.stringify(selection ?? { task }), "utf8");
+    child.stdin?.end(JSON.stringify(selection ? { ...selection, ...options } : { task }), "utf8");
   } catch (error) {
     child?.stdin?.end();
     finishTask(record, [], undefined, true);

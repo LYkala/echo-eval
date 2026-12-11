@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { validAgentId } from "@/lib/cloud-agent-config";
 import { BUILTIN_DATASET_ID, BUILTIN_V012_ID, getDataset } from "@/lib/datasets";
-import { createAndStartJob, ensureDemoJob, listJobs, listJobSummaries, readActiveRunJob, readJob } from "@/lib/jobs";
+import { createAndStartJob, ensureDemoJob, listJobs, listJobsForMetrics, listJobSummaries, readActiveRunJob, readJob } from "@/lib/jobs";
 import { runEnvCheck } from "@/lib/env-check";
 import { readJobsMediaBytes } from "@/lib/job-media";
 import { readJobPathLatency, type JobPathLatency } from "@/lib/job-path-latency";
@@ -28,18 +28,20 @@ export async function GET(req: Request) {
     }
     return NextResponse.json({ job });
   }
-  ensureDemoJob();
-  if (view === "summary") return NextResponse.json({ items: listJobSummaries() });
+  if (view === "summary") {
+    ensureDemoJob();
+    return NextResponse.json({ items: listJobSummaries() });
+  }
   if (view === "media-bytes") {
     const { data, status } = await readJobsMediaBytes(listJobs({ includeMetrics: false }));
     return NextResponse.json(data, { status });
   }
   if (view === "utterance-success" || view === "path-success") {
-    const { data, status } = await readJobsPathSuccess(listJobs({ includeMetrics: false }));
+    const { data, status } = await readJobsPathSuccess(listJobsForMetrics("path-success").filter((job) => job.taskType !== "dialogue-voice"));
     return NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
   }
   if (view === "path-latency") {
-    const jobs = listJobs({ includeMetrics: false });
+    const jobs = listJobsForMetrics("path-latency").filter((job) => job.taskType !== "dialogue-voice");
     const entries: Array<[string, JobPathLatency]> = [];
     for (let offset = 0; offset < jobs.length; offset += 3) {
       const batch = await Promise.all(jobs.slice(offset, offset + 3).map(async (job): Promise<[string, JobPathLatency]> =>
@@ -49,6 +51,7 @@ export async function GET(req: Request) {
     }
     return NextResponse.json({ items: Object.fromEntries(entries) });
   }
+  ensureDemoJob();
   return NextResponse.json({ items: listJobs() });
 }
 

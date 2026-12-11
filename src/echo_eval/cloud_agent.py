@@ -646,8 +646,19 @@ def start_agent_task_worker(
     input_file = folder / "task-input.json"
     events_file = folder / "events.jsonl"
     log_path = folder / "run.log"
-    write_json(input_file, selection if selection is not None else {"task": task})
+    options = job.get("options") or {}
+    if selection is not None:
+        write_json(input_file, {**selection, **{key: options[key] for key in ("goal", "useTextInterface")
+                                                 if key in options}})
+    else:
+        write_json(input_file, {"task": task})
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src"), "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"}
+    if options.get("useTextInterface") is False:
+        wake_dir = folder / "wake"
+        if load_config(config).run.wake_enabled:
+            sync_assets(client, job, "wake", wake_dir)
+        env["ECHO_EVAL_WAKE_DIR"] = str(wake_dir)
+    env.pop("ECHO_EVAL_AGENT_TOKEN", None)
     configure_model_relay(job, folder, env, relay)
     args = ([sys.executable, "--internal-agent-task", str(log_path)] if getattr(sys, "frozen", False)
             else [sys.executable, "-B", "-m", "echo_eval.runner.agent_task"])
@@ -965,7 +976,7 @@ def check_device(config: Path) -> tuple[bool, str]:
 
 def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
     return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None,
-                       envCheckSupported=True, voiceBatch=os.name == "nt", agentTask=True, agentTaskCoverage=True,
+                       envCheckSupported=True, voiceBatch=os.name == "nt", agentTask=True, agentTaskCoverage=True, agentTaskOptions=True,
                        wakeCheckControl=True, resumableRun=True)
 
 

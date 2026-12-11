@@ -43,6 +43,7 @@ class Candidate:
     label: str = ""
     opensVideo: bool = False
     searchQuery: str = ""
+    goalRole: str = ""
 
 
 @dataclass

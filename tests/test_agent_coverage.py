@@ -274,7 +274,8 @@ def test_refreshes_candidates_if_the_page_changed_before_dispatch(tmp_path):
     assert (tmp_path / executed_step["image"]).read_text(encoding="utf-8") == "我的页面"
 
 
-def test_samples_device_clock_and_reports_secperf_after_verify_before_restoring(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_text", [True, False])
+def test_samples_device_clock_and_reports_secperf_after_verify_before_restoring(tmp_path, monkeypatch, use_text):
     start = datetime(2026, 12, 9, 10, 48, 43, tzinfo=timezone.utc)
     end = start + timedelta(milliseconds=100)
     timestamps = iter((start, end))
@@ -291,12 +292,15 @@ def test_samples_device_clock_and_reports_secperf_after_verify_before_restoring(
 
     def summarize(raw, steps, *, text_mode, enabled, window_sec):
         assert raw == "secperf fixture"
+        start_key, end_key = (
+            ("broadcast_started_at", "broadcast_returned_at") if use_text else ("play_started_at", "play_ended_at")
+        )
         assert steps == [{
             "index": 1, "text": "点击搜索",
-            "broadcast_started_at": "2026-12-09T18:48:43+08:00",
-            "broadcast_returned_at": "2026-12-09T18:48:43.100000+08:00",
+            start_key: "2026-12-09T18:48:43+08:00",
+            end_key: "2026-12-09T18:48:43.100000+08:00",
         }]
-        assert text_mode and not enabled and window_sec >= 0
+        assert text_mode is use_text and not enabled and window_sec >= 0
         return {"utterances": [{"cloud": cloud}]}
 
     def answer(prompt, _context, _frames):
@@ -306,14 +310,24 @@ def test_samples_device_clock_and_reports_secperf_after_verify_before_restoring(
         return {"outcome": "passed", "samePage": False, "reason": "已打开搜索页"}
 
     monkeypatch.setattr(agent_coverage, "summarize_secperf", summarize)
+    def prepare(utterance):
+        timeline.append(("prepare", utterance))
+
     events, _ = run_scripted(
         tmp_path, {
             ("outside", "打开芒果TV"): "home",
             ("home", "点击搜索"): "search",
             ("search", "返回"): "home",
         }, answer, on_send=timeline.append, device_time=device_time, read_secperf_log=read_log,
+        text_mode=use_text, prepare_utterance=None if use_text else prepare,
     )
-    assert timeline == ["打开芒果TV", "clock", "点击搜索", "clock", "verify", "read", "返回"]
+    if use_text:
+        assert timeline == ["打开芒果TV", "clock", "点击搜索", "clock", "verify", "read", "返回"]
+    else:
+        assert timeline == [
+            ("prepare", "打开芒果TV"), "打开芒果TV", ("prepare", "点击搜索"),
+            "clock", "点击搜索", "clock", "verify", "read", ("prepare", "返回"), "返回",
+        ]
     verification = next(event for event in events if event["type"] == "verification")
     assert (verification["attempt"], verification["final"]) == (1, True)
     annotation = next(event for event in events if event["type"] == "secperf")

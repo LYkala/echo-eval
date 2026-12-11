@@ -482,7 +482,7 @@ export function AgentTaskExecution({ job, loading = false, connectionError = "" 
         </div>
         {job && (
           <>
-            <CardDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{job.task}</CardDescription>
+            <CardDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{job.task} · {job.useTextInterface ? "ADB 文字" : "语音外放"}</CardDescription>
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
               {job.agentId && <span>现场设备 {job.agentId}</span>}
               <span>{job.status === "queued" ? "排队" : "开始"} <time dateTime={job.startedAt}>{formatBeijingTime(job.startedAt)}</time></span>
@@ -501,6 +501,12 @@ export function AgentTaskExecution({ job, loading = false, connectionError = "" 
         tabIndex={0}
         className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain [scrollbar-gutter:stable] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
+        {job?.goal && (
+          <div className="space-y-1 border-b px-5 py-3 sm:px-6">
+            <h3 className="text-sm font-semibold">任务目标</h3>
+            <p className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">{job.goal}</p>
+          </div>
+        )}
         <div aria-live="polite" className="space-y-1 border-b px-5 py-3 empty:hidden sm:px-6">
           {reason && <p className="text-sm [overflow-wrap:anywhere]">{formatBeijingLog(reason)}</p>}
           {connectionError && <p role="status" className="text-sm text-destructive">{connectionError}</p>}

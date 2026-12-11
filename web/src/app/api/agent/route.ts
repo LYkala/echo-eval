@@ -11,7 +11,7 @@ import { beijingIsoTimestamp } from "@/lib/beijing-time";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
 import { agentTaskImagePath, agentTaskResult, mergeAgentTaskEvents } from "@/lib/cloud-agent-task";
 import type { EnvCheckItem } from "@/lib/env-check";
-import { agentHasActiveJob, confirmResumableRun, jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, reconcileOfflineAgentJobs, resolveJobDataset, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
+import { agentHasActiveJob, confirmResumableRun, jobDir, listJobs, markProgressInterrupted, mergeProgressForRerun, readJob, reconcileOfflineAgentJobs, resolveJobDataset, writeFinishedJob, writeJob, type JobMeta, type JobProgress, type JobCaseResult } from "@/lib/jobs";
 import { repoRoot, webDataRoot } from "@/lib/paths";
 import { runPythonSettings } from "@/lib/python-settings";
 import { needsWakeCheckControl } from "@/lib/run-wake-check";
@@ -38,11 +38,12 @@ function agentFor(req: Request): string | null {
 function queuedForAgent(
   job: JobMeta,
   agentId: string,
-  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "wakeCheckControl">,
+  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "wakeCheckControl">,
 ): boolean {
   const { status, remote, taskType, agentTask } = job;
   return status === "queued" && !!remote && !remote.command &&
     (taskType !== "agent-task" || (capabilities.agentTask === true && (!agentTask?.selection || capabilities.agentTaskCoverage === true))) &&
+    (!(agentTask?.options?.goal || agentTask?.options?.useTextInterface === false) || capabilities.agentTaskOptions === true) &&
     (!needsWakeCheckControl(job) || capabilities.wakeCheckControl === true) &&
     (!remote.targetAgentId || remote.targetAgentId === agentId);
 }
@@ -217,6 +218,7 @@ export async function POST(req: Request) {
     const capabilities = {
       agentTask: body.agentTask === true,
       agentTaskCoverage: body.agentTask === true && body.agentTaskCoverage === true,
+      agentTaskOptions: body.agentTaskCoverage === true && body.agentTaskOptions === true,
       wakeCheckControl: body.wakeCheckControl === true,
     };
     const previousDeviceOk = getAgentState(agentId)?.deviceOk;
@@ -259,7 +261,7 @@ export async function POST(req: Request) {
       claimId: job.remote.claimId,
       ...(resumableRun ? { resumableRun: true } : {}),
       ...(job.taskType === "agent-task"
-        ? { task: job.agentTask?.task, selection: job.agentTask?.selection }
+        ? { task: job.agentTask?.task, selection: job.agentTask?.selection, options: job.agentTask?.options }
         : { extension: path.extname(resolveJobDataset(job)) }),
     } });
   }
@@ -271,7 +273,7 @@ export async function POST(req: Request) {
     return json({ job: {
       id: active.id, claimId: active.remote.claimId, attempt: active.remote.attempt,
       ...(active.remote.resumableRun ? { resumableRun: true } : {}),
-      ...(active.taskType === "agent-task" ? { taskType: active.taskType, task: active.agentTask?.task, selection: active.agentTask?.selection } : {}),
+      ...(active.taskType === "agent-task" ? { taskType: active.taskType, task: active.agentTask?.task, selection: active.agentTask?.selection, options: active.agentTask?.options } : {}),
     } });
   }
 
@@ -366,7 +368,7 @@ export async function POST(req: Request) {
     job.pauseState = undefined;
     job.note = undefined;
     job.finishedAt = beijingIsoTimestamp();
-    writeJob(job);
+    writeFinishedJob(job);
     const context = {
       at: job.finishedAt, jobId: job.id, agentId, attempt: job.remote?.attempt, status: job.status,
       exitCode: typeof body.exitCode === "number" && Number.isInteger(body.exitCode) ? body.exitCode : undefined,
@@ -406,7 +408,9 @@ export async function GET(req: Request) {
   const name = q.get("name");
   const job = getClaim(req, q.get("job") || "", q.get("claim") || "", { includeMetrics: !(kind === "tts" && name) });
   if (!job) return claimError(req, agentId);
-  if (job.taskType === "agent-task") return json({ error: "任务式评测没有评测集或语音素材" }, 404);
+  if (job.taskType === "agent-task" && (kind !== "wake" || job.agentTask?.options?.useTextInterface !== false)) {
+    return json({ error: "任务式评测没有该资源" }, 404);
+  }
   let file: string;
   if (kind === "dataset") file = resolveJobDataset(job);
   else if (Object.hasOwn(assetRoots, kind)) {

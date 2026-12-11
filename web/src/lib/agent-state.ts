@@ -11,6 +11,7 @@ export type AgentState = {
   envCheckSupported?: boolean;
   agentTask?: boolean;
   agentTaskCoverage?: boolean;
+  agentTaskOptions?: boolean;
   wakeCheckControl?: boolean;
   s50Ip?: string | null;
   detail: string;
@@ -19,7 +20,7 @@ export type AgentState = {
 
 type StoredAgentState = AgentState & { disconnected?: boolean; disconnectedAt?: string };
 type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
-  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "agentTask" | "agentTaskCoverage" | "wakeCheckControl" | "s50Ip" | "detail">>;
+  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "wakeCheckControl" | "s50Ip" | "detail">>;
 type DeviceWithCapabilities = CloudAgentDevice & { agentTask: boolean };
 const statePath = () => path.join(webDataRoot(), "agent.json");
 const heartbeatTimeoutMs = 60_000;
@@ -87,6 +88,7 @@ export function updateAgentState(state: AgentStateUpdate): boolean {
     envCheckSupported: state.envCheckSupported ?? previous?.envCheckSupported,
     agentTask: state.agentTask ?? previous?.agentTask,
     agentTaskCoverage: state.agentTaskCoverage ?? previous?.agentTaskCoverage,
+    agentTaskOptions: state.agentTaskOptions ?? previous?.agentTaskOptions,
     wakeCheckControl: state.wakeCheckControl ?? previous?.wakeCheckControl,
   });
   writeStates(states);
@@ -140,6 +142,7 @@ function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): D
     envCheckSupported: online && state?.envCheckSupported === true,
     agentTask: online && state?.agentTask === true,
     agentTaskCoverage: online && state?.agentTask === true && state.agentTaskCoverage === true,
+    agentTaskOptions: online && state?.agentTaskOptions === true,
     wakeCheckControl: online && state?.wakeCheckControl === true,
     s50Ip: online && state?.deviceOk ? state.s50Ip ?? null : null,
     lastSeenAt: state?.onlineAt ?? null,
@@ -158,12 +161,12 @@ export function listCloudAgentDevices(): DeviceWithCapabilities[] {
 
 export function selectReadyCloudAgent(
   agentId?: string,
-  { agentTask = false, agentTaskCoverage = false, wakeCheckControl = false } = {},
+  { agentTask = false, agentTaskCoverage = false, agentTaskOptions = false, wakeCheckControl = false } = {},
 ): string {
   const connected = listCloudAgentDevices().filter((agent) => agent.enabled && agent.online && agent.deviceOk);
   const ready = connected.filter((agent) =>
     (!agentTask || agent.agentTask) && (!agentTaskCoverage || agent.agentTaskCoverage) &&
-    (!wakeCheckControl || agent.wakeCheckControl),
+    (!wakeCheckControl || agent.wakeCheckControl) && (!agentTaskOptions || agent.agentTaskOptions),
   );
   if (agentId) {
     if (ready.some((agent) => agent.agentId === agentId)) return agentId;

@@ -153,12 +153,13 @@ export default function GuidePage() {
                 <div><dt className="font-semibold">停止</dt><dd className="text-muted-foreground">结束任务进程，保留已完成用例的结果。</dd></div>
               </dl>
               <p>在「开始测试」的当前任务区或「任务管理」的详情页操作。<PageLink href="/runs">打开任务管理</PageLink></p>
+              <p><PageLink href="/evaluation-dashboard">打开评测结果看板</PageLink></p>
             </div>
           </GuideSection>
 
           <GuideSection id="exploration">
             <ol className="list-decimal space-y-3 pl-6 marker:font-bold marker:text-primary">
-              <li className="pl-1.5"><strong>选择范围。</strong>{cloud ? "选择运行新版现场 Agent 且已连接 S50 的设备。" : null}选择 S50 首页、S50 设置、芒果TV或网易云音乐，然后点击「开始执行」。探索式评测使用 S50 文字接口下发语料。</li>
+              <li className="pl-1.5"><strong>选择范围。</strong>{cloud ? "选择运行新版现场 Agent 且已连接 S50 的设备。" : null}选择 S50 首页、S50 设置、芒果TV或网易云音乐，然后点击「开始执行」。默认使用 ADB 文字接口，取消勾选后由现场电脑合成并外放。可选填任务目标，模型优先执行能推进目标的操作。启用唤醒时，请先上传唤醒录音。</li>
               <li className="pl-1.5"><strong>观察执行。</strong>模型根据截图发现可见操作并生成语料。每句语料下发一次，之后可多次截图验证。当页面出现新内容时，模型可以继续发现操作。</li>
               <li className="pl-1.5"><strong>复核结果。</strong>查看语料、截图、耗时和验证依据，可按成功或失败筛选。对已执行并可复核的语料可标记成功、失败或恢复自动判定。筛选和覆盖统计优先使用人工标记，执行记录保留模型证据。</li>
             </ol>
