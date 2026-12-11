@@ -159,6 +159,7 @@ def summarize_secperf(
     floor = _epoch_ms(first) if (first := next((value for value in inputs if value), None)) else 0
     traces: dict[str, list[SecPerfEvent]] = defaultdict(list)
     entries: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    voice_entries: list[tuple[int, str, str]] = []
     compact_events: list[SecPerfEvent] = []
     for line_number, line in enumerate(raw.splitlines(), start=1):
         fields = dict(_FIELD.findall(line))
@@ -182,9 +183,14 @@ def summarize_secperf(
         if fields.get("stage") == "ASR" and fields.get("event") == "ENTRY":
             request_id = fields.get("requestId", "")
             if not request_id or request_id.startswith("adb-asr-") == text_mode:
-                key = _normalize(unquote_plus(fields.get("text", "")))
+                asr_text = unquote_plus(fields.get("text", ""))
+                key = _normalize(asr_text)
                 entries[key].append((epoch_ms, trace))
+                if not text_mode and key not in ("", "-"):
+                    voice_entries.append((epoch_ms, trace, asr_text))
 
+    voice_entries.sort(key=lambda entry: entry[0])
+    voice_times = [entry[0] for entry in voice_entries]
     compact_events.sort(key=lambda event: event.epoch_ms)
     compact_times = [event.epoch_ms for event in compact_events]
     utterances = []
@@ -199,7 +205,7 @@ def summarize_secperf(
             observation_start = _read_time(step.get("broadcast_returned_at") or step.get("latency_started_at"))
         else:
             start = observation_start = _read_time(step.get("play_ended_at"))
-        next_input = inputs[i + 1] if i + 1 < len(inputs) else None
+        next_input = next((value for value in inputs[i + 1:] if value is not None), None)
         row: dict[str, Any] = {
             "mode": "secperf",
             "status": "no_trace",
@@ -220,19 +226,29 @@ def summarize_secperf(
             if next_input:
                 stop_at = min(stop_at, _epoch_ms(next_input))
             input_ms = _epoch_ms(input_at)
-            candidates = {
-                trace for epoch_ms, trace in entries[_normalize(step["text"])]
+            candidates: dict[str, str | None] = {
+                trace: None for epoch_ms, trace in entries[_normalize(step["text"])]
                 if input_ms <= epoch_ms < stop_at and trace not in used_traces
             }
+            if not candidates and voice_entries:
+                first_voice = bisect_left(voice_times, input_ms)
+                last_voice = bisect_left(voice_times, stop_at)
+                # Text may differ after ASR. Only a unique trace in this utterance's window is usable.
+                candidates = {
+                    trace: asr_text for _, trace, asr_text in voice_entries[first_voice:last_voice]
+                    if trace not in used_traces
+                }
             actions = []
             if len(candidates) == 1:
-                trace = candidates.pop()
+                trace, window_asr_text = next(iter(candidates.items()))
                 used_traces.add(trace)
                 # Cloud replies can arrive after the next utterance was sent.
                 # The trace, rather than the next input boundary, owns its actions.
                 trace_events = sorted(traces[trace], key=lambda event: event.epoch_ms)
                 actions = _target_actions(trace_events)
                 row.update(trace=trace, status="no_action")
+                if window_asr_text is not None:
+                    row.update(match_source="asr_window", asr_text=window_asr_text)
                 input_events = tuple(
                     event for event in trace_events
                     if event.fields.get("stage") == "INTENT" or (

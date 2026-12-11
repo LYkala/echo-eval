@@ -40,6 +40,15 @@ def text_step(index, text, before, after):
     }
 
 
+def voice_step(index, text, before, after):
+    return {
+        "index": index,
+        "text": text,
+        "play_started_at": (BASE + timedelta(milliseconds=before)).isoformat(),
+        "play_ended_at": (BASE + timedelta(milliseconds=after)).isoformat(),
+    }
+
+
 def test_same_utterance_uses_its_own_trace_and_ignores_preparation_screenshot():
     raw = "\n".join([
         entry(20, "old", "点击播放"),
@@ -82,6 +91,7 @@ def test_voice_uses_action_end_even_if_action_starts_during_playback(action_star
     }
     raw = "\n".join([
         entry(100, "ignored", step["text"]),
+        entry(120, "background", "点错别的了", request_id="voice-other"),
         entry(250, "voice", "点第一个视频。", request_id="voice-fixture"),
         *operation(action_started_ms, "voice", "turn_click", "gui_click_by_message"),
     ])
@@ -94,10 +104,74 @@ def test_voice_uses_action_end_even_if_action_starts_during_playback(action_star
         BASE + timedelta(milliseconds=action_started_ms + 8)
     ).astimezone(BEIJING).isoformat()
     assert row["actual_path"] == "fast"
+    assert "match_source" not in row
     assert row["status"] == status
     assert row["latency_sec"] == latency_sec
     assert summary["mean_sec"] == (latency_sec if status == "measured" else None)
     assert summary["measured"] == (1 if status == "measured" else 0)
+
+
+@pytest.mark.parametrize("asr_text", ["点击推见", "点推见"])
+def test_voice_window_links_unique_mismatched_trace_to_its_own_late_action(asr_text):
+    steps = [
+        voice_step(1, "点击推荐", 100, 300),
+        {"index": 2, "text": "缺少播放时间"},
+        voice_step(3, "返回", 800, 1000),
+    ]
+    raw = "\n".join([
+        entry(70, "outside", "点击节目", request_id="voice-earlier"),
+        entry(200, "first", asr_text, request_id="voice-first"),
+        entry(205, "first", asr_text, request_id="voice-first"),
+        entry(210, "adb", "点击推荐"),
+        entry(800, "second", "返回。", request_id="voice-second"),
+        *operation(1020, "second", "turn_back", "sys_back"),
+        *operation(1100, "first", "cloud_click", "gui_click_by_point"),
+    ])
+    first, missing_clock, following = summarize_secperf(
+        raw, steps, text_mode=False, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert (first["trace"], first["match_source"], first["asr_text"]) == ("first", "asr_window", asr_text)
+    assert first["action_ended_at"] == "2026-12-02T14:00:01.108000+08:00"
+    assert (first["actual_path"], first["latency_sec"]) == ("slow", 0.808)
+    assert missing_clock["status"] == "invalid_clock"
+    assert (following["trace"], following["actual_path"], following["latency_sec"]) == ("second", "fast", 0.028)
+    assert "match_source" not in following
+
+
+def test_voice_window_does_not_choose_between_mismatched_traces():
+    raw = "\n".join([
+        entry(180, "one", "点击推见", request_id="voice-one"),
+        entry(200, "two", "打开推荐", request_id="voice-two"),
+        *operation(240, "one", "turn_click", "gui_click_by_message"),
+    ])
+    [row] = summarize_secperf(
+        raw, [voice_step(1, "点击推荐", 100, 220)], text_mode=False, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert row["status"] == "ambiguous_trace"
+    assert row["latency_sec"] is row["action_ended_at"] is None
+    assert "trace" not in row
+
+
+def test_window_fallback_excludes_late_voice_entries_and_text_mode():
+    late_voice_log = "\n".join([
+        entry(501, "late", "点击推见", request_id="voice-late"),
+        *operation(510, "late", "turn_click", "gui_click_by_message"),
+    ])
+    adb_log = "\n".join([
+        entry(150, "adb", "点击推见"),
+        *operation(170, "adb", "turn_click", "gui_click_by_message"),
+    ])
+    [voice] = summarize_secperf(
+        late_voice_log, [voice_step(1, "点击推荐", 100, 300)], text_mode=False, enabled=True, window_sec=0.2,
+    )["utterances"]
+    [adb] = summarize_secperf(
+        adb_log, [text_step(1, "点击推荐", 100, 160)], text_mode=True, enabled=True, window_sec=8,
+    )["utterances"]
+
+    assert voice["status"] == adb["status"] == "no_trace"
+    assert voice["latency_sec"] is adb["latency_sec"] is None
 
 
 def test_text_end_matches_action_sequence_on_its_control_thread():

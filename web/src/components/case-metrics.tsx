@@ -26,6 +26,8 @@ type LatencyUtterance = {
   end_event?: string;
   action_started_at?: string | null;
   action_ended_at?: string | null;
+  match_source?: string;
+  asr_text?: string;
   error?: string;
   cloud?: CloudSecperfEvidence | null;
 };
@@ -232,6 +234,9 @@ export function CaseMetricsPanels({
                       {u.latency_sec != null ? ` · ${u.latency_sec}s` : ""}
                     </Badge>
                   )}
+                  {fromSecperf && u.match_source === "asr_window" ? (
+                    <Badge variant="secondary">按时间窗口关联</Badge>
+                  ) : null}
                 </div>
                 {fromSecperf ? (
                   <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
@@ -239,6 +244,9 @@ export function CaseMetricsPanels({
                     <span>终点 {displayLatencyTime((u.end_event ?? latency.end_event) === "action_end" ? u.action_ended_at : u.action_started_at)}</span>
                     {u.error ? <span className="break-all">{formatBeijingLog(u.error)}</span> : null}
                   </div>
+                ) : null}
+                {fromSecperf && u.match_source === "asr_window" && u.asr_text ? (
+                  <div className="mt-0.5 text-xs text-muted-foreground">日志转写 {u.asr_text}</div>
                 ) : null}
                 {u.cloud && <div className="mt-2"><SecPerfCloudStatus evidence={u.cloud} /></div>}
                 {u.action_frame ? (
