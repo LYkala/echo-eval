@@ -8,7 +8,7 @@ import { readJobPathLatency, type JobPathLatency } from "@/lib/job-path-latency"
 import { readJobsPathSuccess } from "@/lib/job-path-success";
 import { readRunParamDefaults, sanitizeOverrides, type RunParamOverrides } from "@/lib/run-params";
 import { cloudMode } from "@/lib/cloud-mode";
-import { readDisplayMetrics, voiceAttempt } from "@/lib/cloud-voice-reports";
+import { readDisplayMetrics, readVoiceScoring, voiceAttempt } from "@/lib/cloud-voice-reports";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,8 +19,12 @@ export async function GET(req: Request) {
   if (view === "active") {
     const job = readActiveRunJob(params.get("id") || undefined);
     if (job?.taskType === "dialogue-voice") {
-      const dir = voiceAttempt(job.id, String(job.remote?.attempt || 1));
-      return NextResponse.json({ job: { ...job, voiceMetrics: dir ? readDisplayMetrics(dir) : [] } });
+      const attempt = job.remote?.attempt || 1;
+      const dir = voiceAttempt(job.id, String(attempt));
+      return NextResponse.json({ job: {
+        ...job, voiceMetrics: dir ? readDisplayMetrics(dir) : [],
+        voiceScoring: dir ? readVoiceScoring(dir, job.voiceScoringByAttempt?.[attempt]) : undefined,
+      } });
     }
     return NextResponse.json({ job });
   }

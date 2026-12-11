@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readCoverage, readDisplayMetrics, voiceAttempt, voiceCaseDir, voiceReports } from "@/lib/cloud-voice-reports";
+import { VoiceScoringProgress } from "./voice-scoring-progress";
+import { readCoverage, readDisplayMetrics, readVoiceScoring, voiceAttempt, voiceCaseDir, voiceReports } from "@/lib/cloud-voice-reports";
 import { readVoiceCase, turnMetricNames } from "@/lib/cloud-voice-turns";
 import type { JobMeta } from "@/lib/jobs";
 
@@ -29,8 +30,10 @@ export function CloudVoiceResults({job}: {job: JobMeta}) {
         file.startsWith("quality/") && fs.existsSync(path.join(dir, "batch", file)));
       const metrics = readDisplayMetrics(dir);
       const coverage = readCoverage(dir);
+      const scoring = readVoiceScoring(dir, job.voiceScoringByAttempt?.[attempt]);
       return <article key={attempt} className="space-y-3 rounded border p-4">
         <h3 className="font-semibold">第 {attempt} 次执行</h3>
+        <VoiceScoringProgress status={scoring} />
         {metrics.length > 0 ? <MetricGrid values={metrics}/> : <p>暂无已回传的汇总指标</p>}
         {coverage.length > 0 && <details className="text-sm">
           <summary className="cursor-pointer">评分覆盖率与推定数量</summary>

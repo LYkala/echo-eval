@@ -2,6 +2,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { jobsRoot } from "./paths";
+import { scoringStatus, type VoiceScoringSignal } from "./voice-scoring";
 
 export const voiceReports: Record<string,string> = {
   "turns.html":"quality/turns.html", "turns.csv":"quality/turns.csv", "ASR待复核.csv":"quality/ASR待复核.csv",
@@ -19,6 +20,18 @@ const coverageLabels = {
   asr: "ASR 字符准确率", asr_first_ms: "ASR 首字时延", first_audio_ms: "端到端首音时延",
   text: "文本回复质量", mos: "TTS 播报 MOS", e2e_mos: "端到端 MOS",
 };
+
+export function readVoiceScoring(dir: string, signal?: VoiceScoringSignal) {
+  const read = (name: string) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, "batch", name), "utf8"));
+    } catch {
+      return undefined;
+    }
+  };
+  return scoringStatus(signal, read("quality/summary.json"),
+    signal?.played == null ? read("summary.json")?.played_rounds : undefined);
+}
 
 export function readCoverage(dir: string) {
   try {

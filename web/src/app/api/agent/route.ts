@@ -15,6 +15,7 @@ import { agentHasActiveJob, confirmResumableRun, jobDir, listJobs, markProgressI
 import { repoRoot, webDataRoot } from "@/lib/paths";
 import { runPythonSettings } from "@/lib/python-settings";
 import { needsWakeCheckControl } from "@/lib/run-wake-check";
+import { scoringSignal } from "@/lib/voice-scoring";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -300,6 +301,11 @@ export async function POST(req: Request) {
       if (job.agentTask.events !== previous) writeJob(job);
       return json({ command: job.remote?.command ?? null });
     }
+  }
+  if (job.taskType === "dialogue-voice" && job.remote && (body.action === "progress" || body.action === "finish")) {
+    const attempt = job.remote.attempt;
+    const signal = scoringSignal(body.voiceScoring, job.voiceScoringByAttempt?.[attempt]);
+    if (signal) (job.voiceScoringByAttempt ??= {})[attempt] = signal;
   }
   if (body.action === "progress") {
     const previousPhase = job.progress?.phase;

@@ -25,7 +25,7 @@ from echo_eval.cloud_tts_proxy import local_tts_proxy
 from echo_eval.config import REPO_ROOT, apply_runtime_overrides, export_config_dict, load_config
 from echo_eval.desktop_session import SESSION_ENV, check_stop, publish_status, wait_for_change
 from echo_eval.device.adb import AdbClient, AdbError
-from echo_eval.cloud_voice_assets import dataset_dir, upload_reports, TURN_FILE
+from echo_eval.cloud_voice_assets import dataset_dir, scoring_progress, upload_reports, TURN_FILE
 from echo_eval.device.app_cleanup import cleanup_interrupted_job
 from echo_eval.windows_paths import extend_windows_tool_path
 from echo_eval.worker_lifetime import bind_windows_children
@@ -565,7 +565,8 @@ def monitor_worker(client: CloudClient, job: dict, folder: Path, worker: subproc
                         last_progress = time.monotonic()
                         progress = read_json(folder / "progress.json")
                         log_case_errors(job, folder, progress, logged_errors)
-                        response = notify(client, "progress", job, progress=progress)
+                        response = notify(client, "progress", job, progress=progress,
+                                          **scoring_progress(job, folder))
                         last_claim_ack = time.monotonic()
                         # Use the newest server state when a control event arrived during the RPC.
                         latest_revision, latest = client.state()
@@ -907,7 +908,8 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
         if job.get("taskType") == "dialogue-voice":
             upload_reports(client, job, folder)
         notify(client, "finish", job, progress=progress, exitCode=assignment.get("exitCode", 2),
-               stopped=assignment.get("stopped", False), error=assignment.get("error"))
+               stopped=assignment.get("stopped", False), error=assignment.get("error"),
+               **scoring_progress(job, folder))
         marker.unlink(missing_ok=True)
         final_status = "已停止" if assignment.get("stopped") else (
             "已结束" if assignment.get("exitCode") in (0, 1) else "异常结束"

@@ -1,5 +1,6 @@
 """Materialize one verified dataset and publish sealed voice evidence."""
 import hashlib
+import json
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,6 +36,23 @@ def dataset_dir(client, job, folder):
         prepare(package, data)
         data.rename(target)
     return target
+
+
+def scoring_progress(job, folder):
+    """Send capture count and worker failure independently of report file uploads."""
+    if job.get("taskType") != "dialogue-voice":
+        return {}
+    batch = next((folder / "captures").glob("voice-*"), None)
+    if not batch:
+        return {}
+    try:
+        played = json.loads((batch / "summary.json").read_bytes()).get("played_rounds")
+    except (OSError, ValueError, AttributeError):
+        played = None
+    interrupted = (batch / "quality" / "worker.failed").is_file()
+    if played is None and not interrupted:
+        return {}
+    return {"voiceScoring": {"played": played, "interrupted": interrupted}}
 
 
 def upload_reports(client, job, folder, *, live_versions=None):

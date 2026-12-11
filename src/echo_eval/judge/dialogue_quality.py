@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 from tempfile import NamedTemporaryFile
 import wave
@@ -24,7 +25,7 @@ from echo_eval.judge.dialogue_mos_gateway import environment_profile, submit_aud
 from echo_eval.judge.dialogue_timing import turn_timing
 from echo_eval.judge import dialogue_session_mos as session_mos
 from echo_eval.judge.dialogue_reply_tail import mos_input
-from echo_eval.judge.dialogue_table import write_table
+from echo_eval.judge.dialogue_table import open_report, write_table
 from echo_eval.judge.dialogue_wer import late_asr_note
 from echo_eval.judge.dialogue_evidence import asr_score, caption_index, final_reply, read_json, scored_clip, turn_directories
 from echo_eval.judge.model_config import DEFAULT_MODEL_PATH, ModelConfigError, load_vl_eval_config
@@ -197,6 +198,10 @@ def publish(out, records, planned, state):
                                            r["timing"].get("asr_first_ms") is not None for r in records)
     played = [r for r in records if r.get("played")]
     summary["interim_only_count"] = sum(bool(r["asr"].get("interim_text")) for r in played)
+    # The pending row is published before the model call for live preview.
+    summary["processed_played_rounds"] = sum(
+        r["text"]["status"] != "pending" and r["mos"]["status"] != "pending" for r in played
+    )
     summary["coverage"] = {}
     for key in ("asr","asr_first_ms","first_audio_ms","text","mos"):
         scored = [r for r in played if (r["timing"].get(key) is not None if key.endswith("_ms")
@@ -205,7 +210,8 @@ def publish(out, records, planned, state):
         summary["coverage"][key] = dict(scored=len(scored),total=len(played),inferred=inferred)
     summary["coverage"]["e2e_mos"] = dict(scored=len(scores),total=len(sessions),inferred=0)
     summary["display_metrics"] = write_table(out, records, summary)
-    write_atomic(out/"summary.json",summary)
+    with open_report(out / "summary.json") as report:
+        json.dump(summary, report, ensure_ascii=False, allow_nan=False)
     return summary
 
 
@@ -404,9 +410,29 @@ class BackgroundQuality:
                 self.process = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                                creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
             write_atomic(self.out/"worker.json", {"pid": self.process.pid})
+            self._watcher = threading.Thread(target=self._watch_exit, name="voice-score-exit", daemon=True)
+            self._watcher.start()
         except BaseException:
             self.lease.__exit__(None,None,None)
             raise
+
+    def _watch_exit(self):
+        # The summary itself may be locked or still say "running" after a crash.
+        code = self.process.wait()
+        if code in (0, 1):
+            try:
+                if read_json(self.out / "summary.json").get("state") == "completed":
+                    return  # Exit 1 can just mean that an individual model call failed.
+            except (OSError, ValueError, AttributeError):
+                pass
+        try:
+            (self.out / "worker.failed").touch()
+        except OSError as exc:
+            print(f"无法记录主对话评分中断：{exc}", file=sys.stderr)
+
+    def wait(self):
+        self._watcher.join()
+        return self.process.returncode
 
     def checkpoint(self, ready, *, closed=False):
         self.state.update(ready=ready, closed=closed)

@@ -1,10 +1,11 @@
 """Render turn metrics and one MOS per dialogue session."""
 import csv
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-
+from echo_eval.file_access import retry_windows_file_access
 from echo_eval.judge.dialogue_evidence import units
 from echo_eval.judge.dialogue_wer import edit_distance
 
@@ -82,8 +83,21 @@ def needs_cer_review(asr):
     return asr.get("metric") == "CER" and (asr.get("error_rate") or 0) > 1
 
 
+@contextmanager
+def open_report(target: Path, *, encoding="utf-8", newline=None):
+    """Close the completed report before retrying only its atomic replacement."""
+    tmp = NamedTemporaryFile("w", dir=target.parent, delete=False, encoding=encoding, newline=newline)
+    source = Path(tmp.name)
+    try:
+        with tmp:
+            yield tmp
+        retry_windows_file_access(lambda: source.replace(target))
+    finally:
+        source.unlink(missing_ok=True)
+
+
 def write_asr_review(out, records):
-    with NamedTemporaryFile("w", dir=out, delete=False, encoding="utf-8-sig", newline="") as tmp:
+    with open_report(out / "ASR待复核.csv", encoding="utf-8-sig", newline="") as tmp:
         writer = csv.writer(tmp)
         writer.writerow(["用例ID","轮次","参考问句","采集原ASR原文","ASR评分原文","参与统计","中文CER","原因","设备记录序号"])
         for record in records:
@@ -95,14 +109,13 @@ def write_asr_review(out, records):
                                  asr.get("text"), "否" if held else "是", asr.get("error_rate"),
                                  ownership["basis"] if held else "CER 超过 100%，核对插入字符和录音",
                                  ownership.get("evidence", {}).get("record_seq")])
-    Path(tmp.name).replace(out / "ASR待复核.csv")
 
 
 def write_table(out, records, summary):
     write_asr_review(out, records)
     counts = [character_counts(record) for record in records]
     rows = [cells(record, pair) for record, pair in zip(records, counts)]
-    with NamedTemporaryFile("w", dir=out, delete=False, encoding="utf-8-sig", newline="") as tmp:
+    with open_report(out / "turns.csv", encoding="utf-8-sig", newline="") as tmp:
         writer = csv.writer(tmp)
         writer.writerow([*HEADERS, "参考问句", "已归属回复原文", "ASR 中间文本（未评分）", "ASR 归属", "回复归属", "首音定位", "播报切分"])
         for row, record in zip(rows, records):
@@ -110,7 +123,6 @@ def write_table(out, records, summary):
             basis = ("推定·"+asr["ownership"]["basis"] if asr.get("ownership") else "本轮正文终稿") if asr["status"]=="scored" else ""
             writer.writerow([*row, record.get("question"), record.get("reply"), asr.get("interim_text"), basis,
                              record.get("reply_basis"),record["timing"].get("audio_source"),record["mos"].get("end_basis")])
-    Path(tmp.name).replace(out/"turns.csv")
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -136,7 +148,6 @@ th,tfoot{background:#eef4f5}td:first-child{overflow-wrap:anywhere;max-width:17em
 <p><a href="ASR待复核.csv">下载 ASR 待复核清单</a></p><section><table><thead>""" + html_row(HEADERS, "th") + "</thead><tbody>" + "".join(
         html_row(row, row_id=f"case-{row[0]}" if i == 0 or rows[i-1][0] != row[0] else None)
         for i, row in enumerate(rows)) + "</tbody><tfoot>"+footer+"</tfoot></table></section></html>"
-    with NamedTemporaryFile("w", dir=out, delete=False, encoding="utf-8") as tmp:
+    with open_report(out / "turns.html") as tmp:
         tmp.write(page)
-    Path(tmp.name).replace(out/"turns.html")
     return dict(zip(METRICS, values))

@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
+import type { VoiceScoringSignal } from "./voice-scoring";
 import type { AgentEvent, AgentTaskSelection } from "./agent-task-types";
 import { hasActiveAgentTask } from "./agent-tasks";
 import { agentOfflineSince, getAgentState, selectReadyCloudAgent } from "./agent-state";
@@ -97,6 +98,7 @@ export type JobProgress = {
 };
 
 export type JobMeta = {
+  voiceScoringByAttempt?: Record<number, VoiceScoringSignal>;
   taskType?: "sec-control" | "dialogue-voice" | "agent-task";
   evaluationLabel?: EvaluationLabel;
   agentTask?: { task: string; selection?: AgentTaskSelection; events: AgentEvent[] };

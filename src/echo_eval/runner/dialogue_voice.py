@@ -2623,7 +2623,7 @@ def run(args):
     if quality and getattr(args, "wait_for_quality", False):
         if not pid_timeout and not audio_blocked:
             progress.set_batch_phase(phase="judging", phase_label="采集结束，等待剩余主对话评分")
-        code = quality.process.wait()
+        code = quality.wait()
         report = quality.out / "summary.json"
         if code not in (0, 1) or not report.is_file() or json.loads(report.read_bytes()).get("state") != "completed":
             raise RuntimeError(f"主对话评分未完成，请检查 {quality.out / 'worker.log'}")

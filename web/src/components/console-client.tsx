@@ -12,6 +12,8 @@ import { Label } from "@/components/ui/label";
 import { CloudDeviceSelect, selectedCloudDevice, useCloudDevices } from "@/components/cloud-device-select";
 import { EvaluationLabelFilter, type EvaluationLabelFilterValue } from "@/components/evaluation-label-filter";
 import { MetricsChips } from "@/components/case-metrics";
+import { VoiceScoringProgress } from "@/components/voice-scoring-progress";
+import type { VoiceScoringStatus } from "@/lib/voice-scoring";
 import { PageHeading } from "@/components/page-heading";
 import { RunStatusBadge, RunTaskControls } from "@/components/run-task-controls";
 import { beijingIsoTimestamp, formatBeijingLog, formatBeijingTime } from "@/lib/beijing-time";
@@ -94,6 +96,7 @@ type CaseMetrics = {
 type Job = {
   taskType?: string;
   voiceMetrics?: [string, string][];
+  voiceScoring?: VoiceScoringStatus;
   id: string;
   datasetName: string;
   status: string;
@@ -2447,13 +2450,15 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 </div>
                 {(() => {
                   if (active.taskType === "dialogue-voice") {
-                    if (!active.voiceMetrics?.length) return <p className="text-sm text-muted-foreground">等待主对话评分结果</p>;
-                    return <dl className="grid gap-2 sm:grid-cols-3">
-                      {active.voiceMetrics.map(([label, value]) => <div className="rounded-md border p-2" key={label}>
-                        <dt className="text-xs text-muted-foreground">{label}</dt>
-                        <dd className="font-semibold tabular-nums">{value}</dd>
-                      </div>)}
-                    </dl>;
+                    return <>
+                      <VoiceScoringProgress status={active.voiceScoring} />
+                      {active.voiceMetrics?.length ? <dl className="grid gap-2 sm:grid-cols-3">
+                        {active.voiceMetrics.map(([label, value]) => <div className="rounded-md border p-2" key={label}>
+                          <dt className="text-xs text-muted-foreground">{label}</dt>
+                          <dd className="font-semibold tabular-nums">{value}</dd>
+                        </div>)}
+                      </dl> : !active.voiceScoring?.interrupted && <p className="text-sm text-muted-foreground">等待主对话评分结果</p>}
+                    </>;
                   }
                   const agg = aggregateJobMetrics(active.results || []);
                   if (!agg.asr_n && !agg.latency_n && !agg.mos_n) return null;

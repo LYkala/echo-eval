@@ -5,26 +5,13 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
+from echo_eval.file_access import retry_windows_file_access
 from echo_eval.time_display import beijing_iso
 
 _lock = threading.Lock()
-_FileResult = TypeVar("_FileResult")
-
-
-def _retry_windows_file_access(action: Callable[[], _FileResult]) -> _FileResult:
-    # A transient Windows file handle can block reads or atomic replacement.
-    for delay in (0.025, 0.05, 0.1, 0.2, 0.4, 0.8):
-        try:
-            return action()
-        except PermissionError as exc:
-            if getattr(exc, "winerror", None) not in (5, 32, 33):
-                raise
-            time.sleep(delay)
-    return action()
 
 
 def _path() -> Path | None:
@@ -40,7 +27,7 @@ def _now() -> str:
 
 def _read(path: Path) -> dict[str, Any]:
     try:
-        text = _retry_windows_file_access(lambda: path.read_text(encoding="utf-8"))
+        text = retry_windows_file_access(lambda: path.read_text(encoding="utf-8"))
         return json.loads(text)
     except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
@@ -50,8 +37,8 @@ def _write(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     text = json.dumps(data, ensure_ascii=False, indent=2)
-    _retry_windows_file_access(lambda: tmp.write_text(text, encoding="utf-8"))
-    _retry_windows_file_access(lambda: tmp.replace(path))
+    retry_windows_file_access(lambda: tmp.write_text(text, encoding="utf-8"))
+    retry_windows_file_access(lambda: tmp.replace(path))
 
 
 def _recompute(data: dict[str, Any]) -> None:
