@@ -115,8 +115,9 @@ async function readSamples(dir: string) {
   ]);
   const summary = savedSummary ?? (await readJson<{ latency?: LatencySummary }>(dir, "run_meta.json"))?.latency;
   const asrTail: number[] = [];
-  const versioned = summary?.schema_version === 2;
-  const voice = versioned ? summary?.input_mode === "voice" : summary?.start_event === "voice_playback_end";
+  const hasControlSchema = summary?.schema_version === 2;
+  const voice = hasControlSchema ? summary?.input_mode === "voice" : summary?.start_event === "voice_playback_end";
+  const versioned = hasControlSchema && (voice || summary?.start_event === "text_intent_start");
   if (voice && Array.isArray(summary?.asr_tail?.utterances)) {
     for (const row of summary.asr_tail.utterances) {
       const value = row?.latency_ms;

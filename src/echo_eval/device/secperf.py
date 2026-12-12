@@ -124,6 +124,7 @@ def _control_measurements(
     text_mode: bool, enabled: bool,
 ) -> None:
     received_at = _EPOCH + timedelta(milliseconds=ingress[0]) if ingress else None
+    device_start = _read_time(row.get("intent_started_at")) if text_mode else received_at
     action_end = _read_time(row.get("action_ended_at"))
     row.update(device_received_at=beijing_iso(received_at) if received_at else None,
                device_received_event=ingress[1] if ingress else None,
@@ -134,13 +135,13 @@ def _control_measurements(
                    end_to_end_control_ms=None, end_to_end_control_status=row["status"])
     if enabled and action_end is not None:
         started = _read_time(row.get("action_started_at"))
-        if received_at is None:
-            row["device_control_status"] = "no_ingress"
-        elif started is None or started < received_at:
+        if device_start is None:
+            row["device_control_status"] = "no_intent_start" if text_mode else "no_ingress"
+        elif started is None or started < device_start:
             row["device_control_status"] = "invalid_clock"
         else:
             row.update(device_control_status="measured",
-                       device_control_ms=round((action_end - received_at).total_seconds() * 1000, 3))
+                       device_control_ms=round((action_end - device_start).total_seconds() * 1000, 3))
         if not text_mode:
             if playback_end is None:
                 row["end_to_end_control_status"] = "invalid_clock"
@@ -149,12 +150,11 @@ def _control_measurements(
                 row.update(end_to_end_control_ms=elapsed, end_to_end_control_status=(
                     "action_before_start" if elapsed < 0 else "measured"
                 ))
-    # Keep the existing primary result for reports and exports. The text result
-    # now uses the SDK ingress; the voice result retains its playback endpoint.
+    # Keep the primary result consumed by reports and exports for each mode.
     primary = "device_control" if text_mode else "end_to_end_control"
     value = row[f"{primary}_ms"]
     if text_mode:
-        row["start_at"] = row["device_received_at"]
+        row["start_at"] = row.get("intent_started_at")
     row.update(status=row[f"{primary}_status"], latency_sec=value / 1000 if value is not None else None)
 
 
@@ -233,7 +233,7 @@ def summarize_secperf(
 ) -> dict[str, Any]:
     """Set step latency evidence and return the case summary in Beijing time."""
     before_key = "broadcast_started_at" if text_mode else "play_started_at"
-    start_event = ("sdk_input_start" if control_metrics else "text_broadcast_start") if text_mode else "voice_playback_end"
+    start_event = ("text_intent_start" if control_metrics else "text_broadcast_start") if text_mode else "voice_playback_end"
     end_event = "action_end"
     inputs = [_read_time(step.get(before_key)) for step in steps]
     floor = _epoch_ms(first) if (first := next((value for value in inputs if value), None)) else 0
@@ -348,6 +348,11 @@ def summarize_secperf(
                 trace_events = sorted(traces[trace], key=lambda event: event.epoch_ms)
                 actions = _target_actions(trace_events)
                 row.update(trace=trace, status="no_action")
+                if control_metrics and text_mode:
+                    intent = next((event for event in trace_events if input_ms <= event.epoch_ms < stop_at
+                                   and _is_intent_start(event.fields)), None)
+                    if intent is not None:
+                        row["intent_started_at"] = beijing_iso(_EPOCH + timedelta(milliseconds=intent.epoch_ms))
                 if window_asr_text is not None:
                     row.update(match_source="asr_window", asr_text=window_asr_text)
                 input_events = tuple(

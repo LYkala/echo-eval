@@ -248,6 +248,7 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
             "text_broadcast_start": f"## 文字指令时延（调用接口前读取 S50 时间 → {endpoint}）",
             "text_broadcast_return": f"## 文字指令时延（接口返回后读取 S50 时间 → {endpoint}）",
             "sdk_input_start": f"## 端侧操控时延（SDK 收到指令 → {endpoint}）",
+            "text_intent_start": f"## 端侧操控时延（开始意图处理 → {endpoint}）",
         }.get(lat.get("start_event"), f"## 端到端时延（播放结束后读取 S50 时间 → {endpoint}）")
         lines.extend(
             [
@@ -274,9 +275,12 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
                 f"path=`{row.get('actual_path') or '—'}` action=`{row.get('action') or '—'}`"
             )
             if lat.get("schema_version") == 2:
+                from_intent = lat.get("start_event") == "text_intent_start"
+                start_label = "开始意图处理" if from_intent else "SDK 收到指令"
+                device_start = row.get("intent_started_at" if from_intent else "device_received_at")
                 lines.append(
                     f"  - 端侧操控时延 `{row.get('device_control_ms')}` ms，"
-                    f"SDK 收到指令 `{row.get('device_received_at') or '—'}`，"
+                    f"{start_label} `{device_start or '—'}`，"
                     f"状态 `{row.get('device_control_status')}`"
                 )
             cloud = row.get("cloud")

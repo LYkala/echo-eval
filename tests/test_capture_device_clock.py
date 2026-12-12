@@ -175,7 +175,7 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     assert second["after"]["screen_brightness"]["value"] == 128
 
 
-def test_text_broadcast_uses_sdk_ingress_as_latency_start(tmp_path, monkeypatch):
+def test_text_broadcast_uses_intent_start_as_latency_start(tmp_path, monkeypatch):
     config_path = tmp_path / "device.yaml"
     config_path.write_text("adb:\n  host: test-device\nrun:\n  use_text_interface: true\n", encoding="utf-8")
     cfg = load_config(config_path)
@@ -195,13 +195,15 @@ def test_text_broadcast_uses_sdk_ingress_as_latency_start(tmp_path, monkeypatch)
     adb.read_secperf_log.return_value = "\n".join([
         "epochMs=1577836800550 trace=first stage=INPUT event=START source=ADB_TEXT requestId=adb-asr-one",
         "epochMs=1577836800600 trace=first stage=ASR event=ENTRY requestId=adb-asr-one text=滑动到播客",
+        "epochMs=1577836800625 trace=first stage=INTENT event=START textLen=5",
         "epochMs=1577836800650 trace=first stage=CONTROL event=START plan=turn_one",
         "epochMs=1577836800700 trace=first stage=ACTION event=START action=gui_scroll",
         "epochMs=1577836800755 trace=first stage=ACTION event=END action=gui_scroll",
-        "epochMs=1577836803050 trace=second stage=ASR event=ENTRY requestId=adb-asr-two text=返回",
-        "epochMs=1577836803200 trace=second stage=CONTROL event=START plan=turn_two",
-        "epochMs=1577836803525 trace=second stage=ACTION event=START action=sys_back",
-        "epochMs=1577836803550 trace=second stage=ACTION event=END action=sys_back",
+        "epochMs=1577836803100 trace=- stage=INTENT event=START textLen=2",
+        "epochMs=1577836803115 trace=- stage=INTENT event=END matched=true actions=[sys_back]",
+        "epochMs=1577836803200 trace=- stage=CONTROL event=START plan=turn_two",
+        "epochMs=1577836803525 trace=- stage=ACTION event=START action=sys_back",
+        "epochMs=1577836803550 trace=- stage=ACTION event=END action=sys_back",
     ])
 
     def read_clock():
@@ -262,19 +264,21 @@ def test_text_broadcast_uses_sdk_ingress_as_latency_start(tmp_path, monkeypatch)
     assert "asr_tail" not in summary
     adb.read_voice_timing_log.assert_not_called()
     assert summary["schema_version"] == 2 and summary["input_mode"] == "text"
-    assert summary["start_event"] == "sdk_input_start"
+    assert summary["start_event"] == "text_intent_start"
     assert summary["end_event"] == "action_end"
     assert summary["mode"] == "secperf"
-    assert [row["latency_sec"] for row in summary["utterances"]] == [0.205, 0.5]
-    assert [row["device_control_ms"] for row in summary["utterances"]] == [205, 500]
-    assert [row["device_received_event"] for row in summary["utterances"]] == ["INPUT START", "ASR ENTRY"]
+    assert [row["latency_sec"] for row in summary["utterances"]] == [0.13, 0.45]
+    assert [row["device_control_ms"] for row in summary["utterances"]] == [130, 450]
+    assert [row["device_received_event"] for row in summary["utterances"]] == ["INPUT START", None]
+    assert summary["utterances"][1]["match_source"] == "intent_window"
     assert all("end_to_end_control_ms" not in row for row in summary["utterances"])
-    assert summary["utterances"][0]["start_at"] == "2020-01-01T08:00:00.550000+08:00"
+    assert summary["utterances"][0]["start_at"] == "2020-01-01T08:00:00.625000+08:00"
+    assert summary["utterances"][1]["start_at"] == "2020-01-01T08:00:03.100000+08:00"
     assert [row["actual_path"] for row in summary["utterances"]] == ["fast", "fast"]
     assert summary["utterances"][0]["action_started_at"] == "2020-01-01T08:00:00.700000+08:00"
     assert summary["utterances"][0]["action_ended_at"] == "2020-01-01T08:00:00.755000+08:00"
     report = (capture.run_dir / "report.md").read_text(encoding="utf-8")
-    assert "SDK 收到指令 → 目标动作接口返回" in report
+    assert "开始意图处理 → 目标动作接口返回" in report
     assert "end=`2020-01-01T08:00:00.755000+08:00`" in report
     adb.read_secperf_log.assert_called_once()
     assert not (capture.run_dir / "asr_summary.json").exists()
