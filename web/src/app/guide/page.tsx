@@ -168,7 +168,7 @@ export default function GuidePage() {
               <dl className="divide-y rounded-xl border bg-secondary/25 [&>div]:grid [&>div]:gap-1 [&>div]:px-3 [&>div]:py-3 sm:[&>div]:grid-cols-[6.75rem_minmax(0,1fr)]">
                 <div><dt className="font-semibold text-primary">GUI 成功率</dt><dd>任务列表显示整体用例成功率、整体语料成功率，以及按用例分类统计的快、中、慢路径语料成功率。评判音量、亮度或静音时先看截图，证据不足时参考相应轮次的 ADB 前后读数。</dd></div>
                 <div><dt className="font-semibold text-primary">ASR 准确率</dt><dd>在语音模式下，将 S50 显示的识别结果与正式语料对比。</dd></div>
-                <div><dt className="font-semibold text-primary">时延</dt><dd>秒控语音记录 ASR 尾字、端侧操控和端到端操控时延。ADB 文字记录从 SDK 收到指令到目标 API 返回的端侧操控时延。看板按实测快、中、慢路径汇总操控时延。</dd></div>
+                <div><dt className="font-semibold text-primary">时延</dt><dd>秒控语音记录 ASR 尾字、端侧操控和端到端操控时延。ADB 文字记录从开始意图处理（SecPerf INTENT START）到目标 API 返回的端侧操控时延。看板按实测快、中、慢路径汇总操控时延。</dd></div>
                 <div><dt className="font-semibold text-primary">MOS</dt><dd>评估设备回复音质。音频可从 scrcpy 录屏或电脑麦克风获得；无有效回复时可显示 N/A。</dd></div>
               </dl>
               <ul className="list-disc space-y-1.5 pl-4 text-muted-foreground">

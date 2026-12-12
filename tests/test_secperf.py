@@ -98,6 +98,20 @@ def test_control_v2_keeps_end_to_end_when_compact_log_lacks_ingress():
     assert row["end_to_end_control_ms"] == 18
 
 
+def test_text_control_v2_leaves_latency_empty_without_matching_intent_start():
+    raw = "\n".join([
+        entry(150, "current", "返回"),
+        event(165, "other", "INTENT", "START", "textLen=2"),
+        *operation(200, "current", "turn_back", "sys_back"),
+    ])
+    [row] = summarize_secperf(raw, [text_step(1, "返回", 100, 175)], text_mode=True,
+                              enabled=True, window_sec=8, control_metrics=True)["utterances"]
+    assert row["device_received_event"] == "ASR ENTRY"
+    assert row["device_control_status"] == "no_intent_start"
+    assert row["start_at"] is row["device_control_ms"] is None
+    assert row["action_ended_at"] is not None
+
+
 def test_same_utterance_uses_its_own_trace_and_ignores_preparation_screenshot():
     raw = "\n".join([
         entry(20, "old", "点击播放"),
