@@ -49,6 +49,55 @@ def voice_step(index, text, before, after):
     }
 
 
+@pytest.mark.parametrize(("route", "expected"), [
+    ("GUI_TEXT", "medium"), ("GUI_VISION", "slow"), (None, None),
+])
+def test_control_v2_measures_both_voice_intervals_by_target_route(route, expected):
+    raw = "\n".join([
+        event(210, "wake", "ASR", "START", "source=VOICE"),
+        event(445, "actual", "INPUT", "START", "source=VOICE requestId=voice-2"),
+        entry(455, "actual", "返回桌面", request_id="voice-2"),
+        *operation(460, "actual", "preparation", "gui_screenshot"),
+        *operation(672, "actual", "cloud_2" + (f" route={route}" if route else ""), "gui_click_by_point"),
+    ])
+    summary = summarize_secperf(raw, [voice_step(1, "点击播放", 100, 300)], text_mode=False,
+                                enabled=True, window_sec=8, control_metrics=True)
+    [row] = summary["utterances"]
+    assert (summary["schema_version"], summary["input_mode"]) == (2, "voice")
+    assert (row["device_received_event"], row["device_request_id"]) == ("INPUT START", "voice-2")
+    assert row["match_source"] == "asr_window"
+    assert row["actual_path"] == expected
+    assert row["action"] == "gui_click_by_point"
+    assert row["device_control_ms"] == 235
+    assert row["end_to_end_control_ms"] == 380
+
+
+def test_control_v2_uses_route_for_associated_cloud_session_only():
+    raw = "\n".join([
+        entry(150, "one", "点击按钮", request_id="voice-1"),
+        event(330, "one", "CLOUD", "TX_WRITTEN", "clientSessionId=s1 messageType=TaskAssignment fileUUID=-"),
+        event(340, "other", "CLOUD", "RX_RECEIVED", "clientSessionId=s2 messageType=UserOutput actualPath=slow"),
+        event(350, "one", "CLOUD", "RX_RECEIVED", "clientSessionId=s1 messageType=UserOutput actualPath=medium"),
+        *operation(400, "one", "cloud_1", "gui_click_by_point"),
+    ])
+    [row] = summarize_secperf(raw, [voice_step(1, "点击按钮", 100, 300)], text_mode=False,
+                              enabled=True, window_sec=8, control_metrics=True)["utterances"]
+    assert row["actual_path"] == "medium"
+
+
+def test_control_v2_keeps_end_to_end_when_compact_log_lacks_ingress():
+    raw = "\n".join([
+        event(200, "-", "INTENT", "START", "textLen=2"),
+        event(215, "-", "INTENT", "END", "matched=true actions=[sys_back]"),
+        *operation(310, "-", "turn_back", "sys_back"),
+    ])
+    [row] = summarize_secperf(raw, [voice_step(1, "返回", 100, 300)], text_mode=False,
+                              enabled=True, window_sec=8, control_metrics=True)["utterances"]
+    assert row["device_control_status"] == "no_ingress"
+    assert row["device_received_at"] is row["device_control_ms"] is None
+    assert row["end_to_end_control_ms"] == 18
+
+
 def test_same_utterance_uses_its_own_trace_and_ignores_preparation_screenshot():
     raw = "\n".join([
         entry(20, "old", "点击播放"),

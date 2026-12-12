@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type PointerEvent } from "react";
 import { ArrowUpRight, Pencil, RefreshCw } from "lucide-react";
 import { formatBeijingTime } from "@/lib/beijing-time";
-import { DASHBOARD_NOTE_MAX_LENGTH, type DashboardKind, type DashboardMetric, type DashboardResult, type DashboardRun } from "@/lib/evaluation-dashboard-types";
+import { controlLatencyKeys, DASHBOARD_NOTE_MAX_LENGTH, type DashboardKind, type DashboardMetric, type DashboardResult, type DashboardRun } from "@/lib/evaluation-dashboard-types";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 
@@ -15,7 +15,17 @@ type TrendConfig = {
   unit: "%" | "秒" | "ms" | "分";
   ticks?: number[];
   series: Series[];
+  optional?: boolean;
+  includeTitleInColumns?: boolean;
 };
+
+function controlTrend(title: string, description: string, keys: Record<"fast" | "medium" | "slow", DashboardMetric>): TrendConfig {
+  return { title, description, unit: "ms", includeTitleInColumns: true, series: [
+    { key: keys.fast, label: "快路径", color: "#059669" },
+    { key: keys.medium, label: "中路径", color: "#a16207" },
+    { key: keys.slow, label: "慢路径", color: "#d2661d" },
+  ] };
+}
 
 const charts: Record<DashboardKind, TrendConfig[]> = {
   "sec-control": [
@@ -23,7 +33,13 @@ const charts: Record<DashboardKind, TrendConfig[]> = {
       { key: "fastSuccess", label: "快路径", color: "#059669" },
       { key: "slowSuccess", label: "慢路径", color: "#d2661d" },
     ] },
-    { title: "实测平均时延", description: "按 S50 实测路径统计", unit: "秒", series: [
+    { title: "平均 ASR 尾字时延", description: "秒控语音 · 按有效语料逐句求平均", unit: "ms", series: [
+      { key: "asrTail", label: "平均 ASR 尾字时延", color: "#0369a1" },
+    ] },
+    controlTrend("端侧操控时延（语音）", "SDK 收到语音指令 → 目标 API 返回", controlLatencyKeys.deviceVoice),
+    controlTrend("端侧操控时延（ADB 文字）", "SDK 收到文字指令 → 目标 API 返回", controlLatencyKeys.deviceText),
+    controlTrend("端到端操控时延（语音）", "播放结束后设备取时 → 目标 API 返回", controlLatencyKeys.endToEnd),
+    { title: "历史实测平均时延", description: "按当时的时延口径展示", unit: "秒", optional: true, series: [
       { key: "fastLatency", label: "快路径", color: "#059669" },
       { key: "slowLatency", label: "慢路径", color: "#d2661d" },
     ] },
@@ -350,9 +366,9 @@ function Trend({ runs, config, activeIndex, onSelect, onNoteSave, loading }: {
 }
 
 function HistoryTable({ runs, configs }: { runs: DashboardRun[]; configs: TrendConfig[] }) {
-  const columns = configs.flatMap(({ title, series, unit }) => series.map((item) => ({
-    ...item, unit, heading: series.length > 1 && unit !== "ms" && title !== "平均语音质量"
-      ? item.label + " " + title : item.label,
+  const columns = configs.flatMap(({ title, series, unit, includeTitleInColumns }) => series.map((item) => ({
+    ...item, unit, heading: includeTitleInColumns || (series.length > 1 && unit !== "ms" && title !== "平均语音质量")
+      ? title + " · " + item.label : item.label,
   })));
   const showAttempt = runs.some((run) => run.attempt !== undefined);
   return (
@@ -423,6 +439,8 @@ export function EvaluationDashboard() {
   }, [response, count]);
   const selected = runs.findIndex((run) => run.id === activeId);
   const activeIndex = selected < 0 ? runs.length - 1 : selected;
+  const configs = charts[kind].filter((config) => !config.optional || runs.some((run) =>
+    config.series.some(({ key }) => run.metrics[key] !== undefined)));
 
   function updateNote(id: string, note: string) {
     setResponse((value) => value && { ...value, runs: value.runs.map((run) => run.id === id ? { ...run, note } : run) });
@@ -464,12 +482,12 @@ export function EvaluationDashboard() {
       {runs.length ? (
         <>
           <div className="grid gap-4 xl:grid-cols-2">
-            {charts[kind].map((config) => (
+            {configs.map((config) => (
               <Trend key={config.title} runs={runs} config={config} activeIndex={activeIndex}
                 onSelect={(index) => setActiveId(runs[index].id)} loading={loading} onNoteSave={updateNote} />
             ))}
           </div>
-          <HistoryTable runs={runs} configs={charts[kind]} />
+          <HistoryTable runs={runs} configs={configs} />
         </>
       ) : (
         <Card className="grid min-h-52 place-items-center px-6 py-10 text-center text-sm text-muted-foreground">

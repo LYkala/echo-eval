@@ -28,11 +28,11 @@ export function CasePathLabels({ pathLabels }: { pathLabels?: string[] }) {
   );
 }
 
-export function CaseActualPaths({ paths }: { paths: Array<"fast" | "slow"> }) {
+export function CaseActualPaths({ paths }: { paths: Array<"fast" | "medium" | "slow"> }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5 text-xs" aria-label="实际执行类型">
       {paths.length ? paths.map((path) => {
-        const label = path === "fast" ? "快路径" : "慢路径";
+        const label = { fast: "快路径", medium: "中路径", slow: "慢路径" }[path];
         return <CasePathBadge key={path} label={label} />;
       }) : <span className="text-muted-foreground">未确认</span>}
     </span>

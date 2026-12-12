@@ -164,7 +164,7 @@ def _step_latency(step: dict, fallback: dict, recording_start: datetime | None) 
             _timestamp(_datetime(result.get("start_at")), 0, exact=True),
             _timestamp(_datetime(result.get(end_key)), 0, exact=True),
             _number(result.get("latency_sec")),
-            {"fast": "快路径", "slow": "慢路径"}.get(result.get("actual_path")),
+            {"fast": "快路径", "medium": "中路径", "slow": "慢路径"}.get(result.get("actual_path")),
         )
     if latency.get("status") != "measured" and fallback.get("status") == "measured":
         latency = {**latency, **fallback}

@@ -21,11 +21,18 @@ type LatencyUtterance = {
   status?: string;
   latency_sec?: number | null;
   action_frame?: string;
-  actual_path?: "fast" | "slow" | null;
+  actual_path?: "fast" | "medium" | "slow" | null;
   start_at?: string;
   end_event?: string;
   action_started_at?: string | null;
   action_ended_at?: string | null;
+  playback_ended_at?: string | null;
+  device_received_at?: string | null;
+  device_received_event?: string | null;
+  device_control_ms?: number | null;
+  device_control_status?: string;
+  end_to_end_control_ms?: number | null;
+  end_to_end_control_status?: string;
   match_source?: string;
   asr_text?: string;
   error?: string;
@@ -48,7 +55,20 @@ type AsrSummary = {
   utterances?: AsrUtterance[];
 };
 
+type AsrTailUtterance = {
+  index: number;
+  text: string;
+  asr_text: string | null;
+  start_at: string | null;
+  end_at: string | null;
+  latency_ms: number | null;
+  text_differs?: boolean;
+  status: "measured" | "final_before_start" | "no_final" | "ambiguous" | "invalid_clock" | "log_unavailable";
+};
+
 type LatencySummary = {
+  schema_version?: number;
+  input_mode?: "text" | "voice";
   enabled?: boolean;
   mode?: string;
   start_event?: string;
@@ -58,12 +78,15 @@ type LatencySummary = {
   no_action?: number;
   mean_sec?: number | null;
   utterances?: LatencyUtterance[];
+  asr_tail?: { utterances: AsrTailUtterance[] };
 };
 
 const latencyStatuses: Record<string, string> = {
   action_before_start: "动作早于起点",
   no_action_end: "未匹配到目标动作结束日志",
   no_trace: "未匹配到语料日志",
+  no_ingress: "缺少 SDK 收指令日志",
+  no_action: "未见目标动作",
   ambiguous_trace: "匹配到多条日志",
   log_unavailable: "日志读取失败",
   invalid_clock: "设备时间无效",
@@ -76,6 +99,105 @@ function displayLatencyTime(iso?: string | null) {
     <time dateTime={iso} title={`${formatBeijingTime(iso, { milliseconds: true, preserveFraction: true })}（北京时间）`}>
       {formatBeijingTime(iso, { date: false, milliseconds: true })}
     </time>
+  );
+}
+
+const asrTailStatuses: Record<AsrTailUtterance["status"], string> = {
+  measured: "",
+  final_before_start: "终稿早于取时",
+  no_final: "缺少可用 ASR 终稿",
+  ambiguous: "ASR 终稿归属不明确",
+  invalid_clock: "设备时间无效",
+  log_unavailable: "ASR 日志读取失败",
+};
+
+function AsrTailPanel({ utterances }: { utterances: AsrTailUtterance[] }) {
+  return (
+    <section className="min-w-0 space-y-3 rounded-xl border bg-card p-4 shadow-sm sm:p-5">
+      <h2 className="flex items-center gap-2 text-base font-semibold">
+        <Timer className="size-4 text-primary" aria-hidden="true" />ASR 尾字时延
+      </h2>
+      <p className="text-xs text-muted-foreground">播放结束后读取 S50 时间，终点为本轮 ASR 终稿的设备时间。</p>
+      <ul className="divide-y rounded-lg border">
+        {utterances.map((row) => (
+          <li key={row.index} className="space-y-1.5 px-3 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="min-w-0 break-words text-sm font-medium">第 {row.index} 句 · {row.text}</p>
+              <span className="shrink-0 text-sm font-semibold tabular-nums">
+                {row.latency_ms == null ? "—" : row.latency_ms + " ms"}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-baseline gap-2">
+              <p className="min-w-0 whitespace-pre-wrap break-words text-sm">实际 ASR 转写 · {row.asr_text || "—"}</p>
+              {row.text_differs && <Badge variant="secondary">转写与语料不同</Badge>}
+            </div>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+              <span>起点 {displayLatencyTime(row.start_at)}</span>
+              <span>终点 {displayLatencyTime(row.end_at)}</span>
+              {asrTailStatuses[row.status] && <span>{asrTailStatuses[row.status]}</span>}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function LatencyValue({ label, value, status }: { label: string; value?: number | null; status?: string }) {
+  return (
+    <div className="rounded-lg bg-muted/50 px-3 py-2">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="font-semibold tabular-nums">{value == null ? "—" : `${value} ms`}</dd>
+      {status && <dd className="text-xs text-muted-foreground">{status}</dd>}
+    </div>
+  );
+}
+
+function SecControlLatencyPanel({ latency }: { latency: LatencySummary }) {
+  const voice = latency.input_mode === "voice";
+  const tailRows = new Map(latency.asr_tail?.utterances?.map((row) => [row.index, row]));
+  return (
+    <section className="min-w-0 space-y-3 rounded-xl border bg-card p-4 shadow-sm sm:p-5">
+      <h2 className="flex items-center gap-2 text-base font-semibold">
+        <Timer className="size-4 text-primary" aria-hidden="true" />秒控时延
+      </h2>
+      <ul className="divide-y rounded-lg border">
+        {(latency.utterances ?? []).map((row, index) => {
+          const step = row.index ?? index + 1;
+          const tail = tailRows.get(step);
+          return (
+            <li key={step} className="space-y-2 px-3 py-3 text-sm [overflow-wrap:anywhere]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">第 {step} 句 · {row.text}</span>
+                <CaseActualPaths paths={row.actual_path ? [row.actual_path] : []} />
+                {row.match_source === "asr_window" && <Badge variant="secondary">按时间窗口关联</Badge>}
+              </div>
+              {voice && <div className="flex flex-wrap items-center gap-2">
+                <span className="whitespace-pre-wrap">实际 ASR 转写 · {tail?.asr_text || "—"}</span>
+                {tail?.text_differs && <Badge variant="secondary">转写与语料不同</Badge>}
+                {!tail?.asr_text && row.asr_text && <span className="text-xs text-muted-foreground">指令入口文本 · {row.asr_text}</span>}
+              </div>}
+              <dl className={`grid gap-2 ${voice ? "sm:grid-cols-3" : "sm:grid-cols-1"}`}>
+                {voice && <LatencyValue label="ASR 尾字时延" value={tail?.latency_ms}
+                  status={tail ? asrTailStatuses[tail.status] : undefined} />}
+                <LatencyValue label="端侧操控时延" value={row.device_control_ms}
+                  status={latencyStatuses[row.device_control_status ?? ""]} />
+                {voice && <LatencyValue label="端到端操控时延" value={row.end_to_end_control_ms}
+                  status={latencyStatuses[row.end_to_end_control_status ?? ""]} />}
+              </dl>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground" aria-label="取点（北京时间）">
+                {voice && <><span>播放结束取时 {displayLatencyTime(row.playback_ended_at)}</span>
+                  <span>ASR 终稿 {displayLatencyTime(tail?.end_at)}</span></>}
+                <span title={row.device_received_event ?? undefined}>SDK 收到指令 {displayLatencyTime(row.device_received_at)}</span>
+                <span>目标 API 返回 {displayLatencyTime(row.action_ended_at)}</span>
+              </div>
+              {row.error && <p className="text-xs text-muted-foreground">{formatBeijingLog(row.error)}</p>}
+              {row.cloud && <SecPerfCloudStatus evidence={row.cloud} />}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 
@@ -131,7 +253,9 @@ export function CaseMetricsPanels({
     : fromSecperf && startsAfterPlayback ? `播放结束后读取 S50 时间 → ${latencyTarget}`
     : fromSecperf ? "S50 SecPerf · 北京时间" : "说完 → 画面首变（忽略底部文字）";
   const showMos = mos && (mos.enabled !== false || (mos.total ?? 0) > 0);
-  if (!showAsr && !showLat && !showMos) {
+  const combinedLatency = latency?.schema_version === 2;
+  const asrTail = startsAfterPlayback && !combinedLatency ? latency?.asr_tail?.utterances : undefined;
+  if (!showAsr && !showLat && !showMos && !asrTail?.length) {
     return (
       <p className="rounded-xl border bg-card px-5 py-4 text-sm text-muted-foreground">
         暂无 ASR / 时延 / MOS 数据（可能未启用或用例尚未写完指标文件）。
@@ -141,6 +265,8 @@ export function CaseMetricsPanels({
 
   return (
     <div className="min-w-0 space-y-5">
+      {asrTail?.length ? <AsrTailPanel utterances={asrTail} /> : null}
+      {showLat && combinedLatency && <SecControlLatencyPanel latency={latency} />}
       {showAsr ? (
         <section className="min-w-0 space-y-3 rounded-xl border bg-card p-4 shadow-sm sm:p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -194,7 +320,7 @@ export function CaseMetricsPanels({
         </section>
       ) : null}
 
-      {showLat ? (
+      {showLat && !combinedLatency ? (
         <section className="min-w-0 space-y-3 rounded-xl border bg-card p-4 shadow-sm sm:p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="flex items-center gap-2 text-base font-semibold">
@@ -323,7 +449,7 @@ export function MetricsChips({
     asr_total?: number;
     latency_mean_sec?: number | null;
     latency_no_action?: number;
-    actual_paths?: Array<"fast" | "slow">;
+    actual_paths?: Array<"fast" | "medium" | "slow">;
     mos_mean?: number | null;
     mos_na?: number;
   } | null;

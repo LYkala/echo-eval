@@ -23,6 +23,16 @@ _UPLOAD_EVENTS = {
     "SCREENSHOT_UPLOAD_NOT_STARTED": "not_started",
 }
 _BUSINESS_REPLIES = {"UserOutput", "TaskStatusReport"}
+_PATHS = {
+    "fast": "fast", "local_system": "fast",
+    "medium": "medium", "gui_text": "medium",
+    "slow": "slow", "gui_vision": "slow",
+}
+
+
+def control_paths(fields: dict[str, str]) -> set[str]:
+    return {path for field in ("actualPath", "actual_path", "controlPath", "executionPath", "route", "path")
+            if (path := _PATHS.get(fields.get(field, "").casefold()))}
 
 
 def _time(ms: int) -> str:
@@ -248,6 +258,9 @@ def summarize_cloud(
     plan, match = _cloud_execution(events, plans, session, request_index, traced)
     if plan:
         evidence.update(execution_plan=plan, execution_match=match)
+        paths = set().union(*(control_paths(entry.fields) for entry in related))
+        if len(paths) == 1:
+            evidence["actual_path"] = next(iter(paths))
         related.extend(_plan_logs(events, plan))
         for i in plans[plan]:
             entry = events[i]

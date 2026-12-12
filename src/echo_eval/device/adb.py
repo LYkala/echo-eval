@@ -197,6 +197,15 @@ class AdbClient:
                 raise AdbError(f"读取 SecPerf 失败：{app_error}\n备用日志路径：{system_error}") from system_error
         return result.stdout.decode("utf-8-sig", errors="replace")
 
+    def read_voice_timing_log(self) -> str:
+        result = self.run(
+            ["-s", self.serial, "logcat", "-d", "-t", "2048", "-v", "threadtime", "-s",
+             "AISF_VOICE_TIMING:V", "AISF_VOICE_TIMEING:V"],
+            timeout=5,
+            text=False,
+        )
+        return result.stdout.decode("utf-8", errors="replace")
+
     def device_system_time(self) -> datetime:
         """Read the device wall clock as a UTC datetime with subsecond precision."""
         proc = self.shell("date +%s.%N", timeout=5)

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { parseBeijingTimestamp } from "@/lib/beijing-time";
 import { readDialogueDashboardMetrics, voiceAttempt } from "@/lib/cloud-voice-reports";
-import type { DashboardMetrics, DashboardResult, DashboardRun } from "@/lib/evaluation-dashboard-types";
+import { controlLatencyKeys, type DashboardMetrics, type DashboardResult, type DashboardRun } from "@/lib/evaluation-dashboard-types";
 import { readJobPathLatency } from "@/lib/job-path-latency";
 import { readJobsPathSuccess } from "@/lib/job-path-success";
 import { listJobsForMetrics, readJobDashboardNote } from "@/lib/jobs";
@@ -53,10 +53,21 @@ export async function GET(request: Request) {
             value: success.passed / success.count * 100, samples: `${success.passed}/${success.count} 句`,
           };
         }
-        const { count, meanMs } = latency[path];
+        const { count, meanMs } = latency.legacyPaths[path];
         if (count > 0 && meanMs !== null && Number.isFinite(meanMs)) {
           metrics[path === "fast" ? "fastLatency" : "slowLatency"] = { value: meanMs / 1000, samples: `${count} 句` };
         }
+      }
+      for (const series of ["deviceVoice", "deviceText", "endToEnd"] as const) {
+        for (const path of ["fast", "medium", "slow"] as const) {
+          const { count, meanMs } = latency.control[series][path];
+          if (count > 0 && meanMs !== null && Number.isFinite(meanMs)) {
+            metrics[controlLatencyKeys[series][path]] = { value: meanMs, samples: `${count} 句` };
+          }
+        }
+      }
+      if (latency.asrTail.meanMs !== null) {
+        metrics.asrTail = { value: latency.asrTail.meanMs, samples: "" };
       }
       runs.push({ ...common(entry), metrics });
     }

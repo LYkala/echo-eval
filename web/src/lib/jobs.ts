@@ -41,7 +41,7 @@ export type CaseMetricsBrief = {
   latency_measured?: number;
   latency_no_action?: number;
   latency_total?: number;
-  actual_paths?: Array<"fast" | "slow">;
+  actual_paths?: Array<"fast" | "medium" | "slow">;
   mos_mean?: number | null;
   mos_scored?: number;
   mos_na?: number;
@@ -368,9 +368,9 @@ export function loadCaseMetricsBrief(runDir: string): CaseMetricsBrief | undefin
     brief.latency_measured = Number(latSrc.measured ?? 0);
     brief.latency_no_action = Number(latSrc.no_action ?? 0);
     if (latSrc.mode === "secperf" && Array.isArray(latSrc.utterances)) {
-      const paths = new Set<"fast" | "slow">();
+      const paths = new Set<"fast" | "medium" | "slow">();
       for (const row of latSrc.utterances) {
-        if (row?.actual_path === "fast" || row?.actual_path === "slow") paths.add(row.actual_path);
+        if (row?.actual_path === "fast" || row?.actual_path === "medium" || row?.actual_path === "slow") paths.add(row.actual_path);
       }
       brief.actual_paths = [...paths];
     }
