@@ -42,6 +42,7 @@ READY_PROMPT = """[S50_COVERAGE_READY]
 如果附有两张图，第一张为预期恢复的画面，第二张为当前画面。只有恢复了相同页面、页签和列表位置才返回 ready=true。忽略时钟和轮播变化。
 如果同时给出 candidate，还须确认该候选仍在画面中，且简单语料仍指向相同的按钮或区域。
 candidate.action 为 search 时，确认搜索入口或输入框仍可用即可，搜索词无需已显示。播放器直达语料需要对应的播放器仍在当前页面。
+如果 goal 要求点击艺术字，且 candidate.goalRole=target、candidate.action=click，还要确认当前画面中该艺术字没有同字样的普通文字。
 返回一个 JSON 对象 {"ready":true 或 false,"reason":"可从截图核对的理由"}。
 """
 
@@ -80,6 +81,20 @@ viewChange 用 same 表示原待测控件仍可复用，包括轮播、时钟或
 
 """ + PLAYER_VERIFY_GUIDE
 
+GOAL_DISCOVERY = """
+当前是有目标的探索。用 goal 和 goalHistory 判断还需实现什么。只列能完成当前目标或能有效找到目标的可见操作，候选排序以任务目标为准。
+在每个候选里声明 goalRole。target 表示执行该动作可直接推进目标。explore 表示寻找目标所需的切换模块、滑动或唤出控件。
+先列可推进目标的动作，再按最可能找到目标的顺序列探索动作。目标当前不可见时，选择可能有目标的可见模块或实际可上下滑动的区域。避免重复已尝试的操作。
+如果目标是找艺术字并点击，比较当前截图上的实际文字内容。艺术字候选必须标注 plainTextDuplicate。相同字样同时以普通文字出现时填 true，并跳过这个点击。其他普通文字与它字样不同时填 false。
+只点击内容有区别、能定位的艺术字。若文字本身难以定位，用简洁的图片特征或方位指向目标。找不到符合条件的目标时，继续寻找。
+只有需要先唤出视频控件才能推进目标时，才给 player 补充 revealForGoal=true。
+"""
+
+GOAL_VERIFY = """
+结合 goal、goalHistory、当前动作和两张截图，额外返回布尔值 goalReached。只有截图证据支持用户要求的完整目标已完成时才为 true。
+对于需要点击目标的任务，只找到目标、切换模块、滑动或唤出控件不算完成。若目标要求点击艺术字，须确认操作的是符合任务要求的艺术字。操作前的截图有同字样普通文字时，该点击没有达成目标。
+"""
+
 _DANGEROUS = re.compile(
     r"确认支付|立即支付|提交订单|确认购买|确认删除|删除全部|全部删除|清空|恢复出厂|"
     r"发送短信|发送消息|拨打电话|关机|重启设备|关闭(?:Wi[- ]?Fi|无线网络)|开启飞行模式",
@@ -110,6 +125,8 @@ class Verification:
     outcome: str
     view_change: str
     next_candidate_id: str | None
+    goal_reached: bool = False
+    reason: str = ""
 
 
 @dataclass
@@ -148,6 +165,10 @@ def _ready(ask: Ask, context: dict[str, Any], images: list[Path]) -> tuple[bool,
 
 
 def _candidate_priority(candidate: Candidate) -> tuple[int, int]:
+    if candidate.goalRole == "target":
+        return -3, 0
+    if candidate.goalRole == "explore":
+        return -2, 0
     if candidate.action == "reveal":
         return -1, 0
     if candidate.action == "scroll":
@@ -182,7 +203,7 @@ def _screen_center_click(snapshot: Path) -> str | None:
     return f"点击坐标{x}，{y}"
 
 
-def _video_control_reveal(snapshot: Path) -> Candidate | None:
+def _video_control_reveal(snapshot: Path, *, guided: bool = False) -> Candidate | None:
     utterance = _screen_center_click(snapshot)
     if utterance is None:
         return None
@@ -190,13 +211,19 @@ def _video_control_reveal(snapshot: Path) -> Candidate | None:
         "视频画面", "reveal", utterance,
         "同一视频画面显示播放控制条、进度条或相关控件。",
         anchor="显示视频播放控件",
+        goalRole="explore" if guided else "",
     )
 
 
-def _parse_candidate(item: Any, scope: str, player_kind: Any) -> Candidate | None:
+def _parse_candidate(item: Any, scope: str, player_kind: Any, *, guided: bool = False) -> Candidate | None:
     if not isinstance(item, dict) or item.get("action") not in ("click", "scroll", "media", "search"):
         raise CoverageError("视觉模型返回的操作类型无效。")
     action = item["action"]
+    goal_role = item.get("goalRole", "") if guided else ""
+    if guided and goal_role not in ("target", "explore"):
+        raise CoverageError("视觉模型未说明候选操作与任务目标的关系。")
+    if guided and item.get("plainTextDuplicate") is True:
+        return None
     direction = target_kind = label = search_query = ""
     sdk = item.get("sdkUtterance")
     sdk = spoken_utterance(sdk.strip().strip("，。")).strip(" ，。") if isinstance(sdk, str) else ""
@@ -255,11 +282,13 @@ def _parse_candidate(item: Any, scope: str, player_kind: Any) -> Candidate | Non
         targetKind=target_kind, anchor=anchor, label=label,
         opensVideo=action == "click" and scope in ("芒果TV", "网易云音乐") and item.get("opensVideo") is True,
         searchQuery=search_query,
+        goalRole=goal_role,
     )
 
 
 def _candidates(
     response: dict[str, Any], scope: str, snapshot: Path | None = None, warnings: list[str] | None = None,
+    *, guided: bool = False,
 ) -> tuple[str, str, list[Candidate]]:
     page = _text(response.get("page"), "页面名", 120)
     view = _text(response.get("view"), "视口描述", 160)
@@ -273,12 +302,13 @@ def _candidates(
     if (
         snapshot is not None and player_kind == "video"
         and player.get("controlsVisible") is False and player.get("tapCenterSafe") is True
+        and (not guided or player.get("revealForGoal") is True)
     ):
-        if reveal := _video_control_reveal(snapshot):
+        if reveal := _video_control_reveal(snapshot, guided=guided):
             candidates.append(reveal)
     for index, item in enumerate(items, 1):
         try:
-            candidate = _parse_candidate(item, scope, player_kind)
+            candidate = _parse_candidate(item, scope, player_kind, guided=guided)
         except CoverageError as exc:
             if warnings is None:
                 raise
@@ -302,6 +332,9 @@ def run_coverage(
     emit: Emit,
     in_scope: Callable[[], bool],
     follow_subpages: bool = False,
+    goal: str = "",
+    text_mode: bool = True,
+    prepare_utterance: Callable[[str], None] | None = None,
     device_time: Callable[[], datetime] | None = None,
     read_secperf_log: Callable[[], str] | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -318,6 +351,10 @@ def run_coverage(
     stale_views = 0
     stop_file = run_dir / "stop.requested"
     parents: list[tuple[Path, ActionView]] = []
+    goal_history: list[dict[str, Any]] = []
+    goal_context = {"goal": goal, "goalHistory": goal_history} if goal else {}
+    discover_prompt = DISCOVER_PROMPT + GOAL_DISCOVERY if goal else DISCOVER_PROMPT
+    verify_prompt = VERIFY_PROMPT + GOAL_VERIFY if goal else VERIFY_PROMPT
 
     def event(kind: str, **fields: Any) -> None:
         emit({"type": kind, "at": beijing_iso(timespec="milliseconds"), **fields})
@@ -348,6 +385,10 @@ def run_coverage(
         tried_image: Path | None = None
         reason = f"未进入{scope_name}。"
         event("entry", utterance=utterance, phase=phase)
+        if prepare_utterance is not None:
+            prepare_utterance(utterance)
+        if stop_file.is_file():
+            return None
         send_text(utterance)
         for attempt, delay in enumerate(ENTRY_DELAYS, 1):
             sleep(delay)
@@ -394,8 +435,13 @@ def run_coverage(
 
     def options(view: ActionView) -> tuple[list[QueuedAction], int]:
         pending = actions.pending(view)
+        if goal:
+            return sorted(pending, key=priority), 0
         eligible = actions.eligible(view, prefer_clicks=view.page_id in clicked_after_scroll)
         return eligible, len(pending) - len(eligible)
+
+    def priority(item: QueuedAction) -> tuple[int, int]:
+        return _candidate_priority(item.candidate) if goal else item.priority
 
     def describe(candidate: QueuedAction) -> dict[str, str]:
         return {
@@ -406,7 +452,7 @@ def run_coverage(
     def first_tier(eligible: list[QueuedAction]) -> list[QueuedAction]:
         if not eligible:
             return []
-        return [action for action in eligible if action.priority == eligible[0].priority]
+        return [action for action in eligible if priority(action) == priority(eligible[0])]
 
     def image_key(image: Path) -> bytes:
         return hashlib.sha256(image.read_bytes()).digest()
@@ -434,17 +480,21 @@ def run_coverage(
             if end < start:
                 raise ValueError("S50 设备时间回拨，无法定位本句日志。")
             raw = read_secperf_log()
+            before_key, after_key = (
+                ("broadcast_started_at", "broadcast_returned_at") if text_mode
+                else ("play_started_at", "play_ended_at")
+            )
             inputs = [{
                 "index": step, "text": utterance,
-                "broadcast_started_at": beijing_iso(start),
-                "broadcast_returned_at": beijing_iso(end),
+                before_key: beijing_iso(start),
+                after_key: beijing_iso(end),
             }]
             if video_tap_start is not None and video_tap_start >= end:
                 # Bound matching of this input while keeping late replies on its trace.
-                inputs.append({"index": step + 1, "text": "", "broadcast_started_at": beijing_iso(video_tap_start)})
+                inputs.append({"index": step + 1, "text": "", before_key: beijing_iso(video_tap_start)})
             summary = summarize_secperf(
                 raw, inputs,
-                text_mode=True, enabled=False, window_sec=time.monotonic() - end_observed,
+                text_mode=text_mode, enabled=False, window_sec=time.monotonic() - end_observed,
             )
             cloud = summary["utterances"][0].get("cloud")
         except Exception as exc:
@@ -461,11 +511,13 @@ def run_coverage(
         outcome = "inconclusive"
         view_change = "same"
         next_candidate_id = None
+        goal_reached = False
         last_valid_image = before
         last_reason = "当前语料暂无可用的模型判定。"
         context = {
             "scope": scope_name, "step": step, **asdict(candidate),
             "pendingCandidates": [describe(item) for item in pending_candidates[:20]],
+            **goal_context,
         }
         for attempt, delay in enumerate(VERIFICATION_DELAYS, 1):
             sleep(delay)
@@ -480,6 +532,8 @@ def run_coverage(
                     utterance = _screen_center_click(before)
                     if utterance is None:
                         raise CoverageError("无法读取截图尺寸，未点击屏幕。")
+                    if prepare_utterance is not None:
+                        prepare_utterance(utterance)
                     mark_video_tap_start()
                     if stop_file.is_file():
                         break
@@ -499,7 +553,7 @@ def run_coverage(
             if stop_file.is_file():
                 break
             try:
-                response = ask(VERIFY_PROMPT, context, [before, current])
+                response = ask(verify_prompt, context, [before, current])
                 proposed_outcome = response.get("outcome")
                 same_page = response.get("samePage")
                 reason = _text(response.get("reason"), "验证依据", 600)
@@ -518,6 +572,9 @@ def run_coverage(
                 continue
             last_valid_image, last_reason = current, reason
             outcome = proposed_outcome
+            goal_reached = (
+                candidate.goalRole == "target" and outcome == "passed" and response.get("goalReached") is True
+            )
             reported_change = response.get("viewChange")
             view_change = "same"
             if candidate.action == "reveal" and outcome == "passed":
@@ -538,7 +595,7 @@ def run_coverage(
             )
             if final:
                 break
-        return Verification(current, outcome, view_change, next_candidate_id)
+        return Verification(current, outcome, view_change, next_candidate_id, goal_reached, last_reason)
 
     if stopped():
         return
@@ -564,7 +621,7 @@ def run_coverage(
                 preferred = None
 
         if view is None:
-            context: dict[str, Any] = {"scope": scope_name}
+            context: dict[str, Any] = {"scope": scope_name, **goal_context}
             if previous_view:
                 context["previousView"] = {
                     "page": previous_view.page, "view": previous_view.view,
@@ -577,7 +634,7 @@ def run_coverage(
                 warnings: list[str] = []
                 try:
                     discovery = _candidates(
-                        ask(DISCOVER_PROMPT, context, [current]), scope_name, current, warnings,
+                        ask(discover_prompt, context, [current]), scope_name, current, warnings, guided=bool(goal),
                     )
                     break
                 except CoverageError as exc:
@@ -652,6 +709,9 @@ def run_coverage(
                 reference, parent_view = parents.pop()
                 current, view = restore(reference, parent_view)
                 continue
+            if goal:
+                finish("interrupted", "当前可达界面没有其他可用于完成任务目标的操作。")
+                return
             reason = "当前可达界面暂无新的可执行操作。"
             if actions.remaining:
                 reason += f"仍有 {actions.remaining} 项已发现操作暂未执行。"
@@ -674,7 +734,7 @@ def run_coverage(
         if before.read_bytes() != current.read_bytes():
             try:
                 ready, reason = _ready(
-                    ask, {"scope": scope_name, "candidate": asdict(candidate)}, [current, before],
+                    ask, {"scope": scope_name, "candidate": asdict(candidate), **goal_context}, [current, before],
                 )
             except CoverageError as exc:
                 ready, reason = False, str(exc)
@@ -691,16 +751,20 @@ def run_coverage(
         event("step", step=step, page=view.page, image=before.name, candidateId=selected.id, **asdict(candidate))
         if stopped():
             return
+        if prepare_utterance is not None:
+            prepare_utterance(candidate.utterance)
+            if stopped():
+                return
         if not in_scope():
             finish("interrupted", f"语料下发前设备离开了{scope_name}。")
             return
-        broadcast_start = sample_clock(step)
+        input_start = sample_clock(step)
         if stopped():
             return
         dispatched = time.monotonic()
         send_text(candidate.utterance)
         sent_at = time.monotonic()
-        broadcast_end = sample_clock(step) if broadcast_start is not None else None
+        input_end = sample_clock(step) if input_start is not None else None
         end_observed = time.monotonic()
         actions.mark_tried(view, selected)
         coverage.executed += 1
@@ -709,23 +773,31 @@ def run_coverage(
 
         def mark_video_tap_start() -> None:
             nonlocal video_tap_start
-            if broadcast_end is not None:
+            if input_end is not None:
                 video_tap_start = sample_clock(step)
 
         try:
             pending, _ = options(view)
             result = verify(step, candidate, before, dispatched, first_tier(pending), mark_video_tap_start)
         finally:
-            if broadcast_start is not None and broadcast_end is not None and not stop_file.is_file():
-                emit_cloud_log(step, candidate.utterance, broadcast_start, broadcast_end, end_observed, video_tap_start)
+            if input_start is not None and input_end is not None and not stop_file.is_file():
+                emit_cloud_log(step, candidate.utterance, input_start, input_end, end_observed, video_tap_start)
         actions.finish(selected, result.outcome)
         coverage.record(result.outcome)
         current = result.image
         preferred = result.next_candidate_id
         if stopped():
             return
+        if goal:
+            goal_history.append({
+                "target": candidate.target, "utterance": candidate.utterance,
+                "goalRole": candidate.goalRole, "outcome": result.outcome,
+            })
         if not in_scope():
             current, view = recover_scope(), None
+        elif result.goal_reached:
+            finish("succeeded", f"已达成任务目标。{result.reason}")
+            return
         elif result.view_change == "page":
             # A video can start on a detail subpage. Explore that player so
             # direct speed controls can be exercised before returning to detail.
@@ -735,7 +807,7 @@ def run_coverage(
             elif candidate.action == "media" and result.outcome == "passed":
                 view = None
             elif (
-                follow_subpages and (not parents or explore_video)
+                follow_subpages and (goal or not parents or explore_video)
                 and candidate.action in ("click", "search") and result.outcome == "passed"
             ):
                 view_images[image_key(before)] = view

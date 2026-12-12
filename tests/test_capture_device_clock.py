@@ -85,7 +85,11 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
 
     adb = Mock()
     adb.device_state.return_value = SimpleNamespace(ok=True)
-    adb.read_secperf_log.return_value = ""
+    adb.read_secperf_log.return_value = "\n".join([
+        "epochMs=1577836803100 trace=voice-first stage=ASR event=FINAL source=VOICE text=识别成另一句",
+        "epochMs=1577836805300 trace=voice-second stage=ASR event=FINAL source=VOICE text=second",
+    ])
+    adb.read_voice_timing_log.return_value = ""
     adb.device_system_time.side_effect = read_clock
     snapshots = iter([
         {"media_volume": {"index": 6}, "screen_brightness": {"value": 64}},
@@ -144,6 +148,15 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     assert [step["play_offset_sec"] for step in timeline["steps"]] == [1.125, 4.125]
     assert [step["play_end_offset_sec"] for step in timeline["steps"]] == [2.875, 5]
     assert timeline["steps"][0]["play_ended_at"] == "2020-01-01T08:00:02.875000+08:00"
+    summary = json.loads((capture.run_dir / "latency_summary.json").read_text(encoding="utf-8"))
+    first_tail, second_tail = summary["asr_tail"]["utterances"]
+    assert first_tail["text"] == "first"
+    assert first_tail["asr_text"] == "识别成另一句"
+    assert first_tail["start_at"] == timeline["steps"][0]["play_ended_at"]
+    assert (first_tail["latency_ms"], second_tail["latency_ms"]) == (225.0, 300.0)
+    assert summary["asr_tail"]["mean_ms"] == 262.5
+    assert not summary["enabled"]
+    adb.read_voice_timing_log.assert_called_once()
     first, second = (step["device_state"] for step in timeline["steps"])
     assert first["before"]["media_volume"]["index"] == 6
     assert first["after"]["media_volume"]["index"] == 7
@@ -151,7 +164,7 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     assert second["after"]["screen_brightness"]["value"] == 128
 
 
-def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkeypatch):
+def test_text_broadcast_uses_sdk_ingress_as_latency_start(tmp_path, monkeypatch):
     config_path = tmp_path / "device.yaml"
     config_path.write_text("adb:\n  host: test-device\nrun:\n  use_text_interface: true\n", encoding="utf-8")
     cfg = load_config(config_path)
@@ -169,12 +182,15 @@ def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkey
     adb = Mock()
     adb.device_state.return_value = SimpleNamespace(ok=True)
     adb.read_secperf_log.return_value = "\n".join([
+        "epochMs=1577836800550 trace=first stage=INPUT event=START source=ADB_TEXT requestId=adb-asr-one",
         "epochMs=1577836800600 trace=first stage=ASR event=ENTRY requestId=adb-asr-one text=滑动到播客",
         "epochMs=1577836800650 trace=first stage=CONTROL event=START plan=turn_one",
         "epochMs=1577836800700 trace=first stage=ACTION event=START action=gui_scroll",
+        "epochMs=1577836800755 trace=first stage=ACTION event=END action=gui_scroll",
         "epochMs=1577836803050 trace=second stage=ASR event=ENTRY requestId=adb-asr-two text=返回",
         "epochMs=1577836803200 trace=second stage=CONTROL event=START plan=turn_two",
         "epochMs=1577836803525 trace=second stage=ACTION event=START action=sys_back",
+        "epochMs=1577836803550 trace=second stage=ACTION event=END action=sys_back",
     ])
 
     def read_clock():
@@ -220,9 +236,9 @@ def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkey
     assert timeline["input_mode"] == "text"
     assert timeline["wake"] is None
     step = timeline["steps"][0]
-    assert step["broadcast_started_at"] == step["latency_started_at"] == "2020-01-01T08:00:00.250000+08:00"
+    assert step["broadcast_started_at"] == "2020-01-01T08:00:00.250000+08:00"
     assert step["broadcast_returned_at"] == "2020-01-01T08:00:00.750000+08:00"
-    assert step["broadcast_start_offset_sec"] == step["latency_start_offset_sec"] == 0.25
+    assert step["broadcast_start_offset_sec"] == 0.25
     assert step["broadcast_return_offset_sec"] == 0.75
     assert timeline["recording_stop"]["requested"] is True
     assert capture.tts_meta == []
@@ -232,12 +248,23 @@ def test_text_broadcast_uses_pre_send_s50_time_as_latency_start(tmp_path, monkey
     assert excel_runner.judge_one_capture(capture, cfg).passed is True
     assert judge.call_args.kwargs["case_context"]["input_mode"] == "text"
     summary = json.loads((capture.run_dir / "latency_summary.json").read_text(encoding="utf-8"))
-    assert summary["start_event"] == "text_broadcast_start"
+    assert "asr_tail" not in summary
+    adb.read_voice_timing_log.assert_not_called()
+    assert summary["schema_version"] == 2 and summary["input_mode"] == "text"
+    assert summary["start_event"] == "sdk_input_start"
+    assert summary["end_event"] == "action_end"
     assert summary["mode"] == "secperf"
-    assert [row["latency_sec"] for row in summary["utterances"]] == [0.45, 0.525]
+    assert [row["latency_sec"] for row in summary["utterances"]] == [0.205, 0.5]
+    assert [row["device_control_ms"] for row in summary["utterances"]] == [205, 500]
+    assert [row["device_received_event"] for row in summary["utterances"]] == ["INPUT START", "ASR ENTRY"]
+    assert all("end_to_end_control_ms" not in row for row in summary["utterances"])
+    assert summary["utterances"][0]["start_at"] == "2020-01-01T08:00:00.550000+08:00"
     assert [row["actual_path"] for row in summary["utterances"]] == ["fast", "fast"]
     assert summary["utterances"][0]["action_started_at"] == "2020-01-01T08:00:00.700000+08:00"
-    assert "调用接口前读取 S50 时间" in (capture.run_dir / "report.md").read_text(encoding="utf-8")
+    assert summary["utterances"][0]["action_ended_at"] == "2020-01-01T08:00:00.755000+08:00"
+    report = (capture.run_dir / "report.md").read_text(encoding="utf-8")
+    assert "SDK 收到指令 → 目标动作接口返回" in report
+    assert "end=`2020-01-01T08:00:00.755000+08:00`" in report
     adb.read_secperf_log.assert_called_once()
     assert not (capture.run_dir / "asr_summary.json").exists()
 

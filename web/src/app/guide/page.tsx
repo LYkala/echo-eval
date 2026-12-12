@@ -96,10 +96,9 @@ export default function GuidePage() {
           <GuideSection id="dataset">
             <div className="space-y-3">
               <p>在「数据集」上传 Excel 或 CSV，并选用本次评测集。同一用例 ID 的多行按顺序执行，每行填写对应的文本语料、预期结果和用例分类。</p>
-              <p>预置条件每行填写一条具体命令。音量、亮度、静音、回桌面等系统预置可由 ADB 执行。对需要记录界面操作的预置，在「预置校准」点击「查看覆盖情况」，按提示补做校准。启用预置覆盖检查时，未就绪的用例可能被跳过。</p>
+              <p>预置条件每行填写一条具体命令。音量、亮度、静音、回桌面等系统预置可由 ADB 执行。启用预置覆盖检查时，未就绪的用例可能被跳过。</p>
               <div className="flex flex-wrap gap-x-4 gap-y-1">
                 <PageLink href="/datasets">打开数据集</PageLink>
-                <PageLink href="/datasets/calibrate">查看预置校准</PageLink>
               </div>
             </div>
           </GuideSection>
@@ -141,15 +140,16 @@ export default function GuidePage() {
                 <div><dt className="font-semibold">继续</dt><dd className="text-muted-foreground">从下一条待执行用例继续。</dd></div>
                 <div><dt className="font-semibold">停止</dt><dd className="text-muted-foreground">结束任务进程，保留已完成用例的结果。</dd></div>
               </dl>
-              <p>在「开始测试」的当前任务区或「任务管理」的详情页操作。已结束的任务在「任务管理」查看。批量测试、重跑、探索式评测和预置校准共用 S50，同一时间运行一项。</p>
+              <p>在「开始测试」的当前任务区或「任务管理」的详情页操作。已结束的任务在「任务管理」查看。批量测试、重跑和探索式评测共用 S50，同一时间运行一项。</p>
               <p><PageLink href="/runs">打开任务管理</PageLink></p>
             </div>
           </GuideSection>
 
           <GuideSection id="exploration">
             <ol className="list-decimal space-y-3 pl-6 marker:font-bold marker:text-primary">
-              <li className="pl-1.5"><strong>选择范围。</strong>选择 S50 首页、S50 设置、芒果TV或网易云音乐，点击「开始执行」。系统通过 S50 文字接口进入所选范围。</li>
-              <li className="pl-1.5"><strong>观察执行。</strong>模型从截图发现可点击或滑动的目标，为每个动作生成一句语料。每句下发一次，最多验证两次。页面出现新内容后，模型可继续发现可用操作。</li>
+              <li className="pl-1.5"><strong>选择范围和输入方式。</strong>选择 S50 首页、S50 设置、芒果TV或网易云音乐。勾选「使用 S50 文字接口（ADB）」时直接下发语料，取消勾选后使用系统配置中的音色实时合成并外放。启用唤醒时，先到「唤醒语音管理」上传录音，每条命令前会播放一条录音。</li>
+              <li className="pl-1.5"><strong>填写任务目标。</strong>此项可以留空，模型会探索范围内的可见操作。填写后，模型会优先尝试能完成目标的操作，必要时滑动或切换页面。例如「寻找并点击艺术字」，可要求跳过与普通文字内容重复的艺术字。</li>
+              <li className="pl-1.5"><strong>观察执行。</strong>点击「开始执行」。模型从截图发现可操作的目标，为每个动作生成一句语料。每句下发一次，最多验证两次。</li>
               <li className="pl-1.5"><strong>复核结果。</strong>执行记录显示语料、截图、耗时和验证依据，可筛选成功或失败。每条已执行并可复核的语料可人工标记成功、失败或恢复自动判定。人工标记优先用于筛选与统计，原始模型证据仍可查看。</li>
             </ol>
             <p className="mt-4">芒果TV可评测一句话倍速和搜索，网易云音乐可评测一句话收藏和搜索。搜索判定会核对关键词对应的结果或明确的无结果提示。</p>
@@ -168,7 +168,7 @@ export default function GuidePage() {
               <dl className="divide-y rounded-xl border bg-secondary/25 [&>div]:grid [&>div]:gap-1 [&>div]:px-3 [&>div]:py-3 sm:[&>div]:grid-cols-[6.75rem_minmax(0,1fr)]">
                 <div><dt className="font-semibold text-primary">GUI 成功率</dt><dd>任务列表显示整体用例成功率、整体语料成功率，以及按用例分类统计的快、中、慢路径语料成功率。评判音量、亮度或静音时先看截图，证据不足时参考相应轮次的 ADB 前后读数。</dd></div>
                 <div><dt className="font-semibold text-primary">ASR 准确率</dt><dd>在语音模式下，将 S50 显示的识别结果与正式语料对比。</dd></div>
-                <div><dt className="font-semibold text-primary">时延</dt><dd>文字模式在调用接口前读取 S50 系统时间作为起点。语音模式在播放结束后立即读取。终点取 SecPerf 记录的目标动作开始时间。平均时延按实测路径汇总，当前日志区分快、慢路径，中路径无实测样本时显示「—」。</dd></div>
+                <div><dt className="font-semibold text-primary">时延</dt><dd>秒控语音记录 ASR 尾字、端侧操控和端到端操控时延。ADB 文字记录从 SDK 收到指令到目标 API 返回的端侧操控时延。看板按实测快、中、慢路径汇总操控时延。</dd></div>
                 <div><dt className="font-semibold text-primary">MOS</dt><dd>评估设备回复音质。音频可从 scrcpy 录屏或电脑麦克风获得；无有效回复时可显示 N/A。</dd></div>
               </dl>
               <ul className="list-disc space-y-1.5 pl-4 text-muted-foreground">

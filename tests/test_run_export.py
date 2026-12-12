@@ -182,6 +182,41 @@ def test_cloud_stage_export_keeps_utterance_alignment_and_separate_outcomes(tmp_
     assert result[2][-4:] == ["云会话未确认", "", "未观察到回包", "云控执行失败"]
 
 
+def test_export_uses_action_end_for_text_latency_without_falling_back_to_action_start(tmp_path):
+    source = tmp_path / "dataset.csv"
+    output = tmp_path / "result.csv"
+    with source.open("w", encoding="utf-8", newline="") as file:
+        csv.writer(file).writerows([
+            SOURCE_HEADERS,
+            ("SYS-1", "静音", 1, "静音", "声音关闭", "快路径"),
+            ("SYS-1", None, 2, "取消静音", "恢复声音", "快路径"),
+        ])
+
+    artifacts = tmp_path / "artifacts"
+    capture = artifacts / "capture"
+    capture.mkdir(parents=True)
+    _write_json(capture, "timeline.json", {"steps": [
+        {"index": 1, "source_row": 2, "latency": {
+            "mode": "secperf", "status": "measured", "end_event": "action_end", "actual_path": "fast",
+            "start_at": "2026-12-01T07:00:01.100001Z", "action_started_at": "2026-12-01T07:00:01.500Z",
+            "action_ended_at": "2026-12-01T07:00:01.900Z", "latency_sec": 0.799999,
+        }},
+    ]})
+    _write_json(capture, "latency_summary.json", {"utterances": [
+        {"index": 2, "mode": "secperf", "status": "no_action_end", "end_event": "action_end",
+         "start_at": "2026-12-01T07:00:06.000Z", "action_started_at": "2026-12-01T07:00:06.100Z",
+         "action_ended_at": None, "latency_sec": None, "actual_path": "fast"},
+    ]})
+
+    export_results(source, output, [{"case_id": "SYS-1", "status": "passed", "run_dir": str(capture)}], artifacts)
+    with output.open(encoding="utf-8-sig", newline="") as file:
+        result = list(csv.reader(file))
+    assert result[1][8:12] == [
+        "2026-12-01T15:00:01.100001+08:00", "2026-12-01T15:00:01.900+08:00", "0.799999", "快路径",
+    ]
+    assert result[2][8:12] == ["2026-12-01T15:00:06.000+08:00", "", "", "快路径"]
+
+
 @pytest.mark.parametrize(("verdict", "expected"), [("passed", "通过"), ("failed", "失败")])
 def test_manual_case_verdict_takes_precedence_over_automatic_round_results(tmp_path, verdict, expected):
     source = tmp_path / "dataset.csv"

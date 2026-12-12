@@ -57,6 +57,7 @@ from echo_eval.precondition import (
 )
 from echo_eval.precondition.cache import PreconditionCache
 from echo_eval.precondition.deterministic import match_system_setting
+from echo_eval.runner.secperf_asr import summarize_asr_tail
 from echo_eval.runner.progress import (
     finish_batch,
     init_progress,
@@ -234,10 +235,12 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
 
     lat = payload.get("latency") or {}
     if lat:
+        endpoint = "目标动作接口返回" if lat.get("end_event") == "action_end" else "目标动作开始"
         latency_heading = {
-            "text_broadcast_start": "## 文字指令时延（调用接口前读取 S50 时间 → 目标动作开始）",
-            "text_broadcast_return": "## 文字指令时延（接口返回后读取 S50 时间 → 目标动作开始）",
-        }.get(lat.get("start_event"), "## 端到端时延（播放结束后读取 S50 时间 → 目标动作开始）")
+            "text_broadcast_start": f"## 文字指令时延（调用接口前读取 S50 时间 → {endpoint}）",
+            "text_broadcast_return": f"## 文字指令时延（接口返回后读取 S50 时间 → {endpoint}）",
+            "sdk_input_start": f"## 端侧操控时延（SDK 收到指令 → {endpoint}）",
+        }.get(lat.get("start_event"), f"## 端到端时延（播放结束后读取 S50 时间 → {endpoint}）")
         lines.extend(
             [
                 "",
@@ -254,12 +257,20 @@ def _write_report(path: Path, case: EvalCase, payload: dict[str, Any]) -> None:
         for row in lat.get("utterances") or []:
             if not isinstance(row, dict):
                 continue
+            end_event = row.get("end_event") or lat.get("end_event")
+            end_at = row.get("action_ended_at" if end_event == "action_end" else "action_started_at")
             lines.append(
                 f"- step{row.get('index')}: status=`{row.get('status')}` "
                 f"latency_sec=`{row.get('latency_sec')}` "
-                f"start=`{row.get('start_at') or '—'}` end=`{row.get('action_started_at') or '—'}` "
+                f"start=`{row.get('start_at') or '—'}` end=`{end_at or '—'}` "
                 f"path=`{row.get('actual_path') or '—'}` action=`{row.get('action') or '—'}`"
             )
+            if lat.get("schema_version") == 2:
+                lines.append(
+                    f"  - 端侧操控时延 `{row.get('device_control_ms')}` ms，"
+                    f"SDK 收到指令 `{row.get('device_received_at') or '—'}`，"
+                    f"状态 `{row.get('device_control_status')}`"
+                )
             cloud = row.get("cloud")
             if isinstance(cloud, dict):
                 lines.append(
@@ -676,8 +687,20 @@ def _capture_one_case(
                 print(f"[echo-eval][warn] SecPerf case={case.case_id}: {error}", flush=True)
         summary = summarize_secperf(
             raw, timeline["steps"], text_mode=text_mode, enabled=cfg.latency.enabled,
-            window_sec=cfg.latency.window_sec, read_error=error,
+            window_sec=cfg.latency.window_sec, read_error=error, control_metrics=True,
         )
+        if not text_mode and timeline["steps"]:
+            voice_log, voice_error = "", ""
+            try:
+                voice_log = adb.read_voice_timing_log()
+            except (AdbError, OSError) as exc:
+                voice_error = str(exc)
+                print(f"[echo-eval][warn] ASR 尾字 case={case.case_id}: {voice_error}", flush=True)
+            summary["asr_tail"] = summarize_asr_tail(
+                timeline["steps"], raw, voice_log,
+                window_sec=cfg.latency.window_sec,
+                log_errors=[message for message in (error, voice_error) if message],
+            )
         (run_dir / "latency_summary.json").write_text(
             json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
         )
@@ -869,8 +892,6 @@ def _capture_one_case(
                     "broadcast_start_offset_sec": start_offset,
                     "broadcast_returned_at": ended_at,
                     "broadcast_return_offset_sec": end_offset,
-                    "latency_started_at": started_at,
-                    "latency_start_offset_sec": start_offset,
                 }
             else:
                 timing = {

@@ -5,10 +5,12 @@ import argparse
 import json
 import sys
 import time
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
-from typing import Any
+from tempfile import TemporaryDirectory
+from typing import Any, Callable
 
-from echo_eval.config import load_config
+from echo_eval.config import AppConfig, load_config
 from echo_eval.device.adb import AdbClient, AdbError
 from echo_eval.device.launch_ads import foreground_package
 from echo_eval.judge.client import JudgeClientError, chat_vision
@@ -17,6 +19,9 @@ from echo_eval.judge.model_config import ModelConfigError, load_vl_eval_config
 from echo_eval.judge.schema import parse_json_content
 from echo_eval.runner.agent_coverage import CoverageError, ModelResponseError, run_coverage
 from echo_eval.runner.agent_scope import AgentScopeError, configured_agent_apps, resolve_agent_scope
+from echo_eval.stimulus.audio import AudioPlayError, play_audio_file
+from echo_eval.stimulus.tts import DEFAULT_EDGE_VOICE, TtsError, synthesize_with_library
+from echo_eval.stimulus.wake_audio import require_wake_audio, select_wake_audio
 from echo_eval.time_display import beijing_iso
 
 
@@ -120,6 +125,43 @@ def _print_event(event: Event) -> None:
     sys.stdout.buffer.flush()
 
 
+def _voice_callbacks(
+    cfg: AppConfig, audio_dir: Path, run_dir: Path,
+) -> tuple[Callable[[str], None], Callable[[str], None]]:
+    if cfg.run.wake_enabled:
+        require_wake_audio()
+    # Exploration generates previously unknown phrases, so a file-only backend
+    # cannot supply all stimuli.
+    backend = cfg.tts.backend if cfg.tts.backend in ("edge", "sapi") else "edge"
+    voice = cfg.tts.voice if backend == cfg.tts.backend else DEFAULT_EDGE_VOICE
+    ffmpeg_path = cfg.capture.ffmpeg_path
+    stop_requested = run_dir / "stop.requested"
+    audio_by_utterance: dict[str, Path] = {}
+
+    def prepare(utterance: str) -> None:
+        if utterance not in audio_by_utterance:
+            audio_file = audio_dir / f"utterance-{len(audio_by_utterance) + 1:02}.wav"
+            # Keep TTS library and fallback diagnostics out of the JSONL stream.
+            with redirect_stdout(sys.stderr):
+                result = synthesize_with_library(
+                    utterance, audio_file, backend=backend, voice=voice, rate=cfg.tts.rate,
+                    ffmpeg_path=ffmpeg_path, fallback_sapi=cfg.tts.fallback_sapi,
+                    prefer_library=cfg.tts.prefer_library, library_dir=cfg.tts.library_dir,
+                )
+            if result.backend == "sapi_fallback_beep":
+                raise TtsError("当前设备无法使用 Windows SAPI 合成语音，请在系统配置中选择 Edge TTS。")
+            audio_by_utterance[utterance] = Path(result.path)
+        if cfg.run.wake_enabled and not stop_requested.is_file():
+            recording = select_wake_audio(audio_dir / "wake.wav")
+            play_audio_file(recording["path"], ffmpeg_path=ffmpeg_path)
+            time.sleep(max(0.0, cfg.run.wake_wait_sec))
+
+    def play(utterance: str) -> None:
+        play_audio_file(audio_by_utterance[utterance], ffmpeg_path=ffmpeg_path)
+
+    return prepare, play
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -135,10 +177,17 @@ def main() -> int:
         payload = json.load(sys.stdin.buffer)
         if not isinstance(payload, dict):
             raise AgentTaskError("任务输入须为 JSON 对象。")
+        text_mode = payload.get("useTextInterface", True)
+        if type(text_mode) is not bool:
+            raise AgentTaskError("请选择有效的输入方式。")
+        goal = payload.get("goal", "")
+        if not isinstance(goal, str) or len(goal.strip()) > 500:
+            raise AgentTaskError("任务目标最多填写 500 个字符。")
 
         model_cfg = load_vl_eval_config()
         model_cfg["max_retries"] = min(1, int(model_cfg.get("max_retries") or 0))
-        adb_cfg = load_config().adb
+        cfg = load_config()
+        adb_cfg = cfg.adb
         adb = AdbClient(adb_cfg.resolved_serial, adb_cfg.adb_path)
         state = adb.device_state()
         if not state or not state.ok:
@@ -147,18 +196,29 @@ def main() -> int:
             adb.connect(timeout_sec=adb_cfg.connect_timeout_sec)
         scope = resolve_agent_scope(adb, payload)
         args.run_dir.mkdir(parents=True, exist_ok=True)
-        run_coverage(
-            scope.name, scope.entry_utterance, args.run_dir,
-            capture=lambda path: _capture_png(adb, path),
-            send_text=adb.send_sec_control_text,
-            ask=lambda prompt, context, images: _ask_vision(model_cfg, prompt, context, images),
-            emit=_print_event,
-            in_scope=lambda: foreground_package(adb, timeout=3) == scope.package,
-            follow_subpages=payload.get("scope") != "home",
-            device_time=adb.device_system_time,
-            read_secperf_log=adb.read_secperf_log,
-        )
-    except (AdbError, AgentScopeError, AgentTaskError, CoverageError, ModelConfigError, OSError, ValueError) as exc:
+        with ExitStack() as resources:
+            prepare_utterance, send_text = None, adb.send_sec_control_text
+            if not text_mode:
+                audio_dir = Path(resources.enter_context(TemporaryDirectory(prefix="echo-eval-agent-voice-")))
+                prepare_utterance, send_text = _voice_callbacks(cfg, audio_dir, args.run_dir)
+            run_coverage(
+                scope.name, scope.entry_utterance, args.run_dir,
+                capture=lambda path: _capture_png(adb, path),
+                send_text=send_text,
+                prepare_utterance=prepare_utterance,
+                ask=lambda prompt, context, images: _ask_vision(model_cfg, prompt, context, images),
+                emit=_print_event,
+                in_scope=lambda: foreground_package(adb, timeout=3) == scope.package,
+                follow_subpages=payload.get("scope") != "home",
+                device_time=adb.device_system_time,
+                read_secperf_log=adb.read_secperf_log,
+                goal=goal.strip(),
+                text_mode=text_mode,
+            )
+    except (
+        AdbError, AgentScopeError, AgentTaskError, AudioPlayError, CoverageError, ModelConfigError,
+        OSError, TtsError, ValueError,
+    ) as exc:
         _report_error(str(exc), started)
         return 1
     return 0

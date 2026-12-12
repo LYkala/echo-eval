@@ -25,7 +25,7 @@ const pathSuccessMethod = `按语料分类统计。${utteranceSuccessMethod}`;
 const pathLatencyMethod = "按 S50 实测执行路径汇总。每句时延为终点减起点，仅统计有实测路径及起止时间的语料。";
 
 type PathLatencyState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathLatency> };
-type PathSuccessState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathSuccess> };
+type PathSuccessState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathSuccess>; incomplete?: boolean };
 type MediaBytesState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, number | null> };
 
 function formatMediaGb(bytes: number) {
@@ -94,11 +94,11 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
       try {
         const response = await fetch("/api/runs?view=utterance-success", { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = (await response.json()) as { items?: Record<string, JobPathSuccess> } | null;
+        const data = (await response.json()) as { items?: Record<string, JobPathSuccess>; error?: string } | null;
         if (!data?.items || Array.isArray(data.items) || Object.values(data.items).some((item) => !item?.overall)) {
           throw new Error("语料成功率接口缺少整体统计");
         }
-        if (!controller.signal.aborted) setPathSuccess({ status: "ready", items: data.items });
+        if (!controller.signal.aborted) setPathSuccess({ status: "ready", items: data.items, incomplete: Boolean(data.error) });
       } catch {
         if (!controller.signal.aborted) setPathSuccess({ status: "error" });
       }
@@ -243,9 +243,9 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
           <Button type="button" size="sm" variant="outline" onClick={() => setLatencyRefresh((revision) => revision + 1)}>重试</Button>
         </div>
       ) : null}
-      {hasJobs && pathSuccess.status === "error" ? (
+      {hasJobs && (pathSuccess.status === "error" || (pathSuccess.status === "ready" && pathSuccess.incomplete)) ? (
         <div role="status" className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-4 py-2.5 text-sm text-muted-foreground sm:px-6">
-          语料成功率加载失败。
+          {pathSuccess.status === "error" ? "语料成功率加载失败。" : "部分任务的语料成功率尚未加载。"}
           <Button type="button" size="sm" variant="outline" onClick={() => setSuccessRefresh((revision) => revision + 1)}>重试</Button>
         </div>
       ) : null}

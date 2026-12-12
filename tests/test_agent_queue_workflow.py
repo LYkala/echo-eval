@@ -27,7 +27,9 @@ def verdict(outcome="passed", *, change="same", recommendation=None):
     }
 
 
-def run_workflow(tmp_path, transitions, views, verify, *, follow_subpages=False, before_capture=None, app="芒果TV"):
+def run_workflow(
+    tmp_path, transitions, views, verify, *, follow_subpages=False, before_capture=None, app="芒果TV", goal="",
+):
     screen = "outside"
     commands = []
     discoveries = []
@@ -48,15 +50,18 @@ def run_workflow(tmp_path, transitions, views, verify, *, follow_subpages=False,
         frames = [image.read_text(encoding="utf-8") for image in images]
         if prompt == READY_PROMPT:
             return {"ready": not frames[-1].startswith("outside"), "reason": "当前目标仍可见"}
-        if prompt == DISCOVER_PROMPT:
+        if prompt.startswith(DISCOVER_PROMPT):
+            if goal:
+                assert context["goal"] == goal
             discoveries.append(frames[-1])
             return views[frames[-1]]
-        assert prompt == VERIFY_PROMPT
+        assert prompt.startswith(VERIFY_PROMPT)
         return verify(context, frames)
 
     run_coverage(
         app, f"打开{app}", tmp_path, capture=capture, send_text=send, ask=ask,
         emit=events.append, in_scope=lambda: not screen.startswith("outside"), follow_subpages=follow_subpages,
+        goal=goal,
         sleep=lambda _seconds: None,
     )
     return commands, discoveries, events
@@ -363,3 +368,54 @@ def test_reaches_mango_speed_control_after_playing_from_a_detail_page(tmp_path):
 
     assert commands == ["打开芒果TV", "点击节目", "点击立即播放", "二倍速", "返回", "返回"]
     assert events[-1]["coverage"]["passed"] == 3
+
+
+def test_goal_seeks_unique_art_text_and_stops_after_verified_target(tmp_path):
+    goal = "寻找并点击与普通文字内容不一样的艺术字"
+    duplicate = {**click("封面上的电影"), "goalRole": "target", "plainTextDuplicate": True}
+    target = {
+        **click("星光画册"), "targetKind": "position", "utterance": "点击上方的艺术字",
+        "goalRole": "target", "plainTextDuplicate": False,
+    }
+
+    def verify(context, frames):
+        assert context["goal"] == goal
+        if context["goalRole"] == "explore":
+            # Finding art or showing a new module does not verify a target click.
+            return {**verdict(change="page" if frames[0] == "home" else "content"), "goalReached": True}
+        assert [step["utterance"] for step in context["goalHistory"]] == ["点击综艺", "向上滑"]
+        assert frames == ["more", "art-result"]
+        return {**verdict(change="page"), "goalReached": True}
+
+    commands, discoveries, events = run_workflow(
+        tmp_path,
+        {
+            ("outside", "打开芒果TV"): "home",
+            ("home", "点击综艺"): "module",
+            ("module", "向上滑"): "more",
+            ("more", "点击上方的艺术字"): "art-result",
+        },
+        {
+            "home": scene("首页", "推荐", duplicate, {**click("综艺"), "goalRole": "explore"}),
+            "module": scene("综艺页", "列表顶部", {**scroll("综艺列表"), "goalRole": "explore"}),
+            "more": scene("综艺页", "列表下方", {**scroll("综艺列表"), "goalRole": "explore"}, target),
+        },
+        verify, follow_subpages=True, goal=goal,
+    )
+
+    assert commands == ["打开芒果TV", "点击综艺", "向上滑", "点击上方的艺术字"]
+    assert discoveries == ["home", "module", "more"]
+    assert events[-1]["outcome"] == "succeeded"
+    assert "已达成任务目标" in events[-1]["reason"]
+
+
+def test_goal_queue_exhaustion_does_not_claim_success(tmp_path):
+    candidates = scene("首页", "推荐", {**click("电影"), "goalRole": "target", "plainTextDuplicate": True})
+    commands, _, events = run_workflow(
+        tmp_path, {("outside", "打开芒果TV"): "home"}, {"home": candidates},
+        lambda _context, _frames: pytest.fail("No eligible candidate"),
+        goal="点击艺术字",
+    )
+
+    assert commands == ["打开芒果TV"]
+    assert events[-1]["outcome"] == "interrupted"

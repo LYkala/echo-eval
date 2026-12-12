@@ -4,8 +4,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
 import {
-  Activity, AudioLines, BookOpen, ChevronDown, ChevronRight, Database, FileSpreadsheet, ListTodo,
-  ListChecks, Menu, Mic, Play, Settings, ShieldCheck, SlidersHorizontal, Terminal, X,
+  Activity, AudioLines, BookOpen, ChartNoAxesCombined, ChevronDown, ChevronRight, Database, FileSpreadsheet, ListTodo,
+  ListChecks, Menu, Mic, Play, Settings, ShieldCheck, Terminal, X,
   type LucideIcon,
 } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
@@ -17,15 +17,15 @@ const environment: NavLink = { href: "/env", label: "环境检查", icon: Activi
 const datasets: NavLink[] = [
   { href: "/datasets", label: "数据集", icon: FileSpreadsheet },
   { href: "/datasets/tts", label: "预合成语音", icon: AudioLines },
-  { href: "/datasets/calibrate", label: "预置校准", icon: SlidersHorizontal },
+  { href: "/wake-audio", label: "唤醒语音管理", icon: Mic },
 ];
 const evaluation: NavLink[] = [
   { href: "/run", label: "开始测试", icon: Play },
   { href: "/agent-task", label: "探索式评测", icon: ListTodo },
   { href: "/runs", label: "任务管理", icon: ListChecks },
+  { href: "/evaluation-dashboard", label: "评测结果看板", icon: ChartNoAxesCombined },
 ];
 const tools: NavLink[] = [
-  { href: "/wake-audio", label: "唤醒语音管理", icon: Mic },
   { href: "/system-config", label: "系统配置", icon: Settings },
   { href: "/guide", label: "使用指南", icon: BookOpen },
 ];
@@ -56,6 +56,7 @@ function currentPage(pathname: string): string {
   if (pathname === "/agent-task/history") return "探索式评测历史";
   if (pathname.startsWith("/agent-task/history/")) return "探索任务详情";
   if (pathname === "/check") return "无脚本检查";
+  if (pathname === "/datasets/calibrate") return "预置校准";
   return [environment, ...datasets, ...evaluation, ...tools].find((item) => item.href === pathname)?.label ?? "评测工作台";
 }
 
@@ -63,7 +64,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() || "/";
   const [mobileOpen, setMobileOpen] = useState(false);
   const [datasetsOpen, setDatasetsOpen] = useState(true);
-  const insideDatasets = pathname === "/datasets" || pathname.startsWith("/datasets/");
+  const insideDatasets = pathname === "/datasets" || pathname.startsWith("/datasets/") || pathname === "/wake-audio";
   const agentWorkspace = pathname === "/agent-task" || pathname.startsWith("/agent-task/history/");
   const showDatasets = insideDatasets || datasetsOpen;
   const closeMenu = () => setMobileOpen(false);

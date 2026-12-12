@@ -7,6 +7,14 @@ export type AgentTaskSelection =
   | { scope: "app"; app: string }
   | { scope: "home" | "settings" };
 
+export const AGENT_GOAL_MAX_LENGTH = 500;
+export const AGENT_RECENT_HISTORY_LIMIT = 5;
+
+export type AgentTaskOptions = {
+  useTextInterface: boolean;
+  goal: string;
+};
+
 export type AgentCandidate = {
   target: string;
   action: "click" | "scroll" | "reveal" | "media" | "search";
@@ -54,7 +62,7 @@ export type AgentEvent = {
   outcome?: "passed" | "failed" | "inconclusive" | Exclude<AgentTaskStatus, "running">;
 };
 
-export type AgentTaskSummary = {
+export type AgentTaskSummary = AgentTaskOptions & {
   id: string;
   task: string;
   selection?: AgentTaskSelection;

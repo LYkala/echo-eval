@@ -6,6 +6,7 @@ import type {
   AgentEvent,
   AgentStepVerdict,
   AgentTaskHistoryPage,
+  AgentTaskOptions,
   AgentTaskSelection,
   AgentTaskStatus,
   AgentTaskSummary,
@@ -16,7 +17,7 @@ import { beijingIsoTimestamp } from "./beijing-time";
 import { ensureDir, repoRoot, webDataRoot } from "./paths";
 import { pythonChildEnv } from "./python-env";
 
-type AgentTaskRecord = AgentTaskSummary & { pid?: number };
+type AgentTaskRecord = Omit<AgentTaskSummary, keyof AgentTaskOptions> & Partial<AgentTaskOptions> & { pid?: number };
 
 const taskIdPattern = /^agent_[a-z0-9_-]{1,80}$/i;
 const imageNamePattern = /^[a-z0-9_-][a-z0-9_.-]{0,79}\.png$/i;
@@ -224,8 +225,8 @@ export function hasActiveAgentTask(): boolean {
 }
 
 function taskSummary(record: AgentTaskRecord): AgentTaskSummary {
-  const { id, task, selection, status, startedAt, finishedAt, reason } = record;
-  return { id, task, selection, status, startedAt, finishedAt, reason };
+  const { id, task, selection, status, startedAt, finishedAt, reason, useTextInterface = true, goal = "" } = record;
+  return { id, task, selection, status, startedAt, finishedAt, reason, useTextInterface, goal };
 }
 
 export function listAgentTaskHistory(requestedPage: number, pageSize = 20): AgentTaskHistoryPage {
@@ -261,7 +262,7 @@ export function readAgentTask(id?: string): AgentTaskView | null {
   };
 }
 
-export function startAgentTask(selection: AgentTaskSelection): AgentTaskView {
+export function startAgentTask(selection: AgentTaskSelection, options: AgentTaskOptions): AgentTaskView {
   if (hasActiveAgentTask()) throw new Error("已有探索式评测在运行，请先等待或停止该任务。");
 
   const started = new Date();
@@ -270,7 +271,7 @@ export function startAgentTask(selection: AgentTaskSelection): AgentTaskView {
   const directory = taskDirectory(id);
   ensureDir(directory);
   const task = selection.scope === "app" ? selection.app : selection.scope === "home" ? "S50 首页" : "S50 设置";
-  const record: AgentTaskRecord = { id, task, selection, status: "running", startedAt };
+  const record: AgentTaskRecord = { id, task, selection, ...options, status: "running", startedAt };
   writeRecord(record);
 
   let stdout: number | undefined;
@@ -297,7 +298,7 @@ export function startAgentTask(selection: AgentTaskSelection): AgentTaskView {
     child.stdin?.on("error", () => { /* The process can exit before reading its input. */ });
     record.pid = child.pid;
     writeRecord(record);
-    child.stdin?.end(JSON.stringify(selection), "utf8");
+    child.stdin?.end(JSON.stringify({ ...selection, ...options }), "utf8");
   } catch (error) {
     child?.stdin?.end();
     finishTask(record, [], undefined, true);
