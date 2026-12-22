@@ -1,0 +1,216 @@
+"""INFO and DEBUG can arrive in either order and via different log readers."""
+import csv
+import json
+import shlex
+from types import SimpleNamespace
+
+import pytest
+
+from echo_eval.judge import dialogue_qa
+from echo_eval.runner import dialogue_diagnostics as diag, dialogue_text as dt, dialogue_voice as voice
+from echo_eval.runner.voice_capture import timing_event
+from echo_eval.runner.voice_clock import device_event_ms
+
+
+WAKE = dict(run="run", request_id="req", generation=1, session_id="s")
+FINAL = dict(WAKE, event="ASR_FINAL", utterance=1, turn="u1", revision="2", text_id=3,
+             record_seq=7, time="2026-12-22 10:10:01.000 +0800", complete=True, text_length=3)
+OUTPUT = dict(WAKE, event="TTS_FIRST_OUTPUT", record_seq=10, request_turn="u1", output_epoch=1,
+              time="2026-12-22 10:10:02.000 +0800")
+META = dict(wake_event=WAKE, question_device_start_ms=device_event_ms(FINAL)-1000,
+            speech_offset_ms="2500", question_playback_completed=True)
+
+
+def body(header=FINAL, text="你好吗", **kw):
+    row = dict(header, text=text, part=1, parts=1, record_seq=header["record_seq"]+1)
+    row.pop("text_length")
+    row.update(kw)
+    return row
+
+
+def test_receive_summary_and_debug_for_recognition_and_reply():
+    caption = dict(FINAL, event="TTS_TEXT", text_id=5, record_seq=12, request_turn="u1",
+                   turn="bot", text_length=2)
+    rows = [FINAL, body(), OUTPUT, caption, body(caption, "你好")]
+    events = [timing_event("AISF_VOICE_TIMING: " + json.dumps(r)) for r in rows]
+    rec = voice.evidence(events, "你好吗", WAKE, True)
+    assert rec["asr_text"] == "你好吗" and rec["reply_text"] == "你好" and rec["tts_first_output"]
+    rec["wake_event"] = WAKE
+    voice.record_window_asr(rec, events, 0, "你好吗")
+    assert rec["asr_text"] == "你好吗" and len(rec["asr_segments"]) == 1
+    assert events == rows
+    assert dt.text_events(dt.text_events(events)) == dt.text_events(events)
+
+
+def test_no_text_never_implies_bad_recognition_or_a_fabricated_transcript():
+    rec = voice.evidence([FINAL, OUTPUT], "你好吗", WAKE, True)
+    assert not rec["asr_text"] and rec["note"] == diag.MISSING
+    rec.update(META, window_diagnostics=diag.observe(META, [FINAL, OUTPUT]))
+    voice.record_window_asr(rec, [FINAL, OUTPUT], 0, "你好吗")
+    assert rec["sentence_match"] is None and not rec.get("wer")
+    assert dialogue_qa.decide(rec, {}, {}) == ("待确认", diag.MISSING)
+    assert diag.summary([rec])["compact_without_text"] == 1
+    assert diag.summary([dict(rec, asr_text="你好吗")])["compact_without_text"] == 0
+
+
+def test_java_length_and_out_of_order_fragments_allow_exact_duplicates():
+    a = body(text="好", parts=2)
+    b = body(text="🙂", parts=2, part=2, record_seq=9)
+    assert voice.joined_parts([b, FINAL, a, a, FINAL]) == "好🙂"
+    assert voice.joined_parts([a, b]) == "好🙂"
+    assert voice.joined_parts([{"text": "旧格式"}]) == "旧格式"
+    assert voice.joined_parts([]) is None
+
+
+@pytest.mark.parametrize("field", dt.IDENTITY + dt.FLAGS)
+def test_never_pair_another_scope_or_conflicting_flags(field):
+    assert voice.joined_parts([FINAL, body(**{field: "other"})]) is None
+
+
+@pytest.mark.parametrize("parts", [
+    [body(text="你")], [body(parts=2)], [body(part=0)], [body(parts=True)],
+    [body(), body(text="你好呀")], [body(), dict(FINAL, text_length=2)],
+    [body(text="你好🙂")],
+])
+def test_withhold_incomplete_or_inconsistent_text(parts):
+    rows = [FINAL, *parts]
+    assert dt.text_events(rows) == [row for row in rows if dt.compact(row)]
+    assert voice.evidence(rows, "你好吗", WAKE, True)["asr_text"] is None
+
+
+def test_fragments_cannot_be_assembled_across_the_question_marker():
+    rec = dict(META)
+    rows = [FINAL, body(text="你", parts=2), body(text="好吗", part=2, parts=2)]
+    voice.record_window_asr(rec, rows, 2, "你好吗")
+    assert rec["asr_text"] is None and not rec["asr_segments"]
+
+
+def test_dumps_must_be_consistent_with_a_compact_final():
+    dump = voice.dump_final_event(json.dumps(dict(recordType="asr", isFinal=True, text="你好吗",
+        sessionId="s", turn="u1", requestId="req", generation=1, observedAtMillis=20, revision=2)), WAKE, 10)
+    assert voice.compatible_dump_finals([dump], [FINAL]) == [dump]
+    for events in ([dict(FINAL, gap=True)], [dict(FINAL, text_length=4)], [FINAL, dict(FINAL, run="r2")]):
+        assert not voice.compatible_dump_finals([dump], events)
+    assert not voice.compatible_dump_finals([dump, dict(dump, text="你好呀")], [FINAL])
+
+
+def test_diagnostics_deduplicate_revisions_and_separate_unlinked_output():
+    early = dict(OUTPUT, request_turn="previous", clock_offset_ms=-800)
+    rows = [FINAL, body(), dict(FINAL, revision="3", text_id=4), dict(FINAL, turn="u2"),
+            dict(FINAL, turn="u3", suppressed="backchannel"), dict(FINAL, turn="u4", text_length=0),
+            dict(FINAL, turn="u5", clock_offset_ms=-1100), dict(FINAL, turn="u6", request_id="other"),
+            dict(FINAL, turn="u7", interrupted=True), early, dict(OUTPUT, clock_offset_ms=600)]
+    diag_row = diag.observe(META, rows)
+    assert diag.values(dict(window_diagnostics=diag_row)) == ["部分终稿仅有摘要", 2, "是", 1, -1300, 100, "是"]
+    assert diag.observe(dict(META, speech_offset_ms=None), rows)["first_output_delta_ms"] is None
+    assert diag.observe(META, [FINAL, dict(OUTPUT, clock_offset_ms=-1100)])["linked_turns"] == 0
+    assert diag.observe(META, [dict(FINAL, suppressed="backchannel")])["asr_log"] == "未见有效终稿"
+
+
+def test_case_review_and_report(tmp_path, monkeypatch):
+    monkeypatch.setattr(voice, "shell_bytes", lambda *args, **kwargs: "")
+    row = dict(META, case_id="c", turn=1, expected_text="你好吗", outcome="reply_unconfirmed",
+               question_event_index=1, asr_segments=[])
+    (tmp_path / "timeline.json").write_text(json.dumps([dict(FINAL, turn="previous"), FINAL, OUTPUT]))
+    voice.review_case_scores(tmp_path, [row], None, single=True)
+    case = SimpleNamespace(case_id="c", rounds=[SimpleNamespace(turn=1, input_text="你好吗")])
+    voice.save_summary(tmp_path, [case], [row], "")
+    with (tmp_path / "turn_results.csv").open(encoding="utf-8-sig") as stream:
+        report = next(csv.DictReader(stream))
+    assert report["ASR日志状态"] == diag.MISSING and report["WER"] == ""
+    assert report["疑似提前播报"] == "是" and report["疑似拆句"] == "否"
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8-sig"))
+    assert summary["window_diagnostics"] == dict(observed=1, split_windows=0, early_output_windows=1,
+                                                  linked_early_windows=1, compact_without_text=1)
+
+
+@pytest.mark.parametrize("before", ["", "INFO", "D", "VERBOSE"])
+def test_debug_property_restore_even_on_error(monkeypatch, before):
+    levels = [before]
+
+    def shell(adb, command, timeout):
+        op, tag, *rest = shlex.split(command)
+        assert tag == dt.TAG
+        if op == "getprop":
+            return levels[-1] + "\n"
+        assert op == "setprop"
+        levels.append(rest[0])
+
+    monkeypatch.setattr(dt, "shell_bytes", shell)
+    with pytest.raises(RuntimeError):
+        with dt.debug_timing(None):
+            assert levels[-1] in ("DEBUG", "D", "VERBOSE")
+            raise RuntimeError("test cancellation")
+    assert levels == ([before] if before in ("D", "VERBOSE") else [before, "DEBUG", before])
+
+
+def test_debug_denied_does_not_block_or_overwrite(monkeypatch, capsys):
+    def shell(adb, command, timeout):
+        if command.startswith("setprop"):
+            raise dt.AdbError("denied")
+        return "INFO"
+    monkeypatch.setattr(dt, "shell_bytes", shell)
+    with dt.debug_timing(None):
+        assert "无法开启" in capsys.readouterr().out
+
+
+def test_agent_window_warns_once_per_job(tmp_path, capsys):
+    from echo_eval import cloud_agent
+    folder = tmp_path / "captures" / "voice-test"
+    folder.mkdir(parents=True)
+    job = dict(id="test", taskType="dialogue-voice")
+    seen = set()
+    cloud_agent.log_case_errors(job, tmp_path, {}, seen)
+    assert not capsys.readouterr().out
+    cloud_agent.write_json(folder / "summary.json", {"window_diagnostics": {"compact_without_text": 1}})
+    for _ in range(2):
+        cloud_agent.log_case_errors(job, tmp_path, {}, seen)
+    assert capsys.readouterr().out.count(diag.WARNING) == 1
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_agent_scopes_logging_to_worker_lifetime(tmp_path, monkeypatch, debug):
+    from contextlib import ExitStack
+    from echo_eval import cloud_agent as agent
+    config = agent.REPO_ROOT / "configs" / "device.yaml.example"
+    job = dict(id="test", taskType="dialogue-voice", claimId="a", extension=".zip", backend="mock")
+    monkeypatch.setattr(agent, "dataset_dir", lambda *args: tmp_path)
+    monkeypatch.setattr(agent, "notify", lambda *args: {})
+    monkeypatch.setattr(agent, "AdbClient", lambda *args: object())
+    levels = ["INFO"]
+
+    def shell(adb, command, timeout):
+        if command.startswith("getprop"):
+            return levels[-1]
+        levels.append(shlex.split(command)[-1])
+
+    def launch(args, **kwargs):
+        assert "ECHO_EVAL_DIALOGUE_DEBUG_TIMING" not in kwargs["env"]
+        assert levels[-1] == ("DEBUG" if debug else "INFO")
+        return object()
+
+    monkeypatch.setattr(agent.subprocess, "Popen", launch)
+    monkeypatch.setattr(dt, "shell_bytes", shell)
+    monkeypatch.delenv("ECHO_EVAL_DIALOGUE_DEBUG_TIMING", raising=False)
+    if debug:
+        monkeypatch.setenv("ECHO_EVAL_DIALOGUE_DEBUG_TIMING", "1")
+    with ExitStack() as resources:
+        agent.start_worker(None, job, tmp_path, config, tmp_path / "active.json", resources=resources)
+    assert levels == (["INFO", "DEBUG", "INFO"] if debug else ["INFO"])
+
+
+def test_debug_respects_operator_change(monkeypatch):
+    replies = iter(["INFO", "", "DEBUG", "WARN"])
+    monkeypatch.setattr(dt, "shell_bytes", lambda *args, **kw: next(replies))
+    with dt.debug_timing(None):
+        pass
+
+
+def test_character_accuracy_uses_actual_text_even_if_reference_differs():
+    from echo_eval.judge.dialogue_evidence import asr_score
+    meta = dict(META, question_event_index=0, expected_text="你好吗")
+    assert asr_score(dict(meta), [FINAL])["status"] == "skipped"
+    events = [FINAL, body(text="你好呀"), OUTPUT]
+    meta.update(voice.evidence(events, meta["expected_text"], WAKE, True))
+    score = asr_score(meta, events)
+    assert score["text"] == "你好呀" and score["errors"] == 1 and score["reference_units"] == 3
