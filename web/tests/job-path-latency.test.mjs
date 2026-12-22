@@ -79,6 +79,53 @@ test("MGTV-SCR-019: a WSS reply without control timing is excluded even if anoth
   }
 });
 
+test("skipped judging contributes valid timings for fast and slow utterances", async t => {
+  const voiceSample = (index, actualPath, device, endToEnd, wss) => ({
+    ...measured(index, wss, actualPath),
+    device_control_ms: device,
+    end_to_end_control_ms: endToEnd,
+    end_to_end_control_status: "measured",
+  });
+  const voice = await capture(t, "voice-no-judge", {latency_summary: {
+    schema_version: 2, input_mode: "voice", device_control_start_event: "asr_final", end_event: "action_start",
+    utterances: [
+      voiceSample(1, "fast", 20, 120, 0),
+      voiceSample(2, "fast", 40, 160, 0),
+      voiceSample(3, "slow", 300, 450, 200),
+      { ...voiceSample(4, "fast", 900, 999, 0), text: "小翼管家！" },
+      { ...measured(5, 500), device_control_ms: null, device_control_status: "no_action" },
+    ],
+  }});
+  const text = await capture(t, "text-no-judge", {latency_summary: {
+    schema_version: 2, input_mode: "text", start_event: "text_intent_start", end_event: "action_start",
+    utterances: [
+      { ...measured(1, 0, "fast"), device_control_ms: 70 },
+      { ...measured(2, 210), device_control_ms: 250 },
+    ],
+  }});
+  const failed = await capture(t, "failed", {latency_summary: {
+    schema_version: 2, input_mode: "voice", device_control_start_event: "asr_final", end_event: "action_start",
+    utterances: [voiceSample(1, "slow", 999, 999, 990)],
+  }});
+  const job = {status: "running", results: [
+    { ...text, passed: null, judge_skip_reason: "缺少截图，跳过 GUI 评判" },
+    { ...failed, passed: false },
+  ], progress: {cases: [
+    {case_id: voice.case_id, run_dir: voice.run_dir, status: "skipped", device_status: "done", judge_status: "skipped"},
+  ]}};
+  const result = await readJobPathLatency(job);
+  assert.deepEqual(result.control.deviceVoice.fast, {count: 2, meanMs: 30, p50Ms: 30, p90Ms: 38});
+  assert.equal(result.control.deviceVoice.slow.meanMs, 300);
+  assert.equal(result.control.deviceText.fast.meanMs, 70);
+  assert.equal(result.control.deviceText.slow.meanMs, 250);
+  assert.equal(result.control.endToEnd.fast.p90Ms, 156);
+  assert.equal(result.control.endToEnd.slow.meanMs, 450);
+  assert.deepEqual(result.wssFirstOutput, {count: 2, meanMs: 205, p50Ms: 205, p90Ms: 209, statusOnlyCount: 0});
+
+  job.progress.cases[0].device_status = "skipped";
+  assert.equal((await readJobPathLatency(job)).control.deviceVoice.fast.count, 0);
+});
+
 test("legacy captures require a confirmed first UserOutput and ordered timestamps", async (t) => {
   const cloud = {
     session_status: "matched", reply_message_type: "UserOutput",

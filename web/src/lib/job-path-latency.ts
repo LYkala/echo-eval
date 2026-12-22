@@ -28,6 +28,7 @@ export type JobLatency = JobPathLatency & {
 
 type StepKey = { index?: number };
 type Latency = StepKey & {
+  text?: string;
   cloud?: CloudSecperfEvidence;
   actual_path?: MeasuredPath | "medium" | null;
   plan?: string;
@@ -48,6 +49,7 @@ type Latency = StepKey & {
   end_to_end_control_status?: string;
 };
 type TimelineStep = StepKey & {
+  text?: string;
   latency?: Latency;
   broadcast_started_at?: string;
   latency_started_at?: string;
@@ -129,9 +131,10 @@ type Capture = {
   verdicts?: UtteranceVerdict[];
   excluded?: number[];
   passed: boolean;
+  judgeSkipped: boolean;
 };
 
-async function readSamples({dir, verdicts, excluded, passed}: Capture) {
+async function readSamples({dir, verdicts, excluded, passed, judgeSkipped}: Capture) {
   const [timeline, savedSummary] = await Promise.all([
     readJson<{ steps?: TimelineStep[] }>(dir, "timeline.json"),
     readJson<LatencySummary>(dir, "latency_summary.json"),
@@ -167,11 +170,14 @@ async function readSamples({dir, verdicts, excluded, passed}: Capture) {
     const tail = asrTail.get(index);
     if (tail !== undefined) asrTailByPath.push({ actualPath, milliseconds: tail });
     if (summary?.enabled === false || excludedIndices.has(index)) continue;
+    const text = step?.text ?? recorded.text;
+    if (judgeSkipped && typeof text === "string" &&
+        text.normalize("NFKC").trim().replace(/[.!?。]+$/, "").replace(/[\s,，、。!?]/g, "") === "小翼管家") continue;
 
     const row = { ...step?.latency, ...recorded };
     // Status-only replies are a diagnostic count, independent of the WSS sample.
     if (actualPath === "slow" && row.cloud?.wss_output_status === "status_only") wss.statusOnlyCount++;
-    if (verdicts ? verdicts[index - 1] !== "passed" : !passed) continue;
+    if (!judgeSkipped && (verdicts ? verdicts[index - 1] !== "passed" : !passed)) continue;
     if (actualPath === "slow") {
       const { ms } = controlWssLatency(row);
       if (ms !== undefined) wss.values.push(ms);
@@ -212,13 +218,15 @@ async function calculateLatency(job: JobMeta) {
     const dir = currentCaseDirectory(result, current);
     if (!dir) continue;
     const manual = getManualCaseVerdict(job, id);
+    const status = getJobCaseStatus(result, current, job.status, manual);
     // Older captures may have just a case verdict. Never infer a pass for
     // an unjudged step when per-utterance results are available.
     captures.push({
       dir,
       verdicts: manual ? undefined : byCase?.[id],
       excluded: stats?.control_excluded[id],
-      passed: manual ? manual === "passed" : !!byCase && getJobCaseStatus(result, current, job.status) === "passed",
+      passed: status === "passed" && (!!manual || !!byCase),
+      judgeSkipped: status === "skipped" && (current ? current.device_status === "done" : !!result?.judge_skip_reason),
     });
   }
   const metrics = await aggregate(captures);
