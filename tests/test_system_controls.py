@@ -161,6 +161,9 @@ def test_system_case_sends_context_readbacks_and_frames_to_model(tmp_path, monke
     content = model.call_args.args[1][0]["content"]
     assert [item["type"] for item in content] == ["text", "image_url", "image_url"]
     prompt = content[0]["text"]
+    assert "忽略语音助手对话框、气泡和浮层中的转写、回复及执行状态文案" in prompt
+    assert "只有助手回复、缺少独立的操作证据时，判 failed" in prompt
+    assert "核对对话框是否实际打开或关闭等可见状态" in prompt
     assert "截图足以确认成功或失败时，以截图为准" in prompt
     assert "仅当截图缺失或无法判断某项预期时，才用对应轮次的设备前后读数" in prompt
     sent = json.loads(prompt.split("用例上下文和设备实测值（JSON）：\n", 1)[1].split("\n期望内容", 1)[0])
