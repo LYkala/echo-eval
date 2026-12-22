@@ -3,6 +3,7 @@ from collections import Counter
 from math import isfinite
 
 from echo_eval.judge.dialogue_links import device_ms, scope, verified_response
+from echo_eval.runner.dialogue_diagnostics import MISSING
 
 THRESHOLD = 80
 COLUMNS = ("问答结果", "问答原因", "尾音至末次终稿(ms)", "末次终稿至首播(ms)", "首播至首音(ms)",
@@ -93,6 +94,8 @@ def decide(meta, asr, timing):
     if meta.get("missing_asr_kind") == "empty_final" and not meta.get("asr_text"):
         return "失败", "空识别"
     if asr.get("status") != "scored" or not asr.get("reference_units"):
+        if not meta.get("asr_text") and (meta.get("window_diagnostics") or {}).get("asr_log") == MISSING:
+            return "待确认", MISSING
         return "待确认", "识别证据不足"
     if not asr.get("text"):
         return "失败", "空识别"

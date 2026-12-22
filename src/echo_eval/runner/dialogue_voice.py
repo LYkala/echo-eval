@@ -15,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import mkdtemp
 
+from echo_eval.runner import dialogue_diagnostics
+from echo_eval.runner.dialogue_text import compact, joined_parts, text_events, utf16_length
 from echo_eval.runner.voice_clock import device_event_ms
 
 from echo_eval.cases.dialogue_cases import load_dialogue_cases
@@ -191,21 +193,6 @@ def wake_latency(events, wake):
     return None
 
 
-def joined_parts(rows):
-    last = rows[-1]
-    count = last.get("parts", 1)
-    if type(count) is not int or not 1 <= count <= len(rows):
-        return None
-    parts = {}
-    for e in rows:
-        i, text = e.get("part", 1), e.get("text")
-        if (type(i) is not int or not 1 <= i <= count or e.get("parts", 1) != count
-                or not isinstance(text, str) or (i in parts and parts[i] != text)):
-            return None
-        parts[i] = text
-    return "".join(parts[i] for i in range(1, count + 1)) if len(parts) == count else None
-
-
 def same_reply(final, event):
     if final.get("session_id") and event.get("session_id") != final["session_id"]:
         return False
@@ -218,6 +205,7 @@ def same_reply(final, event):
 
 
 def final_groups(events):
+    events = text_events(events)
     groups = {}
     native = {asr_revision(e) for e in events if e["event"] == "ASR_FINAL"
               and e.get("capture_source") != "s50_asr_dump" and e.get("complete") is not False}
@@ -367,6 +355,7 @@ def evidence(events, expected, wake=None, require_identity=False, playback_owner
     received_asr = sum(e["event"] in asr_events for e in events)
     if require_identity or (wake and wake.get("event") == "WAKE_DETECTED"):
         events = [e for e in events if request_scope(e, wake) == "本次请求"]
+    events = text_events(events)
     reference = normalized(expected)
     outputs = [e for e in events if e["event"] == "TTS_FIRST_OUTPUT"]
     candidates = []
@@ -411,6 +400,8 @@ def evidence(events, expected, wake=None, require_identity=False, playback_owner
                         if e["event"] == "TTS_FIRST_OUTPUT"))
         note = ("窗口内有多个正文 ASR 结果，无法唯一关联设备回复" if choices else
                 "仅识别并回复了唤醒词，未识别正文" if result["wake_only_output"] else
+                dialogue_diagnostics.MISSING if incomplete and any(
+                    e["event"] == "ASR_FINAL" and compact(e) and e["text_length"] > 0 for e in events) else
                 "ASR 文本分片不完整" if incomplete else "仅见独立唤醒词转写" if transcripts else
                 "收到 ASR_FINAL，终稿文本为空" if empty_final else "窗口内未见可用的 ASR_FINAL")
         if not choices and not incomplete:
@@ -578,6 +569,30 @@ def dump_final_event(line, wake, since_ms):
     return dict(event="ASR_FINAL", complete=True, text=row["text"], turn=row["turn"], session_id=row["sessionId"],
                 request_id=row["requestId"], generation=row["generation"], capture_source="s50_asr_dump",
                 revision=str(row.get("revision", "")), observed_at_ms=row["observedAtMillis"])
+
+
+def compatible_dump_finals(dumps, events):
+    """A dump lacks run and text_id. Never use it to override conflicting timing evidence."""
+    headers = {}
+    for event in events:
+        if event.get("event") == "ASR_FINAL" and compact(event):
+            headers.setdefault(asr_revision(event), []).append(event)
+    if not headers:
+        return dumps
+    accepted = []
+    for dump in dumps:
+        key = asr_revision(dump)
+        rows = headers.get(key, [])
+        if rows:
+            scope = {(e.get("run"), e.get("utterance"), e.get("text_id")) for e in rows}
+            if (len(scope) != 1 or None in next(iter(scope)) or not key[-1]
+                    or any(e.get("complete") is not True or e["text_length"] != utf16_length(dump["text"])
+                           or any(e.get(k) for k in ("gap", "suppressed", "interrupted", "afterAudioClosed"))
+                           for e in rows)
+                    or any(asr_revision(d) == key and d["text"] != dump["text"] for d in dumps)):
+                continue
+        accepted.append(dump)
+    return accepted
 
 
 def recover_monitor_records(stream, events, wake, since_ms, excluded):
@@ -1366,7 +1381,15 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                             out.write(line + "\n")
             except (OSError, ValueError, AdbError) as exc:
                 result["aisf_file_note"] = str(exc)
-        result["question_event_index"] = None if question_start is None else question_start - start
+        # Keep stream markers in raw coordinates. Normalize each side separately
+        # so late payloads cannot complete a header from the previous question.
+        if question_start is not None:
+            boundary = question_start - start
+            prefix = text_events(events[:boundary])
+            events = prefix + text_events(events[boundary:])
+            result["question_event_index"] = len(prefix)
+        else:
+            result["question_event_index"] = None
         scoring_events = [e for e in events if utterance_key(e) not in excluded]
         boundary = result["question_event_index"]
         scoring_index = None if boundary is None else sum(utterance_key(e) not in excluded for e in events[:boundary])
@@ -1379,6 +1402,11 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                 result["wer_note"] = "；".join(filter(None, (result.get("wer_note"), str(exc))))
         result["observe_seconds"] = args.observe
         result["speech_offset_ms"] = row.metadata.get("speechOffsetMs")
+        if result["question_playback_completed"] and scoring_index is not None:
+            diagnostic = dialogue_diagnostics.observe(result, scoring_events[scoring_index:])
+            result["window_diagnostics"] = diagnostic
+            if diagnostic["asr_log"] == dialogue_diagnostics.MISSING:
+                action("本轮 " + dialogue_diagnostics.WARNING)
         try:
             analyze_first_sound(directory, result, result["speech_offset_ms"])
         except (OSError, ValueError) as exc:
@@ -1871,8 +1899,12 @@ def review_case_scores(directory, rounds, adb, monitor_events=(), single=False):
         path = paths[i]
         timeline = path / "timeline.json"
         events = json.loads(timeline.read_text("utf-8-sig")) if timeline.is_file() else []
-        timelines.append(events)
-        windows.append(events[r["question_event_index"]:] if isinstance(r.get("question_event_index"),int) else [])
+        boundary = r.get("question_event_index")
+        window = events[boundary:] if type(boundary) is int else []
+        timelines.append(events[:boundary] + text_events(window) if type(boundary) is int else events)
+        windows.append(window)
+        if r.get("question_playback_completed") and "window_diagnostics" not in r:
+            r["window_diagnostics"] = dialogue_diagnostics.observe(r, window)
         wake = r.get("wake_event") or {}
         start = r.get("question_device_start_ms")
         end = rounds[i+1].get("question_device_start_ms") if i+1 < len(rounds) else None
@@ -1893,8 +1925,6 @@ def review_case_scores(directory, rounds, adb, monitor_events=(), single=False):
                 if e and e["observed_at_ms"] < end:
                     found.append(dict(e, offline_dump=True, order_ms=e["observed_at_ms"]))
         extra.append(found)
-        if found:
-            r["asr_dump_finals"] = found
     # The turn recorder closes between PC questions; the continuous S50 collector
     # also sees and timestamps late finals, captions and actual player transitions.
     from bisect import bisect_right
@@ -1925,6 +1955,14 @@ def review_case_scores(directory, rounds, adb, monitor_events=(), single=False):
                 known.add(key)
                 if e["event"] == "ASR_FINAL":
                     augmented.add(i)
+    # The continuous monitor may redeliver a compact header stripped from
+    # the turn's scoring view or supply the missing DEBUG payload.
+    for i, window in enumerate(windows):
+        if extra[i]:
+            extra[i] = compatible_dump_finals(extra[i], window)
+            if extra[i]:
+                rounds[i]["asr_dump_finals"] = extra[i]
+        windows[i] = text_events(window)
     for i in augmented:
         rec = rounds[i]
         copy = dict(rec)
@@ -2552,6 +2590,7 @@ def save_summary(batch, cases, records, stopped, *, audio_checks=None):
                         played_rounds=sum(played(r) for r in records),
                         skipped_in_finished_cases=sum(len(c.rounds) - played(r) for c, r in zip(cases, records)
                                                       if r["outcome"] != "in_progress"))
+    round_counts["window_diagnostics"] = dialogue_diagnostics.summary(records)
     if has_matching:
         reviewed = [t for r in records for t in r.get("rounds",[r]) if t.get("attribution")]
         from echo_eval.judge.dialogue_links import match_summary

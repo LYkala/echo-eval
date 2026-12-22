@@ -378,6 +378,14 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
     if command == "pause" or supports_resume:
         (folder / "pause").touch()
     check_stop()
+    if voice and env.pop("ECHO_EVAL_DIALOGUE_DEBUG_TIMING", None) == "1":
+        # Keep the undo action in the parent, even when a stop kills the capture worker.
+        from echo_eval.runner.dialogue_text import debug_timing
+        try:
+            adb = AdbClient(cfg.adb.resolved_serial, cfg.adb.adb_path)
+            resources.enter_context(debug_timing(adb))
+        except AdbError:
+            agent_log("未能初始化调试日志，沿用当前采集方式。", level="WARN")
     write_json(marker, {"job": job, "state": "executing", "parentBound": bool(_worker_job_handle)})
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     if os.name == "nt" and os.environ.get(SESSION_ENV):
@@ -401,6 +409,13 @@ def upload_results(client: CloudClient, job: dict, folder: Path, progress: dict,
 
 
 def log_case_errors(job: dict, folder: Path, progress: dict, seen: set[str]) -> None:
+    warning_key = "dialogue-voice:compact-without-text"
+    if job.get("taskType") == "dialogue-voice" and warning_key not in seen:
+        batch = next((folder / "captures").glob("voice-*"), None)
+        if batch and (read_json(batch / "summary.json").get("window_diagnostics") or {}).get("compact_without_text"):
+            from echo_eval.runner.dialogue_diagnostics import WARNING
+            agent_log(f"任务 {job['id']} 有问句{WARNING}", level="WARN")
+            seen.add(warning_key)
     for row in progress.get("cases", []):
         case_id = row.get("case_id")
         if row.get("status") != "error" or not case_id or case_id in seen:
