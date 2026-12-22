@@ -754,6 +754,7 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
         "skip_launch_ads": bool(c.run.skip_launch_ads),
         "use_text_interface": bool(c.run.use_text_interface),
         "recording_enabled": bool(c.run.recording_enabled),
+        "capture_backend": "scrcpy" if c.capture.use_scrcpy else "screenrecord",
         "mute_after_case": bool(c.run.mute_after_case),
         "wake_text": str(c.run.wake_text or "小翼管家"),
         "wake_wait_sec": float(c.run.wake_wait_sec),

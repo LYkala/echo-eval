@@ -247,6 +247,8 @@ def case_rows(client: CloudClient, job: dict, folder: Path, progress: dict, done
         if oversized:
             result["evidence_warning"] = f"以下证据超过上传上限，已保存在现场：{', '.join(oversized)}"
         status = row["status"]
+        if status == "skipped" and row.get("device_status") == "done" and row.get("judge_label"):
+            result["judge_skip_reason"] = row["judge_label"]
         result["passed"] = status == "passed" if status in {"passed", "failed"} else None
         results.append(result)
     return results

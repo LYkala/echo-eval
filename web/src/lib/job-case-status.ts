@@ -44,6 +44,7 @@ export function getJobCaseStatus(
   if (result?.passed === true) return "passed";
   if (result?.error) return "error";
   if (result?.passed === false) return "failed";
+  if (result?.judge_skip_reason) return "skipped";
 
   const started = hasJobCaseStarted(result, progress);
   if (started && jobStatus === "cancelled") return "cancelled";

@@ -128,6 +128,38 @@ def adb_clock(monkeypatch):
     return clock
 
 
+def test_screenrecord_uses_requested_bit_rate_and_waits_for_output(monkeypatch, adb_clock):
+    adb = AdbClient("test-device", adb_path="adb")
+    process = Mock()
+    process.poll.return_value = None
+    popen = Mock(return_value=process)
+    monkeypatch.setattr(adb_module.subprocess, "Popen", popen)
+    shell = Mock(side_effect=[CompletedProcess([], 1, "", ""), CompletedProcess([], 0, "", "")])
+    monkeypatch.setattr(adb, "shell", shell)
+    remote = "/sdcard/echo_eval/screen capture.mp4"
+
+    assert adb.screenrecord_start(remote, 180, bit_rate=2_000_000) is process
+    assert split(popen.call_args.args[0][-1]) == [
+        "screenrecord", "--time-limit", "180", "--bit-rate", "2000000", remote,
+    ]
+    adb.wait_screenrecord_started(process, remote)
+    assert adb_clock.now == 0.25
+    assert split(shell.call_args.args[0]) == ["test", "-s", remote]
+
+
+def test_screenrecord_reports_encoder_failure_before_dispatch(monkeypatch):
+    adb = AdbClient("test-device", adb_path="adb")
+    process = Mock(returncode=1)
+    process.poll.return_value = 1
+    process.communicate.return_value = ("", "unable to configure codec")
+    shell = Mock()
+    monkeypatch.setattr(adb, "shell", shell)
+
+    with pytest.raises(AdbError, match="screenrecord 失败 .*unable to configure codec"):
+        adb.wait_screenrecord_started(process, "/sdcard/capture.mp4")
+    shell.assert_not_called()
+
+
 def test_connect_checks_ready_state_after_final_attempt(monkeypatch, adb_clock):
     adb = AdbClient("192.0.2.42:5555", adb_path="adb")
     calls = []

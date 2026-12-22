@@ -455,7 +455,7 @@ test("an appointed sec-control run passes its disabled recording setting to the 
   await dataset("sec-control");
   const response = await schedule({
     datasetId: "sec-control",
-    params: { recording_enabled: false },
+    params: { recording_enabled: false, asr_semantic_enabled: true },
   });
   assert.equal(response.status, 200);
   const { id } = await response.json();
@@ -464,6 +464,36 @@ test("an appointed sec-control run passes its disabled recording setting to the 
   const { job } = await a("claim");
   assert.equal(job.id, id);
   assert.equal(job.params.recording_enabled, false);
+  assert.equal(readJob(id).params.asr_semantic_enabled, false);
+
+  const reason = "录屏和截图已关闭，跳过 GUI 评判";
+  await a("finish", {
+    id, claimId: job.claimId, exitCode: 0,
+    progress: { cases: [{
+      index: 1, case_id: "one", name: "one", status: "skipped", device_status: "done",
+      judge_status: "skipped", judge_label: reason,
+    }] },
+    results: [{ case_id: "one", name: "one", passed: null, judge_skip_reason: reason }],
+  });
+  const completed = readJob(id);
+  assert.equal(completed.progress.done, 1);
+  assert.deepEqual([completed.passed, completed.failed, completed.errors], [0, 0, 0]);
+  assert.equal(completed.results[0].judge_skip_reason, reason);
+});
+
+test("a sec-control run passes its chosen recording backend to the Agent", async t => {
+  const { a } = await devices(t);
+  await dataset("sec-control");
+  const response = await runs.POST(request({
+    agentId: "s50-a", datasetId: "sec-control", backend: "mock",
+    params: { recording_enabled: true, capture_backend: "screenrecord", use_text_interface: true },
+  }));
+  assert.equal(response.status, 200);
+  const { id } = await response.json();
+  const { job } = await a("claim");
+  assert.equal(job.id, id);
+  assert.equal(job.params.recording_enabled, true);
+  assert.equal(job.params.capture_backend, "screenrecord");
 });
 
 test("a missing target, invalid date, past time or demo must not start an immediate job", async t => {

@@ -258,13 +258,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         status = (
             "PASS"
             if r.passed is True
-            else ("FAIL" if r.passed is False else "ERROR")
+            else ("FAIL" if r.passed is False else "SKIP JUDGE" if r.judge_skip_reason else "ERROR")
         )
-        extra = f" err={r.error}" if r.error else ""
+        extra = f" err={r.error}" if r.error else f" {r.judge_skip_reason}".rstrip()
         print(f"[{status}] {r.case_id} {r.name} dir={r.run_dir or '-'}{extra}")
     print(
         f"summary: passed={summary.passed_count} failed={summary.failed_count} "
-        f"errors={summary.error_count}"
+        f"errors={summary.error_count} judge_skipped={summary.judge_skipped_count}"
     )
     if summary.summary_path:
         print(f"summary_path: {summary.summary_path}")

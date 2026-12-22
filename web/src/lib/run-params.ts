@@ -3,6 +3,8 @@ import path from "path";
 import { pythonChildEnv } from "./python-env";
 import { repoRoot } from "./paths";
 
+export type CaptureBackend = "scrcpy" | "screenrecord";
+
 /** Flat overrides the console can pass for a single job (not written to device.yaml). */
 export type RunParamOverrides = {
   dialogue_voiceprint?: boolean;
@@ -13,6 +15,7 @@ export type RunParamOverrides = {
   step_wait_sec?: number;
   head_delay_sec?: number;
   recording_enabled?: boolean;
+  capture_backend?: CaptureBackend;
   tail_sec?: number;
   fps?: number;
   judge_frame_change_threshold_pct?: number;
@@ -46,6 +49,7 @@ export type RunParamDefaults = {
   step_wait_sec: number;
   head_delay_sec: number;
   recording_enabled: boolean;
+  capture_backend: CaptureBackend;
   tail_sec: number;
   fps: number;
   judge_frame_change_threshold_pct: number;
@@ -79,6 +83,7 @@ const FALLBACK_DEFAULTS: RunParamDefaults = {
   step_wait_sec: 3,
   head_delay_sec: 1,
   recording_enabled: true,
+  capture_backend: "scrcpy",
   tail_sec: 0,
   fps: 1,
   judge_frame_change_threshold_pct: 5,
@@ -140,6 +145,7 @@ export function readRunParamDefaults(): RunParamDefaults {
       step_wait_sec: Number(raw.step_wait_sec ?? FALLBACK_DEFAULTS.step_wait_sec),
       head_delay_sec: Number(raw.head_delay_sec ?? FALLBACK_DEFAULTS.head_delay_sec),
       recording_enabled: raw.recording_enabled ?? FALLBACK_DEFAULTS.recording_enabled,
+      capture_backend: raw.capture_backend === "screenrecord" ? "screenrecord" : FALLBACK_DEFAULTS.capture_backend,
       tail_sec: Number(raw.tail_sec ?? FALLBACK_DEFAULTS.tail_sec),
       fps: Number(raw.fps ?? FALLBACK_DEFAULTS.fps),
       judge_frame_change_threshold_pct: raw.judge_frame_change_threshold_pct ?? FALLBACK_DEFAULTS.judge_frame_change_threshold_pct,
@@ -199,6 +205,9 @@ export function sanitizeOverrides(input: RunParamOverrides | null | undefined): 
   if (typeof input.wake_check_enabled === "boolean") out.wake_check_enabled = input.wake_check_enabled;
   if (typeof input.asr_semantic_enabled === "boolean") out.asr_semantic_enabled = input.asr_semantic_enabled;
   if (typeof input.recording_enabled === "boolean") out.recording_enabled = input.recording_enabled;
+  if (input.capture_backend === "scrcpy" || input.capture_backend === "screenrecord") {
+    out.capture_backend = input.capture_backend;
+  }
   const quiet = input.dialogue_reply_quiet_sec;
   if (typeof quiet === "number" && Number.isSafeInteger(quiet) && quiet >= 1) out.dialogue_reply_quiet_sec = quiet;
   const threshold = input.judge_frame_change_threshold_pct;

@@ -56,7 +56,7 @@ def _recompute(data: dict[str, Any]) -> None:
     data["done"] = sum(
         1
         for c in cases
-        if c.get("status") in ("passed", "failed", "error")
+        if c.get("status") in ("passed", "failed", "error", "skipped")
         and c.get("device_status") in ("done", "error")
         and c.get("judge_status") in ("passed", "failed", "error", "skipped")
     )

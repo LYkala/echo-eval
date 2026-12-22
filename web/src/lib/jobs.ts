@@ -67,6 +67,7 @@ export type JobCaseResult = {
   run_dir: string;
   error?: string;
   evidence_warning?: string;
+  judge_skip_reason?: string;
   report_path?: string;
   evaluation_path?: string;
   path_labels?: string[];
@@ -579,6 +580,7 @@ export function harvestJobResults(job: JobMeta, includeMetrics = true): JobCaseR
       error: c.error || previousAttempt?.error || (c.status === "error"
         ? (c.device_status === "error" ? c.device_label : c.judge_label)
         : undefined),
+      judge_skip_reason: c.status === "skipped" && device === "done" ? c.judge_label : previousAttempt?.judge_skip_reason,
       path_labels: c.path_labels ?? previousAttempt?.path_labels,
       started_at: c.started_at || previousAttempt?.started_at,
       finished_at: c.finished_at || previousAttempt?.finished_at,
@@ -682,7 +684,7 @@ export function mergeProgressForRerun(
   ).length;
   const done = cases.filter(
     (c) =>
-      ["passed", "failed", "error"].includes(c.status) &&
+      ["passed", "failed", "error", "skipped"].includes(c.status) &&
       ["done", "error"].includes(c.device_status || "") &&
       ["passed", "failed", "error", "skipped"].includes(c.judge_status || "")
   ).length;
@@ -1270,7 +1272,7 @@ export function createAndStartJob(opts: {
   const backend = opts.backend || "auto";
   const params = sanitizeOverrides(opts.params);
   if (cloudMode() && taskType === "sec-control" && !params.use_text_interface) {
-    params.asr_semantic_enabled ??= true;
+    params.asr_semantic_enabled = params.recording_enabled !== false && params.asr_semantic_enabled !== false;
   } else {
     delete params.asr_semantic_enabled;
   }
@@ -1759,7 +1761,7 @@ export function rerunJobOverwrite(
     if (!latest.error && interrupted) {
       latest.error = interruptionReason;
     } else if (!latest.error && code === 2) {
-      const rerunErrors = newRows.filter((row) => row.passed === null).length;
+      const rerunErrors = newRows.filter((row) => row.passed === null && !row.judge_skip_reason).length;
       latest.error = `本次重跑已完成，${rerunErrors} 条用例执行出错。可筛选「错误」查看详情。`;
     }
     writeFinishedJob(latest);

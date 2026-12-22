@@ -426,8 +426,10 @@ function mergeResults(job: JobMeta, incoming: JobCaseResult[]) {
     if (typeof row?.case_id !== "string" || row.case_id.length > 250) continue;
     const { case_id, name, passed, error, started_at, finished_at, path_labels } = row;
     const evidence_warning = typeof row.evidence_warning === "string" ? row.evidence_warning.slice(0, 2000) : undefined;
+    const judge_skip_reason = passed === null && typeof row.judge_skip_reason === "string"
+      ? row.judge_skip_reason.slice(0, 2000) : undefined;
     const run_dir = remapCase(job, case_id);
-    const result = { case_id, name, passed, error, evidence_warning, started_at, finished_at, path_labels, run_dir };
+    const result = { case_id, name, passed, error, evidence_warning, judge_skip_reason, started_at, finished_at, path_labels, run_dir };
     rows.set(case_id, { ...result, asrReview: prepareAsrReview(job, result) });
   }
   job.results = Array.from(rows.values());

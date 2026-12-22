@@ -23,6 +23,7 @@ import { aggregateJobMetrics } from "@/lib/metrics-aggregate";
 import type { RemoteRun } from "@/lib/cloud-mode";
 import { evaluationLabels, isEvaluationLabel, type EvaluationLabel } from "@/lib/evaluation-label";
 import type { JobMeta, JobPauseState } from "@/lib/jobs";
+import type { CaptureBackend } from "@/lib/run-params";
 import { uploadVoice } from "@/lib/upload-voice";
 import { cn } from "@/lib/utils";
 
@@ -176,6 +177,7 @@ type RunParams = {
   step_wait_sec: number;
   head_delay_sec: number;
   recording_enabled: boolean;
+  capture_backend: CaptureBackend;
   tail_sec: number;
   fps: number;
   max_retries: number;
@@ -236,6 +238,7 @@ const PARAM_FALLBACK: RunParams = {
   step_wait_sec: 3,
   head_delay_sec: 1,
   recording_enabled: true,
+  capture_backend: "scrcpy",
   tail_sec: 0,
   fps: 1,
   max_retries: 3,
@@ -527,7 +530,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   }
 
   const libraryVoices = ttsLibrary?.voices || [];
-  const asrActive = params.asr_enabled && !params.use_text_interface;
+  const asrActive = params.recording_enabled && params.asr_enabled && !params.use_text_interface;
   const wakeActive = params.wake_enabled && !params.use_text_interface;
   const voiceSelected = datasets.find(d => d.id === datasetId)?.kind === "dialogue-voice";
   const showAsrSemantic = cloud && !voiceSelected && !params.use_text_interface;
@@ -1245,7 +1248,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   function changedRunParams() {
     const keys = Object.keys(params) as (keyof RunParams)[];
     return Object.fromEntries(keys
-      .filter((key) => key !== "wake_check_enabled" && key !== "asr_semantic_enabled" && key !== "recording_enabled" && params[key] !== paramDefaults.current[key])
+      .filter((key) => key !== "wake_check_enabled" && key !== "asr_semantic_enabled" &&
+        key !== "recording_enabled" && key !== "capture_backend" && params[key] !== paramDefaults.current[key])
       .map((key) => [key, params[key]]));
   }
 
@@ -1333,15 +1337,16 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
             : {
                 datasetId,
                 caseId: caseId || null,
-                backend: voiceSelected || modelJudgeEnabled ? "vl" : "mock",
+                backend: voiceSelected || (params.recording_enabled && modelJudgeEnabled) ? "vl" : "mock",
                 ...(cloud ? { agentId: selectedAgentId, scheduledAt } : {}),
                 ...(cloud && !voiceSelected ? { concurrency: Number(concurrency) } : {}),
                 params: {
                   ...changedRunParams(),
                   ...(!voiceSelected ? { recording_enabled: params.recording_enabled } : {}),
-                  ...(showAsrSemantic ? { asr_semantic_enabled: params.asr_semantic_enabled } : {}),
+                  ...(!voiceSelected && params.recording_enabled ? { capture_backend: params.capture_backend } : {}),
+                  ...(showAsrSemantic ? { asr_semantic_enabled: params.recording_enabled && params.asr_semantic_enabled } : {}),
                   ...(!voiceSelected && !params.use_text_interface ? { wake_enabled: params.wake_enabled } : {}),
-                  ...(!voiceSelected && wakeActive ? { wake_check_enabled: params.wake_check_enabled } : {}),
+                  ...(!voiceSelected && wakeActive ? { wake_check_enabled: params.recording_enabled && params.wake_check_enabled } : {}),
                   ...(cloud && voiceSelected && voiceprint ? {dialogue_voiceprint: true, voiceprint_grouping: voiceprintGrouping} : {}),
                   ...(cloud && voiceSelected ? {dialogue_adb_wake: dialogueAdbWake} : {}),
                   ...(cloud && voiceSelected && voiceVideo !== "agent" ? {dialogue_case_video: voiceVideo === "on"} : {}),
@@ -2091,14 +2096,15 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 <label className="flex items-center gap-2 text-sm font-medium">
                   <input
                     type="checkbox"
-                    checked={modelJudgeEnabled}
+                    checked={params.recording_enabled && modelJudgeEnabled}
+                    disabled={!params.recording_enabled}
                     onChange={(e) => setModelJudgeEnabled(e.target.checked)}
                     aria-describedby="model-judge-help"
                   />
                   开启模型评判秒控结果
                 </label>
                 <p id="model-judge-help" className="text-xs text-muted-foreground">
-                  {modelJudgeEnabled
+                  {!params.recording_enabled ? "录屏关闭时跳过 GUI 评判。" : modelJudgeEnabled
                     ? "使用「系统配置」中的 vl_eval 模型评判。"
                     : "有截图且预期结果非空时，判定 GUI 通过。"}
                 </p>
@@ -2145,8 +2151,31 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   />
                   录制 S50 屏幕
                 </label>
+                <div className="flex flex-wrap items-center gap-2 py-1">
+                  <Label htmlFor="p-recording-backend" className="text-sm">录屏方式</Label>
+                  <select
+                    id="p-recording-backend"
+                    className="rounded-md border border-input bg-background px-2 py-1.5 text-sm disabled:opacity-50"
+                    value={params.capture_backend}
+                    disabled={!params.recording_enabled}
+                    aria-describedby="recording-help"
+                    onChange={(e) => {
+                      const backend = e.target.value;
+                      if (backend === "scrcpy" || backend === "screenrecord") {
+                        setParams((prev) => ({ ...prev, capture_backend: backend }));
+                      }
+                    }}
+                  >
+                    <option value="scrcpy">scrcpy</option>
+                    <option value="screenrecord">ADB screenrecord</option>
+                  </select>
+                </div>
                 <p id="recording-help" className="text-xs text-muted-foreground">
-                  关闭后，GUI 判分使用首句执行前和各句执行后的截图，设备日志和时延照常采集。离线 ASR 截图评判和录屏音轨 MOS 需要录屏。
+                  {!params.recording_enabled
+                    ? "关闭后全程无录屏、无截图，跳过 GUI 评判和 ASR 转写语义评判。设备日志和时延照常采集。"
+                    : params.capture_backend === "screenrecord"
+                      ? "S50 录制无声视频，每条用例最多 180 秒。录制完成后通过 ADB 拉取，再抽帧评判。"
+                      : "通过 scrcpy 将画面传到现场笔记本并保存。"}
                 </p>
               </div>
               <div className="grid gap-3 sm:grid-cols-2 2xl:grid-cols-4">
@@ -2229,7 +2258,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               {!params.use_text_interface && (
                 <p className="text-xs text-muted-foreground">
                   {wakeActive ? "唤醒时优先随机播放一条已上传的录音，无可用录音时用 TTS 播放唤醒词。" : ""}
-                  ASR 准确率默认离线抽帧，MOS 默认从录屏取音频。
+                  {params.recording_enabled ? "ASR 准确率默认离线抽帧。" : ""}
+                  {params.recording_enabled && params.capture_backend === "screenrecord"
+                    ? "使用 ADB screenrecord 时，自动音源模式下的 MOS 通过现场麦克风采音。"
+                    : params.recording_enabled ? "MOS 默认从录屏取音频。" : ""}
                 </p>
               )}
               {showAsrSemantic && (
@@ -2237,7 +2269,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   <label className="flex items-center gap-2 text-sm">
                     <input
                       type="checkbox"
-                      checked={params.asr_semantic_enabled}
+                      checked={params.recording_enabled && params.asr_semantic_enabled}
+                      disabled={!params.recording_enabled}
                       onChange={(e) => setBoolParam("asr_semantic_enabled", e.target.checked)}
                       aria-describedby="asr-semantic-help"
                     />
@@ -2253,7 +2286,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   <input
                     type="checkbox"
                     checked={asrActive}
-                    disabled={params.use_text_interface}
+                    disabled={params.use_text_interface || !params.recording_enabled}
                     onChange={(e) => setBoolParam("asr_enabled", e.target.checked)}
                   />
                   ASR 准确率
@@ -2370,14 +2403,16 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                       <label className="flex items-center gap-2 text-sm">
                         <input
                           type="checkbox"
-                          checked={params.wake_check_enabled}
+                          checked={params.recording_enabled && params.wake_check_enabled}
+                          disabled={!params.recording_enabled}
                           onChange={(e) => setBoolParam("wake_check_enabled", e.target.checked)}
                           aria-describedby="wake-check-help"
                         />
                         使用模型确认唤醒
                       </label>
                       <p id="wake-check-help" className="text-xs text-muted-foreground">
-                        取消勾选后，唤醒词播完等待 2 秒，再播放第一句语料。
+                        {params.recording_enabled ? "取消勾选后，唤醒词播完等待 2 秒，再播放第一句语料。"
+                          : "录屏关闭时直接播放唤醒词，等待 2 秒后播放第一句语料。"}
                       </p>
                     </div>
                     <div className="space-y-1">
@@ -2387,7 +2422,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                         type="number"
                         min={0}
                         step={0.5}
-                        disabled={!params.wake_check_enabled}
+                        disabled={!params.recording_enabled || !params.wake_check_enabled}
                         value={params.wake_wait_sec}
                         onChange={(e) => setParam("wake_wait_sec", e.target.value)}
                       />

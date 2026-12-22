@@ -15,6 +15,7 @@ export type AsrReview = { key: string; pending?: boolean; fallback?: boolean };
 
 export function semanticEnabled(job: JobMeta) {
   return !!job.remote && !job.demo && (job.taskType ?? "sec-control") === "sec-control" &&
+    job.params?.recording_enabled !== false &&
     !job.params?.use_text_interface && job.params?.asr_semantic_enabled !== false;
 }
 
@@ -33,8 +34,12 @@ function saveJson(file: string, data: unknown) {
 
 function readInput(job: JobMeta, row: JobCaseResult) {
   const dir = row.run_dir;
-  if (!dir || !semanticEnabled(job) || !path.resolve(dir).startsWith(
+  if (!dir || row.judge_skip_reason || !semanticEnabled(job) || !path.resolve(dir).startsWith(
     path.join(jobsRoot(), safeId(job.id), "attempts") + path.sep)) return;
+  const frames = path.join(dir, "frames");
+  if (!fs.existsSync(frames) || !fs.readdirSync(frames, { withFileTypes: true }).some(
+    entry => entry.isFile() && /\.(jpg|jpeg|png|webp)$/i.test(entry.name),
+  )) return;
   const summaryPath = path.join(dir, "latency_summary.json");
   const summary = json<Summary>(summaryPath) ?? json<{ latency?: Summary }>(path.join(dir, "run_meta.json"))?.latency;
   const tail = summary?.asr_tail;
@@ -44,14 +49,15 @@ function readInput(job: JobMeta, row: JobCaseResult) {
   if (!meta || meta.case_id !== row.case_id || meta.input_mode === "text") return;
   const steps: Step[] = meta.steps?.length ? meta.steps :
     (meta.rounds ?? []).flatMap(r => (r.utterances ?? []).map(text => ({ text })));
-  const timeline = json<{steps?: Step[]}>(path.join(dir, "timeline.json"))?.steps;
+  const timeline = json<{steps?: Step[]; recording_enabled?: boolean}>(path.join(dir, "timeline.json"));
+  if (timeline?.recording_enabled === false) return;
   const pairs: Pair[] = [];
   const seen = new Set<number>();
   for (const u of tail.utterances) {
     if (!u || typeof u.index !== "number" || !Number.isInteger(u.index) || u.index < 1 || seen.has(u.index)) return;
     seen.add(u.index);
     const step = steps[u.index - 1];
-    const recorded = timeline?.[u.index - 1];
+    const recorded = timeline?.steps?.[u.index - 1];
     if (!step || !step.text || (u.text != null && u.text !== step.text) ||
         (recorded && (recorded.text !== step.text || recorded.index !== u.index ||
           (recorded.source_row != null && step.source_row != null && recorded.source_row !== step.source_row) ||

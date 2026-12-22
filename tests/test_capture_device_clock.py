@@ -214,10 +214,14 @@ def test_capture_reads_device_clock_on_each_side_of_playback(tmp_path, monkeypat
     assert second["after"]["screen_brightness"]["value"] == 128
 
 
-def test_text_broadcast_uses_intent_start_as_latency_start(tmp_path, monkeypatch, stub_live_device_logcat):
+@pytest.mark.parametrize("backend", ["scrcpy", "screenrecord"])
+def test_text_broadcast_uses_intent_start_as_latency_start(tmp_path, monkeypatch, stub_live_device_logcat, backend):
     config_path = tmp_path / "device.yaml"
     config_path.write_text("adb:\n  host: test-device\nrun:\n  use_text_interface: true\n", encoding="utf-8")
     cfg = load_config(config_path)
+    apply_runtime_overrides(cfg, {"capture_backend": backend})
+    assert public_run_defaults(cfg)["capture_backend"] == backend
+    assert export_config_dict(cfg)["capture"]["backend"] == backend
     cfg.capture.local_dir = str(tmp_path / "captures")
     cfg.run.head_delay_sec = 0
     cfg.run.tail_sec = 1
@@ -268,6 +272,22 @@ def test_text_broadcast_uses_intent_start_as_latency_start(tmp_path, monkeypatch
         )
         return {"stop_requested": True}
 
+    adb_recording = Mock()
+    if backend == "screenrecord":
+        def start_adb_recording(*args, **kwargs):
+            events.append("record")
+            return adb_recording
+
+        def pull_recording(_remote, local):
+            events.append("pull")
+            local.write_bytes(b"screenrecord evidence")
+
+        adb.screenrecord_start.side_effect = start_adb_recording
+        adb.wait_screenrecord_started.side_effect = lambda *_: events.append("ready")
+        adb.screenrecord_stop.return_value = True
+        adb.screenrecord_wait.side_effect = finish_recording
+        adb.pull.side_effect = pull_recording
+
     adb.device_system_time.side_effect = read_clock
     adb.send_sec_control_text.side_effect = lambda text: events.append(("broadcast", text))
     monkeypatch.setattr(excel_runner, "AdbClient", Mock(return_value=adb))
@@ -286,14 +306,24 @@ def test_text_broadcast_uses_intent_start_as_latency_start(tmp_path, monkeypatch
         "TEXT-001", "文字指令", steps=[CaseStep("滑动到播客", wait_sec=0), CaseStep("返回", wait_sec=0)],
         expected="进入播客页\n回到上一级",
     )
-    capture = excel_runner.capture_one_case(case, cfg, extract_frames_flag=False)
+    capture = excel_runner.capture_one_case(case, cfg)
+    assert capture.local_video.is_file()
+    if backend == "screenrecord":
+        remote, duration = adb.screenrecord_start.call_args.args
+        assert 0 < duration <= 180
+        assert adb.screenrecord_start.call_args.kwargs["bit_rate"] == 2_000_000
+        adb.wait_screenrecord_started.assert_called_once_with(adb_recording, remote)
+        adb.screenrecord_wait.assert_called_once_with(adb_recording, duration_sec=0)
+        excel_runner.probe_has_audio.assert_not_called()
     assert events == [
-        "logcat ready", "clock", "record", "snapshot", "clock", ("broadcast", "滑动到播客"), "clock", ("wait", 2.0), "snapshot",
+        "logcat ready", "clock", "record", *(["ready"] if backend == "screenrecord" else []),
+        "snapshot", "clock", ("broadcast", "滑动到播客"), "clock", ("wait", 2.0), "snapshot",
         "snapshot", "clock", ("broadcast", "返回"), "clock", ("wait", 2.0), "snapshot",
-        ("wait", 1.0), "finalize recording", "close logcat",
+        ("wait", 1.0), "finalize recording", "close logcat", *(["pull"] if backend == "screenrecord" else []),
     ]
     timeline = json.loads((capture.run_dir / "timeline.json").read_text(encoding="utf-8"))
     assert timeline["input_mode"] == "text"
+    assert timeline["capture_backend"] == backend
     assert timeline["wake"] is None
     step = timeline["steps"][0]
     assert step["broadcast_started_at"] == "2020-01-01T08:00:00.250000+08:00"
@@ -304,8 +334,18 @@ def test_text_broadcast_uses_intent_start_as_latency_start(tmp_path, monkeypatch
     assert capture.tts_meta == []
 
     judge = Mock(return_value={"passed": True})
+    def write_frame(_video, folder, **_kwargs):
+        folder.mkdir()
+        frame = folder / "frame_001.jpg"
+        frame.write_bytes(b"image evidence")
+        return [frame]
+    extract = Mock(side_effect=write_frame)
+    monkeypatch.setattr(excel_runner, "extract_frames", extract)
     monkeypatch.setattr(excel_runner, "judge_images", judge)
     assert excel_runner.judge_one_capture(capture, cfg).passed is True
+    extract.assert_called_once_with(
+        capture.local_video, capture.run_dir / "frames", fps=cfg.capture.fps, ffmpeg_path=cfg.capture.ffmpeg_path,
+    )
     assert judge.call_args.kwargs["case_context"]["input_mode"] == "text"
     summary = json.loads((capture.run_dir / "latency_summary.json").read_text(encoding="utf-8"))
     assert "asr_tail" not in summary
@@ -341,7 +381,7 @@ def test_text_broadcast_uses_intent_start_as_latency_start(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize(("backend", "text_mode"), [("scrcpy", False), ("screenrecord", True)])
-def test_recording_disabled_uses_stills_and_keeps_device_timing(
+def test_recording_disabled_skips_all_screenshots_and_keeps_device_timing(
     tmp_path, monkeypatch, stub_live_device_logcat, backend, text_mode,
 ):
     config_path = tmp_path / "device.yaml"
@@ -353,28 +393,24 @@ def test_recording_disabled_uses_stills_and_keeps_device_timing(
     cfg.capture.backend = backend
     cfg.capture.local_dir = str(tmp_path / "captures")
     cfg.capture.fps = 0
-    cfg.run.wake_enabled = cfg.run.return_home_after_case = cfg.run.mute_after_case = False
+    cfg.run.wake_enabled = cfg.run.wake_check_enabled = True
+    cfg.run.return_home_after_case = cfg.run.mute_after_case = False
     cfg.latency.enabled = cfg.asr.enabled = cfg.mos.enabled = True
     cfg.latency.window_sec = 1
-    cfg.asr.capture_mode = "offline"
+    cfg.asr.capture_mode = "live"
     cfg.mos.source = "video"
 
     adb = Mock()
     adb.device_state.return_value = SimpleNamespace(ok=True)
     reference = datetime(2020, 1, 1, tzinfo=timezone.utc)
-    adb.device_system_time.side_effect = [reference + timedelta(seconds=s) for s in (0, 1, 2)]
+    seconds = (0, 1, 2) if text_mode else (0, 0.25, 0.5, 1, 2)
+    adb.device_system_time.side_effect = [reference + timedelta(seconds=s) for s in seconds]
     adb.read_voice_timing_log.return_value = ""
     adb.read_secperf_logcat.return_value = ""
     adb.read_secperf_log.return_value = ""
     events = []
 
-    def screenshot(path, **_kwargs):
-        events.append(path.name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"example screenshot")
-        return path
-
-    adb.screencap_png.side_effect = screenshot
+    adb.screencap_png.side_effect = AssertionError("no device screenshots")
     adb.send_sec_control_text.side_effect = lambda _text: events.append("broadcast")
     adb.has_screenrecord.side_effect = AssertionError("screenrecord must not be required")
     adb.screenrecord_start.side_effect = AssertionError("screenrecord must not start")
@@ -385,7 +421,9 @@ def test_recording_disabled_uses_stills_and_keeps_device_timing(
     monkeypatch.setattr(excel_runner, "read_system_snapshot", Mock(return_value={}))
     monkeypatch.setattr(excel_runner, "task_tts_library", Mock(return_value=None))
     monkeypatch.setattr(excel_runner, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
-    monkeypatch.setattr(excel_runner, "play_audio_file", lambda *args, **kwargs: events.append("play"))
+    monkeypatch.setattr(excel_runner, "play_audio_file", lambda wav, **kwargs: events.append(wav))
+    prepare_wake = Mock(return_value=[{"wav": "wake.wav", "duration_sec": 0.25}])
+    monkeypatch.setattr(excel_runner, "_prepare_wake_attempts", prepare_wake)
     monkeypatch.setattr(
         excel_runner, "synthesize_with_library",
         Mock(return_value=SimpleNamespace(path="utterance.wav", backend="test", duration_sec=1)),
@@ -393,6 +431,7 @@ def test_recording_disabled_uses_stills_and_keeps_device_timing(
     for name in (
         "start_scrcpy_record", "extract_frames", "extract_asr_frames_from_video",
         "probe_has_audio", "start_host_mic_record", "poll_post_speech",
+        "evaluate_wake_images", "evaluate_wake_images_mock", "judge_images", "judge_asr_utterance",
     ):
         monkeypatch.setattr(excel_runner, name, Mock(side_effect=AssertionError(name)))
 
@@ -420,9 +459,14 @@ def test_recording_disabled_uses_stills_and_keeps_device_timing(
     capture = excel_runner.capture_one_case(case, cfg, judge_backend="mock")
     result = excel_runner.judge_one_capture(capture, cfg, judge_backend="mock")
 
-    assert result.passed is True
-    assert events == ["frame_000000.png", "broadcast" if text_mode else "play", "frame_000001.png"]
-    assert capture.timeline["capture_backend"] == "screencap"
+    assert result.passed is None and not result.error
+    assert result.judge_skip_reason
+    assert excel_runner.BatchSummary("suite", results=[result]).error_count == 0
+    assert excel_runner.update_case.call_args.kwargs["status"] == "skipped"
+    assert events == (["broadcast"] if text_mode else ["wake.wav", "utterance.wav"])
+    assert capture.timeline["capture_backend"] == "none"
+    adb.screencap_png.assert_not_called()
+    assert not (capture.run_dir / "frames").exists()
     assert "record_started_at" not in capture.timeline and "recording_stop" not in capture.timeline
     assert (capture.timeline["head_delay_sec"], capture.timeline["tail_sec"]) == (0, 0)
     assert not capture.local_video.exists()
@@ -430,15 +474,35 @@ def test_recording_disabled_uses_stills_and_keeps_device_timing(
     latency = capture.latency_summary["utterances"][0]
     assert latency["device_control_ms"] == (1300 if text_mode else 250), latency
     if not text_mode:
+        assert prepare_wake.call_args.kwargs["attempts"] == 1
+        assert capture.timeline["wake"]["judged"] is False
+        assert capture.timeline["wake"]["wait_sec"] == 2
         assert latency["end_to_end_control_ms"] == 350
         assert capture.latency_summary["asr_tail"]["utterances"][0]["asr_text"] == "增大音量"
     meta = json.loads((capture.run_dir / "run_meta.json").read_text(encoding="utf-8"))
-    assert meta["frame_count"] == 2
-    assert meta["evaluation"]["case_context"]["steps"][0]["evidence_images"] == {
-        "before": "frame_000000.png", "after": "frame_000001.png",
-    }
+    assert meta["frame_count"] == 0
+    assert meta["evaluation"] == {}
     assert meta["asr"]["enabled"] is False
     assert meta["mos"]["utterances"][0]["record_error"] == "录屏已关闭，未采集视频音轨"
+
+
+def test_missing_frames_skip_gui_judge_when_recording_is_enabled(tmp_path, monkeypatch):
+    config_path = tmp_path / "device.yaml"
+    config_path.write_text("adb:\n  host: test-device\n", encoding="utf-8")
+    cfg = load_config(config_path)
+    cfg.asr.enabled = cfg.mos.enabled = False
+    case = EvalCase("NO-FRAMES", "抽帧缺失", expected="画面切换")
+    capture = excel_runner._DeviceCapture(
+        case, 1, 1, tmp_path, tmp_path / "capture.mp4",
+        {"recording_enabled": True, "steps": []}, [], {}, True,
+    )
+    monkeypatch.setattr(excel_runner, "extract_frames", Mock(return_value=[]))
+    judge = Mock(side_effect=AssertionError("model must not run without screenshots"))
+    monkeypatch.setattr(excel_runner, "judge_images", judge)
+    result = excel_runner.judge_one_capture(capture, cfg, judge_backend="vl")
+    assert result.passed is None and not result.error
+    assert result.judge_skip_reason == "缺少截图，跳过 GUI 评判"
+    judge.assert_not_called()
 
 
 @pytest.mark.parametrize("startup_failures", [0, 1, 2])

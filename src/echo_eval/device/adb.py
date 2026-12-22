@@ -16,6 +16,7 @@ SEC_CONTROL_TEST_RECEIVER = "com.huawei.aisf.voiceassistant/.runtime.SecControlT
 ADB_DEVICE_LIST_TIMEOUT = 3.0
 ADB_CONNECT_ATTEMPT_TIMEOUT = 5.0
 ADB_CONNECT_RETRY_INTERVAL = 0.4
+SCREENRECORD_MAX_DURATION_SEC = 180
 
 
 class AdbError(RuntimeError):
@@ -242,13 +243,14 @@ class AdbClient:
         self.shell(cmd, check=True, timeout=dur + 30)
 
     def screenrecord_start(
-        self, remote_path: str, duration_sec: int, *, pid_file: str = ""
+        self, remote_path: str, duration_sec: int, *, pid_file: str = "", bit_rate: int | None = None,
     ) -> subprocess.Popen[str]:
         """Start screenrecord in the background so host audio can play during capture."""
         if duration_sec < 1:
             raise AdbError("duration_sec 必须 >= 1")
         dur = int(duration_sec)
-        remote_cmd = f"screenrecord --time-limit {dur} {shlex.quote(remote_path)}"
+        bit_rate_option = f" --bit-rate {int(bit_rate)}" if bit_rate is not None else ""
+        remote_cmd = f"screenrecord --time-limit {dur}{bit_rate_option} {shlex.quote(remote_path)}"
         if pid_file:
             # exec leaves the recorder running under the PID written by the shell.
             remote_cmd = f'printf "%s\\n" "$$" > {shlex.quote(pid_file)} && exec {remote_cmd}'
@@ -263,6 +265,23 @@ class AdbClient:
             )
         except OSError as e:
             raise AdbError(f"无法启动 screenrecord: {e}") from e
+
+    def wait_screenrecord_started(
+        self, proc: subprocess.Popen[str], remote_path: str, *, timeout_sec: float = 5,
+    ) -> None:
+        """Wait until the device has started writing to the new recording."""
+        deadline = time.monotonic() + timeout_sec
+        while (remaining := deadline - time.monotonic()) > 0:
+            if proc.poll() is not None:
+                self.screenrecord_wait(proc, duration_sec=0)
+                raise AdbError("screenrecord 在录屏就绪前退出")
+            ready = self.shell(f"test -s {shlex.quote(remote_path)}", check=False, timeout=remaining)
+            if ready.returncode == 0 and proc.poll() is None:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.25, remaining))
+        raise AdbError(f"screenrecord 初始化录屏超时（{timeout_sec:g} 秒）")
 
     def screenrecord_stop(self, proc: subprocess.Popen[str], *, remote_path: str, pid_file: str) -> bool:
         """Ask this device-side recorder to finalize the file before adb pull."""

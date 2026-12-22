@@ -41,7 +41,8 @@ async function fixture(t) {
   const job = { id: jobId, status: "passed", taskType: "sec-control", remote: {attempt: 1},
     createdAt:"2026-12-16T00:00:00Z", results: [], params: { asr_enabled: false } };
   const dir = path.join(base, "attempts", "1", "cases", "one");
-  await mkdir(dir, { recursive: true });
+  await mkdir(path.join(dir, "frames"), { recursive: true });
+  await writeFile(path.join(dir, "frames", "frame_001.jpg"), "screenshot");
   const row = {case_id:"TEST", run_dir:dir, passed:true, metrics:{asr_transcript_status:"mismatch"}};
   const text = "音量调到50%";
   const steps = [{index:1, text, source_row:2, round_index:1}];
@@ -57,15 +58,19 @@ async function fixture(t) {
   return {job,root,base,row,raw,file};
 }
 
-test("default on for cloud voice control only, independent of the screenshot judge", async t => {
+test("cloud voice semantic review requires screenshots and recording", async t => {
   const {job,row,raw,file} = await fixture(t);
   assert.equal(readRunParamDefaults().asr_semantic_enabled,true);
   assert.equal(sanitizeOverrides({asr_semantic_enabled:false}).asr_semantic_enabled,false);
   assert.equal(semanticEnabled(job),true);
   for (const change of [{taskType:"dialogue-voice"},{taskType:"agent-task"},{remote:undefined},
-    {params:{use_text_interface:true}}, {params:{asr_semantic_enabled:false}}]) {
+    {params:{use_text_interface:true}}, {params:{asr_semantic_enabled:false}}, {params:{recording_enabled:false}}]) {
     assert.equal(prepareAsrReview({...job,...change},row),undefined);
   }
+  assert.equal(prepareAsrReview(job, {...row, judge_skip_reason:"缺少截图"}), undefined);
+  await rm(path.join(row.run_dir, "frames", "frame_001.jpg"));
+  await put(file, raw);
+  assert.equal(prepareAsrReview(job, row), undefined);
   for (const bad of [{asr_text:null},{text:"其它指令"},{index:8},{asr_text:"  "}]) {
     const original = raw.asr_tail.utterances[0];
     await put(file,{...raw,asr_tail:{utterances:[{...original,...bad}]}});

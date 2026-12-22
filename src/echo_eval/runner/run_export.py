@@ -340,6 +340,8 @@ def _result_rows(source: Path, cases: list[dict], artifacts_root: Path) -> dict[
             row_status = status
             if status in ("error", "skipped", "cancelled"):
                 summary = result.get("error") or meta.get("error") or ""
+            if status == "skipped" and not summary:
+                summary = meta.get("judge_skip_reason") or ""
             if not summary:
                 summary = "\n".join(dict.fromkeys(str(item["reason"]) for item in items if item.get("reason")))
                 if not summary and overall.get("reason"):
