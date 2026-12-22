@@ -1,11 +1,31 @@
 import base64
 import hashlib
 import json
+from pathlib import Path
+import shutil
 from zipfile import ZipFile
 
 import pytest
 
-from echo_eval.background_s50 import APK, MODE, available, prepare_payload
+from echo_eval.background_s50 import APK, MODE, available, prepare_payload, tool_directory
+
+
+def test_checkout_supplies_signed_apk_but_requires_local_samples(tmp_path, monkeypatch):
+    monkeypatch.delenv("ECHO_EVAL_S50_BACKGROUND_DIR", raising=False)
+    relative_apk = Path("tools/s50-background") / APK
+    bundled = tmp_path / relative_apk
+    bundled.parent.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / relative_apk, bundled)
+
+    assert not available(tmp_path)
+    directory = tool_directory(tmp_path)
+    (directory / "packets").mkdir(parents=True)
+    (directory / "manifest.json").write_text("[]", encoding="utf-8")
+    assert available(tmp_path)
+
+    # A local APK is an explicit override for a different assistant build.
+    (directory / APK).write_bytes(b"invalid local APK")
+    assert not available(tmp_path)
 
 
 def test_prepare_payload_with_sample_integrity_and_optional_override(tmp_path):

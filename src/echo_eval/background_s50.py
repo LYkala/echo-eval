@@ -38,9 +38,14 @@ def tool_directory(root: Path) -> Path:
     return Path(os.environ.get("ECHO_EVAL_S50_BACKGROUND_DIR") or root / ".runtime" / "s50-background").expanduser()
 
 
+def background_apk(root: Path, directory: Path) -> Path:
+    local = directory / APK
+    return local if local.is_file() else root / "tools" / "s50-background" / APK
+
+
 def available(root: Path) -> bool:
     directory = tool_directory(root)
-    apk = directory / APK
+    apk = background_apk(root, directory)
     try:
         if not (directory / "manifest.json").is_file() or not (directory / "packets").is_dir():
             return False
@@ -102,10 +107,10 @@ def prepare_payload(directory: Path, plan: dict) -> bytes:
 
 
 class BackgroundRuntime:
-    def __init__(self, adb: AdbClient, directory: Path, work: Path, plan: dict, post, log, *, plays_voice: bool):
+    def __init__(self, adb: AdbClient, apk: Path, work: Path, plan: dict, post, log, *, plays_voice: bool):
         self.adb = adb
         self.work = work
-        self.directory = directory
+        self.apk = apk
         self.plan = plan
         self.post = post
         self.log = log
@@ -166,7 +171,7 @@ class BackgroundRuntime:
         if not self.command("shell", "pidof", PACKAGE, check=False, timeout=5).stdout.strip():
             raise RuntimeError("请先启动 S50 助手，背景流需要接入已运行的助手进程")
         self.initial_services = self.services()
-        install = self.command("install", "-t", str(self.directory / APK), timeout=45)
+        install = self.command("install", "-t", str(self.apk), timeout=45)
         if "Success" not in install.stdout:
             raise RuntimeError("S50 背景测试 APK 安装失败")
         self.installed = True
@@ -292,8 +297,9 @@ class BackgroundRuntime:
 def background_runtime(root: Path, adb: AdbClient, work: Path, plan: dict, post, log, *, plays_voice: bool):
     if not available(root):
         raise RuntimeError("本机缺少可用的已签名 S50Background.apk 或配套样本")
-    runtime = BackgroundRuntime(adb, tool_directory(root), work, plan, post, log, plays_voice=plays_voice)
-    payload = prepare_payload(runtime.directory, plan)
+    directory = tool_directory(root)
+    runtime = BackgroundRuntime(adb, background_apk(root, directory), work, plan, post, log, plays_voice=plays_voice)
+    payload = prepare_payload(directory, plan)
     try:
         runtime.open(payload)
         log("S50 常驻背景运行时已就绪，开始启动主测。")
