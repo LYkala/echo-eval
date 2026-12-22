@@ -340,7 +340,7 @@ function schedulePendingReviews(job: JobMeta) {
   scheduleAsrReviews(job, { read: readStoredRunJob, save: persistJob });
 }
 
-export function writeJob(job: JobMeta, confirmed = false): void {
+export function writeJob(job: JobMeta): void {
   persistJob(job);
   const remote = job.remote;
   if (job.status !== "running" && remote?.agentId && remote.claimId &&
@@ -348,7 +348,7 @@ export function writeJob(job: JobMeta, confirmed = false): void {
     runConfirmations.delete(remote.agentId);
   }
   schedulePendingReviews(job);
-  syncStreams(job, confirmed);
+  syncStreams(job);
   if (cloudMode()) notifyAgentGateway("job");
 }
 
@@ -753,7 +753,8 @@ export function confirmResumableRun(
       remote.claimId !== claimId || remote.attempt !== attempt) return null;
 
   runConfirmations.set(agentId, { claimId, connectionId, at: Date.now() });
-  syncStreams(job, true);
+  if (job.background?.engine === "s50-batch") job.progress = readProgress(id) ?? job.progress;
+  syncStreams(job);
   return { command: remote.command ?? null };
 }
 
@@ -1284,6 +1285,9 @@ export function createAndStartJob(opts: {
     ? selectReadyCloudAgent(opts.agentId, { voiceprintBatch: params.dialogue_voiceprint === true,
         wakeCheckControl: needsWakeCheckControl({ taskType, backend, params }) })
     : undefined;
+  if (opts.background && (!targetAgentId || !getAgentState(targetAgentId)?.backgroundS50)) {
+    throw Error("所选现场 Agent 未准备已签名的 S50 常驻背景包，请配置后重启 Agent");
+  }
 
   if (ds.kind === "dialogue-voice" && !targetAgentId) throw Error("主对话云端任务需要 Windows Agent");
   if (scheduledAt && targetAgentId) {
@@ -1497,7 +1501,12 @@ export function rerunJobOverwrite(
   }
   const targetAgentId = job.remote || cloudMode() ? rerunTargetAgent(job) : undefined;
   if (targetAgentId) assertDeviceAvailable(targetAgentId);
-  if (job.background) validateBackgroundPlan(job.background);
+  if (job.background) {
+    validateBackgroundPlan(job.background);
+    if (!targetAgentId || !getAgentState(targetAgentId)?.backgroundS50) {
+      throw Error("重跑设备的现场 Agent 未准备已签名的 S50 常驻背景包");
+    }
+  }
 
   const results = [...(job.results || [])];
   const previousProgress = readProgress(job.id) || job.progress;

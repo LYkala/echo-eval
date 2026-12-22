@@ -4,7 +4,6 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 
 const hook = registerHooks({
   resolve(specifier, context, next) {
@@ -14,7 +13,8 @@ const hook = registerHooks({
 });
 const { backgroundConfig, saveBackgroundSettings, makeBackgroundPlan, validateBackgroundPlan } =
   await import("../src/lib/concurrency-config.ts");
-const { syncStreams, streamView, suspendStreams } = await import("../src/lib/concurrency.ts");
+const { syncStreams, streamView, suspendStreams, grantBackgroundBatch, reportBackgroundBatch, failBackground } =
+  await import("../src/lib/concurrency.ts");
 const { listJobSummaries } = await import("../src/lib/jobs.ts");
 hook.deregister();
 
@@ -22,81 +22,87 @@ function fixture(t) {
   const root = mkdtempSync(path.join(tmpdir(), "echo-concurrency-"));
   const before = {...process.env};
   t.after(() => {
-    suspendStreams("device");
     process.env = before;
     rmSync(root, {recursive:true, force:true, maxRetries:5});
   });
-  Object.assign(process.env, {ECHO_EVAL_ROOT:root, ECHO_EVAL_MODE:"cloud", AISF_P12_PASSWORD:"test",
-    AISF_TASK_TOKEN_01:"fake-value", AISF_TASK_TOKEN_02:"fake-value2"});
-  delete process.env.AISF_TASK_TOKEN_03;
-  delete process.env.AISF_TLS_DIR;
-  const dir = path.join(root, ".runtime","aisf");
-  mkdirSync(path.join(dir,"tls"), {recursive:true});
-  mkdirSync(path.join(dir,"photo"), {recursive:true});
-  for (const name of ["tls/ca.crt", "tls/tls.p12","photo/test.jpg"]) writeFileSync(path.join(dir,name),"");
-  const profiles = [1,2,3].map(i => ({account:"account"+i, device_uuid:"device"+i, token_env:"AISF_TASK_TOKEN_0"+i,text:"click"+i}));
-  writeFileSync(path.join(dir,"profiles.json"),JSON.stringify({profiles}));
+  Object.assign(process.env, {ECHO_EVAL_ROOT:root, ECHO_EVAL_MODE:"cloud"});
   return root;
 }
 
-test("one real device by default; cap total by available distinct slots; no credentials in settings or plans", t => {
-  const root = fixture(t);
-  assert.equal(makeBackgroundPlan(1), undefined);
+test("one S50 by default and at most ten configured background lanes", t => {
+  fixture(t);
   assert.equal(makeBackgroundPlan(undefined), undefined);
-  assert.equal(backgroundConfig().capacity, 2);
-  for (const invalid of [null, "3",0,2.5,4,22]) assert.throws(() => makeBackgroundPlan(invalid));
-  assert.throws(() => saveBackgroundSettings({interval:0,timeout:2,enabled:[1],text:""}));
-  saveBackgroundSettings({interval:2,timeout:3,enabled:[2,3],text:"override"});
+  assert.equal(makeBackgroundPlan(1), undefined);
+  assert.equal(makeBackgroundPlan(11).lanes.length, 10);
+  for (const invalid of [null, "3", 0, 2.5, 12]) assert.throws(() => makeBackgroundPlan(invalid));
+  saveBackgroundSettings({interval:2,timeout:3,enabled:[3,2],text:"override"});
   const plan = makeBackgroundPlan(2);
   assert.deepEqual(plan.lanes, [{slot:2,text:"override"}]);
-  assert.doesNotMatch(JSON.stringify({plan,config:backgroundConfig()}), /fake-value|account2|device2/);
-  assert.throws(() => makeBackgroundPlan(3));
-  writeFileSync(path.join(root,".runtime/aisf/profiles.json"), "{}");
-  assert.throws(() => validateBackgroundPlan(plan));
+  assert.equal(backgroundConfig().capacity, 2);
+  assert.throws(() => makeBackgroundPlan(4));
+  validateBackgroundPlan(plan);
+  assert.throws(() => validateBackgroundPlan({...plan, engine:undefined}), /旧版背景流/);
   process.env.ECHO_EVAL_MODE = "local";
   assert.throws(() => makeBackgroundPlan(2));
 });
 
-test("PEM mode creates 20 independent lanes from business templates with no fixed credentials", t => {
+test("existing settings migrate to the samples supported on S50", t => {
   const root = fixture(t);
-  const dir = path.join(root, ".runtime", "aisf");
-  const legacy = makeBackgroundPlan(2);
-  assert.equal(legacy.accountMode, "fixed");
-  const pem = path.join(root, "dev-tls");
-  mkdirSync(pem);
-  process.env.AISF_TLS_DIR = pem;
-  delete process.env.AISF_P12_PASSWORD;
-  delete process.env.AISF_TASK_TOKEN_01;
-  delete process.env.AISF_TASK_TOKEN_02;
-  for (const name of ["ca.pem","tls.pem","tls.key"]) writeFileSync(path.join(pem,name),"test");
-  const config = backgroundConfig();
-  assert.equal(config.accountMode,"random");
-  assert.equal(config.capacity,20);
-  assert.deepEqual(config.issues,[]);
-  assert.throws(() => validateBackgroundPlan(legacy));
-  const plan = makeBackgroundPlan(6);
-  assert.equal(plan.accountMode,"random");
-  assert.deepEqual(plan.lanes.map(l => l.text), ["click1","click2","click3","click1","click2"]);
-  assert.doesNotMatch(JSON.stringify({plan,config}), /account1|device2|dev-tls|fake-value/);
-  validateBackgroundPlan(plan);
-  writeFileSync(path.join(dir,"profiles.json"),JSON.stringify({defaults:{text:"默认语料"}}));
-  assert.equal(makeBackgroundPlan(21).lanes[19].text,"默认语料");
-  saveBackgroundSettings({interval:2,timeout:12,enabled:[2,20],text:"点击第一行"});
-  assert.deepEqual(makeBackgroundPlan(3).lanes,[{slot:2,text:"点击第一行"},{slot:20,text:"点击第一行"}]);
+  const folder = path.join(root, "artifacts", "web");
+  mkdirSync(folder, {recursive:true});
+  writeFileSync(path.join(folder, "concurrency.json"), JSON.stringify({
+    enabled:[3, 10, 11, 20], text:"原话", timeout:1, interval:2,
+  }));
+  assert.deepEqual(backgroundConfig().settings, {enabled:[3,10],text:"原话",timeout:3,interval:2});
 });
 
-test("a partial PEM bundle blocks dispatch even when P12 files are available", t => {
-  const root = fixture(t);
-  const tls = path.join(root,".runtime","aisf","tls");
-  writeFileSync(path.join(tls,"ca.pem"),"");
-  assert.equal(backgroundConfig().capacity,0);
-  assert.throws(() => makeBackgroundPlan(2), /tls\.pem.*tls\.key/);
-  assert.equal(makeBackgroundPlan(1),undefined);
-  process.env.AISF_TLS_DIR = "relative";
-  assert.ok(backgroundConfig().issues.some(issue => issue.includes("绝对路径")));
+test("only active device work grants background rounds and repeated replies count once", t => {
+  fixture(t);
+  const job = {id:"job_stream", datasetName:"demo", taskType:"sec-control", background:makeBackgroundPlan(3),
+    remote:{attempt:1, targetAgentId:"device", agentId:"device", claimId:"claim"},status:"queued"};
+  const state = () => streamView(null).state;
+  syncStreams({...job,taskType:"dialogue-voice"});
+  assert.equal(state(), undefined);
+  syncStreams(job);
+  assert.equal(state().phase, "queued");
+  job.status = "running";
+  assert.equal(grantBackgroundBatch(job).round, null);
+  job.progress = {phase:"device_running"};
+  const first = grantBackgroundBatch(job);
+  assert.deepEqual(first, {round:1,active:true});
+  assert.deepEqual(grantBackgroundBatch(job), first);
+  assert.deepEqual(grantBackgroundBatch(job, true), {round:null,active:true});
+  assert.equal(reportBackgroundBatch(job, 2, ["output", "timeout"]), false);
+  assert.equal(reportBackgroundBatch(job, 1, ["unknown", "timeout"]), false);
+  assert.equal(reportBackgroundBatch(job, 1, ["output", "timeout"]), true);
+  assert.equal(reportBackgroundBatch(job, 1, ["output", "timeout"]), true);
+  assert.deepEqual(state().lanes.map(({ok,fail}) => [ok,fail]), [[1,0],[0,1]]);
+  suspendStreams("device");
+  assert.equal(state().phase, "offline");
+  const second = grantBackgroundBatch(job);
+  assert.equal(second.round, 2);
+  job.remote.command = "pause";
+  syncStreams(job);
+  assert.equal(state().phase, "paused");
+  assert.deepEqual(grantBackgroundBatch(job, true), {round:null,active:false});
+  assert.equal(reportBackgroundBatch(job, 2, ["cancelled", "cancelled"]), true);
+  assert.deepEqual(state().lanes.map(({ok,fail}) => [ok,fail]), [[1,0],[0,1]]);
+  delete job.remote.command;
+  assert.equal(grantBackgroundBatch(job).round, 3);
+  job.progress.phase = "judging";
+  syncStreams(job);
+  assert.equal(state().phase, "ended");
+  assert.deepEqual(grantBackgroundBatch(job), {round:null,active:false});
+  job.remote.attempt = 2;
+  job.progress.phase = "device";
+  assert.equal(grantBackgroundBatch(job).round, 1);
+  failBackground(job);
+  assert.equal(state().phase, "error");
+  assert.equal(grantBackgroundBatch(job).active, false);
+  assert.equal(streamView("job_stream__1").state.lanes[0].ok, 1);
 });
 
-test("run list counts the S50 plus the saved background lanes independently of current account capacity", t => {
+test("run list preserves historical concurrency counts", t => {
   const root = fixture(t);
   const lanes = Array.from({length:5}, (_, i) => ({slot:i+1, text:"background text"}));
   for (const [id, fields] of Object.entries({
@@ -117,60 +123,4 @@ test("run list counts the S50 plus the saved background lanes independently of c
     job_six:6, job_single:1, job_legacy:1, job_dialogue:null, job_demo:null,
   });
   assert.doesNotMatch(JSON.stringify(rows), /background text/);
-});
-
-test("an Agent claim starts N-1 lanes once, pause and disconnect halt them, attempts stay separate", async t => {
-  const root = fixture(t);
-  const workerDir = path.join(root, "src","echo_eval","aisf");
-  mkdirSync(workerDir,{recursive:true});
-  writeFileSync(path.join(workerDir,"worker.py"), [
-    "import sys,json", "plan=json.loads(sys.stdin.readline())",
-    "assert plan['runKey'] in ('job_stream__1', 'job_stream__2')",
-    "for i,lane in enumerate(plan['lanes'],1):",
-    "    print(json.dumps(dict(lane=i, seq=1, kind='ok' if i==1 else 'fail', message='reply')),flush=True)",
-    "for line in sys.stdin: pass",
-  ].join("\n"));
-  const job = {id:"job_stream", datasetName:"demo", taskType:"sec-control", background:makeBackgroundPlan(3),
-    remote:{attempt:1, targetAgentId:"device"},status:"queued"};
-  const state = () => streamView(null).state;
-  const waitFor = async (n) => {
-    for(let i=0;i<100 && state()?.lanes[1].fail !== n;i++) await sleep(30);
-    assert.equal(state().lanes[1].fail,n,JSON.stringify(state()));
-    assert.equal(state().lanes[0].ok,n);
-  };
-  syncStreams({...job,taskType:"dialogue-voice"},true);
-  syncStreams({...job,demo:true},true);
-  assert.equal(state(),undefined);
-  syncStreams(job);
-  assert.equal(state().phase,"queued");
-  job.status = "running";
-  Object.assign(job.remote,{agentId:"device",claimId:"claim"});
-  syncStreams(job);
-  assert.equal(state().phase,"queued");
-  syncStreams(job,true);
-  syncStreams(job,true);
-  await waitFor(1);
-  assert.equal(state().entries.filter(e => e.kind==="system").length,2);
-  job.remote.command="pause";
-  syncStreams(job);
-  assert.equal(state().phase,"paused");
-  delete job.remote.command;
-  syncStreams(job,true);
-  await waitFor(2);
-  suspendStreams("device");
-  assert.equal(state().phase,"offline");
-  syncStreams(job,true);
-  await waitFor(3);
-  job.progress={phase:"judging"};
-  syncStreams(job,true);
-  assert.equal(state().phase,"ended");
-  job.remote.attempt=2;
-  job.progress={phase:"device_running"};
-  syncStreams(job,true);
-  await waitFor(1);
-  job.remote.command="stop";
-  syncStreams(job);
-  assert.equal(state().phase,"ended");
-  assert.equal(streamView("job_stream__1").state.lanes[1].fail,3);
-  assert.equal(streamView("job_stream__2").state.lanes[0].seq,1);
 });

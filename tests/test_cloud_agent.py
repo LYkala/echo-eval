@@ -40,7 +40,8 @@ def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
     assert claims == [(action, {"deviceOk": True, "detail": "device ready", "s50Ip": "192.0.2.42",
                                 "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt",
                                                            "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
-                                                           "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True})
+                                                           "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
+                                                           "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT)})
                       for action in ("heartbeat", "claim")]
 
 
@@ -121,11 +122,13 @@ def test_startup_adb_failure_recovers_in_same_session(tmp_path, monkeypatch):
         {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, "envCheckSupported": True,
          "voiceBatch": cloud_agent.os.name == "nt",
          "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
-         "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True},
+         "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
+         "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT)},
         {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True,
          "voiceBatch": cloud_agent.os.name == "nt",
          "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
-         "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True},
+         "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
+         "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT)},
     ]
 
 
@@ -165,7 +168,8 @@ def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkey
     assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, "envCheckSupported": True,
                          "voiceBatch": cloud_agent.os.name == "nt",
                          "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
-                         "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True}]
+                         "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
+                         "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT)}]
 
 
 def test_resumable_worker_waits_past_90_seconds_for_exact_claim_without_relaunch(tmp_path, monkeypatch):
@@ -352,6 +356,7 @@ def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch, negotiat
         assert env["ECHO_EVAL_APP_CLEANUP_FILE"] == str(tmp_path / "case-apps.json")
         return launched
 
+    monkeypatch.setattr(cloud_agent, "background_runtime", lambda *_a, **_kw: pytest.fail("单路主测不应启动背景 APK"))
     monkeypatch.setattr(cloud_agent.subprocess, "Popen", popen)
     config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
     with ExitStack() as resources:

@@ -24,6 +24,7 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
   const sha256 = createHash("sha256").update(file).digest("hex");
   let state = { ready: false, command: null };
   const reportedChecks = [];
+  const backgroundMessages = [];
   const server = createServer(async (request, response) => {
     const reply = (data, status = 200) => response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
     if (!valid || request.headers.authorization !== `Bearer ${token}` || request.headers["x-echo-agent-bridge-key"] !== bridgeKey) {
@@ -41,6 +42,7 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
     }
     const body = JSON.parse(await bodyOf(request));
     if (body.action === "env-check-claim" || body.action === "env-check-finish") reportedChecks.push(body);
+    if (body.action?.startsWith("background-")) backgroundMessages.push(body);
     if (body.action === "confirm-run") {
       assert.equal(body.id, "job_test");
       assert.equal(body.claimId, "test-claim");
@@ -101,6 +103,18 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
     assert.deepEqual(await nextMessage(), { type: "response", id, status: 200, body: { ok: true } });
   }
   assert.deepEqual(reportedChecks, envMessages);
+
+  const background = [
+    {action:"background-begin", id:"job_test", claimId:"test-claim"},
+    {action:"background-result", id:"job_test", claimId:"test-claim", round:1, outcomes:["output"]},
+    {action:"background-error", id:"job_test", claimId:"test-claim"},
+  ];
+  for (const body of background) {
+    const id = messageId();
+    send({ id, method:"POST", path:"/api/agent", body });
+    assert.deepEqual(await nextMessage(), {type:"response", id, status:200, body:{ok:true}});
+  }
+  assert.deepEqual(backgroundMessages, background);
 
   // A 22-minute session can exceed the legacy 25 MiB frame limit.
   const pathForAudio = "/api/agent/model/job_test/claim/chat/completions";

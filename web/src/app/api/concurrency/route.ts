@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { cloudMode } from "@/lib/cloud-mode";
 import { backgroundConfig, makeBackgroundPlan, saveBackgroundSettings } from "@/lib/concurrency-config";
-import { checkBackgroundPlan } from "@/lib/concurrency-check";
 import { streamView } from "@/lib/concurrency";
 
 export const runtime = "nodejs";
@@ -32,11 +31,10 @@ export async function PUT(req: Request) {
 export async function POST() {
   if (!cloudMode()) return unavailable();
   try {
-    const {issues, capacity} = backgroundConfig();
-    if (issues.length) throw Error(issues.join("、"));
+    const {capacity} = backgroundConfig();
     const total = capacity + 1;
-    if (total === 1) throw Error("请先启用至少一路背景流，并检查语料及截图配置");
-    await checkBackgroundPlan(makeBackgroundPlan(total)!);
+    if (total === 1) throw Error("请先启用至少一路背景样本");
+    makeBackgroundPlan(total);
     return NextResponse.json({ok:true});
   } catch (error) {
     return NextResponse.json({error: error instanceof Error && !("code" in error) ? error.message : "配置检查失败"}, {status:400});

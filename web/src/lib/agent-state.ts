@@ -17,6 +17,7 @@ export type AgentState = {
   voiceprintBatch?: boolean;
   agentTaskOptions?: boolean;
   wakeCheckControl?: boolean;
+  backgroundS50?: boolean;
   s50Ip?: string | null;
   detail: string;
   connectionId?: string;
@@ -24,7 +25,7 @@ export type AgentState = {
 
 type StoredAgentState = AgentState & { disconnected?: boolean; disconnectedAt?: string };
 type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
-  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "assistantUpdateSupported" | "liveExperience" | "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl" | "s50Ip" | "detail">>;
+  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "assistantUpdateSupported" | "liveExperience" | "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "s50Ip" | "detail">>;
 type DeviceWithCapabilities = CloudAgentDevice & { agentTask: boolean };
 const statePath = () => path.join(webDataRoot(), "agent.json");
 const heartbeatTimeoutMs = 60_000;
@@ -49,6 +50,7 @@ function isState(value: unknown): value is StoredAgentState {
     (state.agentTaskCoverage === undefined || typeof state.agentTaskCoverage === "boolean") &&
     (state.voiceprintBatch === undefined || typeof state.voiceprintBatch === "boolean") &&
     (state.wakeCheckControl === undefined || typeof state.wakeCheckControl === "boolean") &&
+    (state.backgroundS50 === undefined || typeof state.backgroundS50 === "boolean") &&
     (state.s50Ip === undefined || state.s50Ip === null || validS50Ip(state.s50Ip)) &&
     (state.connectionId === undefined || typeof state.connectionId === "string") &&
     (state.disconnected === undefined || typeof state.disconnected === "boolean");
@@ -100,6 +102,7 @@ export function updateAgentState(state: AgentStateUpdate): boolean {
     voiceprintBatch: state.voiceprintBatch ?? previous?.voiceprintBatch,
     agentTaskOptions: state.agentTaskOptions ?? previous?.agentTaskOptions,
     wakeCheckControl: state.wakeCheckControl ?? previous?.wakeCheckControl,
+    backgroundS50: state.backgroundS50 ?? previous?.backgroundS50,
   });
   writeStates(states);
   return true;
@@ -158,6 +161,7 @@ function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): D
     voiceprintBatch: online && state?.voiceprintBatch === true,
     agentTaskOptions: online && state?.agentTaskOptions === true,
     wakeCheckControl: online && state?.wakeCheckControl === true,
+    backgroundS50: online && state?.backgroundS50 === true,
     s50Ip: online && state?.deviceOk ? state.s50Ip ?? null : null,
     lastSeenAt: state?.onlineAt ?? null,
     detail: state?.detail ?? "",

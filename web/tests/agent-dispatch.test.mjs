@@ -29,7 +29,7 @@ const runs = await import("../src/app/api/runs/route.ts");
 const runControl = await import("../src/app/api/runs/[id]/route.ts");
 const { nextBeijingStart } = await import("../src/lib/run-schedule.ts");
 const reruns = await import("../src/app/api/runs/[id]/rerun/route.ts");
-const { datasetsRoot } = await import("../src/lib/paths.ts");
+const { datasetsRoot, webDataRoot } = await import("../src/lib/paths.ts");
 const { queueAgentEnvCheck } = await import("../src/lib/agent-env-check.ts");
 const { createCloudAgent } = await import("../src/lib/cloud-agent-config.ts");
 const { cancelJob, jobDir, readJob, setJobPaused, writeJob } = await import("../src/lib/jobs.ts");
@@ -494,6 +494,53 @@ test("a sec-control run passes its chosen recording backend to the Agent", async
   assert.equal(job.id, id);
   assert.equal(job.params.recording_enabled, true);
   assert.equal(job.params.capture_backend, "screenrecord");
+});
+
+test("default and explicit single-concurrency runs leave the background path unused", async t => {
+  const { a, b } = await devices(t);
+  await dataset("sec-control");
+  await mkdir(webDataRoot(), { recursive: true });
+  await writeFile(path.join(webDataRoot(), "concurrency.json"), "malformed background configuration");
+  for (const [agentId, agent, concurrency] of [["s50-a", a, undefined], ["s50-b", b, 1]]) {
+    const response = await runs.POST(request({
+      agentId, datasetId: "sec-control", backend: "mock", concurrency,
+      params: { use_text_interface: true, recording_enabled: false },
+    }));
+    assert.equal(response.status, 200);
+    const { id } = await response.json();
+    const { job } = await agent("claim");
+    assert.equal(job.id, id);
+    assert.equal(job.background, undefined);
+    assert.equal(job.params.use_text_interface, true);
+    assert.equal(job.params.recording_enabled, false);
+    await agent("background-begin", { id, claimId: job.claimId }, 409);
+  }
+  assert.ok(!(await readdir(webDataRoot())).includes("concurrency"));
+});
+
+test("sec-control concurrency above one is dispatched only to capable Agents", async t => {
+  const { a } = await devices(t);
+  await dataset("sec-control");
+  const create = () => runs.POST(request({
+    agentId: "s50-a", datasetId: "sec-control", backend: "mock", concurrency: 3,
+    params: { use_text_interface: true },
+  }));
+  assert.equal((await create()).status, 409);
+  await a("heartbeat", { backgroundS50: true });
+  const response = await create();
+  assert.equal(response.status, 200);
+  const { id } = await response.json();
+  assert.equal((await a("claim")).job, null);
+  const { job } = await a("claim", { backgroundS50: true });
+  assert.equal(job.id, id);
+  assert.equal(job.background.engine, "s50-batch");
+  assert.equal(job.background.lanes.length, 2);
+  const claim = { id, claimId: job.claimId };
+  assert.equal((await a("background-begin", claim)).active, false);
+  await a("progress", { ...claim, progress: { phase: "device_running", cases: [{ case_id: "one", status: "running" }] } });
+  assert.deepEqual(await a("background-begin", claim), { round: 1, active: true });
+  await a("background-result", { ...claim, round: 1, outcomes: ["output", "timeout"] });
+  assert.deepEqual(readJob(id).results, []);
 });
 
 test("a missing target, invalid date, past time or demo must not start an immediate job", async t => {

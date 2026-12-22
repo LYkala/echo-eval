@@ -265,10 +265,6 @@ if ! "$ECHO_EVAL_PYTHON" -c 'import edge_tts, openpyxl, yaml, pypinyin' >/dev/nu
     "$ECHO_EVAL_PYTHON" -m pip install 'edge-tts>=7.0.0' 'openpyxl>=3.1' 'PyYAML>=6.0' 'pypinyin>=0.53,<1' 9>&-
 fi
 
-if [ -f .runtime/aisf/profiles.json ] && ! "$ECHO_EVAL_PYTHON" -c 'import websocket, PIL, cryptography' >/dev/null 2>&1; then
-    "$ECHO_EVAL_PYTHON" -m pip install 'websocket-client>=1.8,<2' 'Pillow>=10,<14' 'cryptography>=42,<51' 9>&-
-fi
-
 python3 "$project_root/scripts/cloud_process.py" "$project_root" stop 9>&-
 check_port() {
     node -e '

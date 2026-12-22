@@ -1303,8 +1303,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   }
 
   async function startRun(demo = false, scheduledAt?: string) {
-    if (!demo && cloud && !voiceSelected && (!Number.isInteger(Number(concurrency)) || Number(concurrency) < 1 || Number(concurrency) > 21)) {
-      setMsg("总并发数需为 1 至 21 的整数");
+    if (!demo && cloud && !voiceSelected && (!Number.isInteger(Number(concurrency)) || Number(concurrency) < 1 || Number(concurrency) > 11)) {
+      setMsg("总并发数需为 1 至 11 的整数");
       return;
     }
     if (!demo && voiceSelected && voiceQuiet && (!Number.isSafeInteger(Number(voiceQuiet)) || Number(voiceQuiet) < 1)) {

@@ -10,7 +10,7 @@ import { endDeviceLive, liveAssignment, liveBusy } from "@/lib/live-session";
 import { isAgentBridgeRequest } from "@/lib/agent-bridge";
 import { claimUpdate, finishUpdate, interruptUpdate, pendingUpdate, startInstall, updateDownload } from "@/lib/assistant-update";
 import { prepareAsrReview } from "@/lib/asr-semantic";
-import { suspendStreams } from "@/lib/concurrency";
+import { failBackground, grantBackgroundBatch, reportBackgroundBatch, suspendStreams } from "@/lib/concurrency";
 import { beijingIsoTimestamp } from "@/lib/beijing-time";
 import { startWindow } from "@/lib/run-schedule";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
@@ -43,7 +43,7 @@ function agentFor(req: Request): string | null {
 function queuedForAgent(
   job: JobMeta,
   agentId: string,
-  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl">,
+  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50">,
 ): boolean {
   const { status, remote, taskType, agentTask } = job;
   const due = status === "scheduled" && remote?.targetAgentId === agentId && startWindow(job.scheduledAt) === "due";
@@ -52,6 +52,7 @@ function queuedForAgent(
     (!(agentTask?.options?.goal || agentTask?.options?.useTextInterface === false) || capabilities.agentTaskOptions === true) &&
     (!job.params?.dialogue_voiceprint || capabilities.voiceprintBatch === true) &&
     (!needsWakeCheckControl(job) || capabilities.wakeCheckControl === true) &&
+    (job.background?.engine !== "s50-batch" || capabilities.backgroundS50 === true) &&
     (!remote.targetAgentId || remote.targetAgentId === agentId);
 }
 
@@ -253,6 +254,7 @@ export async function POST(req: Request) {
       agentTaskCoverage: body.agentTask === true && body.agentTaskCoverage === true,
       agentTaskOptions: body.agentTaskCoverage === true && body.agentTaskOptions === true,
       wakeCheckControl: body.wakeCheckControl === true,
+      backgroundS50: body.backgroundS50 === true,
       liveExperience: body.liveExperience === true,
       assistantUpdateSupported: body.assistantUpdateSupported === true,
     };
@@ -281,7 +283,7 @@ export async function POST(req: Request) {
     job.status = "running";
     job.startedAt = beijingIsoTimestamp();
     job.note = undefined;
-    writeJob(job, true);
+    writeJob(job);
     console.info("[cloud-job] claimed", { at: job.startedAt, jobId: job.id, agentId, attempt: job.remote.attempt });
     let audioMosModel: string | undefined;
     if (job.taskType === "dialogue-voice" && job.backend !== "mock") {
@@ -297,6 +299,7 @@ export async function POST(req: Request) {
       id: job.id, taskType: job.taskType, datasetSha256: job.datasetSha256, caseId: job.caseId, caseIds: job.remote.caseIds, params: agentParams,
       backend: job.backend === "mock" ? "mock" : "vl", attempt: job.remote.attempt,
       claimId: job.remote.claimId,
+      ...(job.background?.engine === "s50-batch" ? { background: job.background } : {}),
       ...(resumableRun ? { resumableRun: true } : {}),
       ...(job.taskType === "agent-task"
         ? { task: job.agentTask?.task, selection: job.agentTask?.selection, options: job.agentTask?.options }
@@ -315,6 +318,16 @@ export async function POST(req: Request) {
     } });
   }
 
+  if (body.action === "background-begin" || body.action === "background-result" || body.action === "background-error") {
+    const job = getClaim(req, body.id, body.claimId, { includeMetrics: false });
+    if (!job || job.background?.engine !== "s50-batch") return claimError(req, agentId);
+    if (body.action === "background-begin") return json(grantBackgroundBatch(job, body.pollOnly === true));
+    if (body.action === "background-error") {
+      failBackground(job);
+      return json({ok:true});
+    }
+    return reportBackgroundBatch(job, body.round, body.outcomes) ? json({ok:true}) : json({error:"背景批次结果无效"}, 400);
+  }
   const job = getClaim(req, body.id, body.claimId);
   if (!job) {
     if (body.action === "finish" && typeof body.id === "string" && safeJob.test(body.id)) {
@@ -354,7 +367,7 @@ export async function POST(req: Request) {
     const previousErrors = job.errors ?? 0;
     if (Array.isArray(body.progress?.cases) && body.progress.cases.length <= 20_000) syncProgress(job, body.progress);
     if (Array.isArray(body.results)) mergeResults(job, body.results);
-    writeJob(job, true);
+    writeJob(job);
     const phase = job.progress?.phase;
     const done = job.progress?.done ?? 0;
     const total = job.progress?.total ?? 0;

@@ -1,45 +1,46 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
-import { createInterface } from "node:readline";
 import type { JobMeta } from "./jobs";
-import { ensureDir, repoRoot, webDataRoot } from "./paths";
-import { pythonChildEnv } from "./python-env";
+import { ensureDir, webDataRoot } from "./paths";
 import { cloudMode } from "./cloud-mode";
-import { validateBackgroundPlan, type BackgroundPlan } from "./concurrency-config";
 
 type Phase = "queued" | "running" | "paused" | "offline" | "ended" | "error";
-type Entry = {at: string; lane: number; seq: number; kind: "step" | "ok" | "fail" | "error" | "system"; message: string};
+type Entry = { at: string; lane: number; seq: number; kind: "step" | "ok" | "fail" | "error" | "system"; message: string };
 export type StreamStatus = {
   id: string; attempt: number; name: string; agentId: string; phase: Phase;
   interval: number; timeout: number;
-  lanes: {slot: number; ok: number; fail: number; seq: number; message: string}[];
+  lanes: { slot: number; ok: number; fail: number; seq: number; message: string }[];
   entries: Entry[];
+  pending?: { round: number; until: number };
+  reported?: number;
 };
-type Live = {child: ChildProcess; state: StreamStatus; lease: NodeJS.Timeout; flush: NodeJS.Timeout};
-const shared = globalThis as typeof globalThis & {echoEvalStreams?: Map<string, Live>};
-const live = shared.echoEvalStreams ??= new Map<string, Live>();
+const labels: Record<Phase, string> = {
+  queued: "等待现场 Agent 启动背景 S50", running: "背景 S50 正在发流", paused: "随主测暂停",
+  offline: "等待现场 Agent 重新连接", ended: "背景流已停止", error: "背景流异常",
+};
+const outcomes = {
+  output: ["ok", "收到匹配的 UserOutput"],
+  completed: ["ok", "收到匹配的 TaskCompleted"],
+  timeout: ["fail", "等待有效业务回包超时"],
+  rejected: ["fail", "网关返回失败状态"],
+  no_tx: ["fail", "未核验到请求写出"],
+  tool_error: ["fail", "背景 S50 批次未完成，详见现场 Agent 日志"],
+  cancelled: ["step", "背景请求随任务暂停或停止"],
+} as const;
+const keyPattern = /^job_[\w-]+__\d+$/;
 const folder = () => path.join(webDataRoot(), "concurrency");
 const file = (key: string) => path.join(folder(), key + ".json");
-const keyPattern = /^job_[\w-]+__\d+$/;
-const labels: Record<Phase, string> = {
-  queued: "排队，等待真机领取任务", running: "背景流已启动", paused: "随真机暂停",
-  offline: "等待现场 Agent 重新确认任务", ended: "背景流已停止", error: "背景流异常退出",
-};
 
 function save(key: string, state: StreamStatus) {
-  try {
-    ensureDir(folder());
-    fs.writeFileSync(file(key) + ".tmp", JSON.stringify(state), { mode: 0o600 });
-    fs.renameSync(file(key) + ".tmp", file(key));
-  } catch {
-    console.warn("[concurrency] 线程日志保存失败", key);
-  }
+  ensureDir(folder());
+  fs.writeFileSync(file(key) + ".tmp", JSON.stringify(state), { mode: 0o600 });
+  fs.renameSync(file(key) + ".tmp", file(key));
 }
 
 function read(key: string): StreamStatus | undefined {
+  if (!keyPattern.test(key)) return;
   try {
-    return live.get(key)?.state ?? JSON.parse(fs.readFileSync(file(key), "utf8"));
+    return JSON.parse(fs.readFileSync(file(key), "utf8"));
   } catch {
     return undefined;
   }
@@ -50,10 +51,8 @@ export function streamView(requested: string | null) {
     .map(name => name.slice(0, -5)).filter(key => keyPattern.test(key))
     .sort((a, b) => b.localeCompare(a, "en", {numeric:true})) : [];
   if (requested && !keys.includes(requested)) return {keys, missing:true};
-  const key = requested || live.keys().next().value || keys[0];
-  const state = key ? read(key) : undefined;
-  if (state?.phase === "running" && !live.has(key)) state.phase = "offline";
-  return { keys, key, state };
+  const key = requested || keys[0];
+  return {keys, key, state: key ? read(key) : undefined};
 }
 
 function event(state: StreamStatus, row: Omit<Entry, "at">) {
@@ -61,98 +60,114 @@ function event(state: StreamStatus, row: Omit<Entry, "at">) {
   if (state.entries.length > 500) state.entries.shift();
 }
 
-function transition(key: string, state: StreamStatus, phase: Phase, message = labels[phase]) {
+function transition(state: StreamStatus, phase: Phase, message = labels[phase]) {
+  if (state.phase === phase && state.entries.length) return;
   state.phase = phase;
   event(state, {lane: 0, seq: 0, kind: phase === "error" ? "error" : "system", message});
-  save(key, state);
 }
 
-function halt(key: string, phase: Phase, message?: string) {
-  const worker = live.get(key);
-  if (!worker) return;
-  live.delete(key);
-  clearTimeout(worker.lease);
-  clearInterval(worker.flush);
-  worker.child.stdin?.end();
-  worker.child.kill();
-  transition(key, worker.state, phase, message);
+function jobPhase(job: JobMeta): Phase {
+  const progress = job.progress?.phase;
+  if (["queued", "scheduled"].includes(job.status)) return "queued";
+  if (job.status !== "running" || job.remote?.command === "stop" ||
+      ["judging","finished","cancelled","error"].includes(progress || "")) return "ended";
+  if (job.remote?.command === "pause" || progress === "paused") return "paused";
+  if (job.recoveryState === "waiting_agent") return "offline";
+  // Claim alone is insufficient: wait until the Agent has started device work.
+  return progress === "device" || progress === "device_running" ? "running" : "queued";
+}
+
+function stream(job: JobMeta) {
+  const plan = job.background;
+  if (plan?.engine !== "s50-batch" || !job.remote || !cloudMode() || job.taskType !== "sec-control" || job.demo) return;
+  const key = job.id + "__" + job.remote.attempt;
+  if (!keyPattern.test(key)) return;
+  const state: StreamStatus = read(key) ?? {
+    id: job.id, attempt: job.remote.attempt, name: job.datasetName,
+    agentId: job.remote.agentId || job.remote.targetAgentId || "",
+    interval: plan.interval, timeout: plan.timeout, phase: "queued", entries: [],
+    lanes: plan.lanes.map(lane => ({slot: lane.slot, seq: 0, ok: 0, fail: 0, message: "等待发送"})),
+  };
+  return {key, state};
+}
+
+export function syncStreams(job: JobMeta) {
+  const found = stream(job);
+  if (!found) return;
+  const {key, state} = found;
+  const phase = jobPhase(job);
+  if (phase === "running" || state.phase === "ended" || state.phase === "error") return;
+  if (state.phase !== phase || !state.entries.length) {
+    transition(state, phase);
+    save(key, state);
+  }
 }
 
 export function suspendStreams(agentId: string) {
-  for (const [key, worker] of live) {
-    if (worker.state.agentId === agentId) halt(key, "offline");
+  if (!fs.existsSync(folder())) return;
+  for (const name of fs.readdirSync(folder())) {
+    if (!name.endsWith(".json")) continue;
+    const key = name.slice(0, -5);
+    const state = read(key);
+    if (state?.phase === "running" && state.agentId === agentId) {
+      transition(state, "offline");
+      save(key, state);
+    }
   }
 }
 
-function start(key: string, state: StreamStatus, plan: BackgroundPlan) {
-  try {
-    validateBackgroundPlan(plan);
-  } catch {
-    transition(key, state, "error", "并发配置已变化，请检查账号、证书和截图");
-    return;
-  }
-  const python = process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3");
-  const child = spawn(python, ["-B", "-m", "echo_eval.aisf.worker"], {
-    cwd: repoRoot(), env: pythonChildEnv(), windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
-  });
-  const current = () => live.get(key)?.child === child;
-  const failed = () => { if (current()) halt(key, "error"); };
-  child.on("error", failed).on("close", failed);
-  child.stdin.on("error", failed);
-  const offsets = state.lanes.map(lane => lane.seq);
-  const lease = setTimeout(() => { if (current()) halt(key, "offline"); }, 30_000);
-  const flush = setInterval(() => save(key, state), 2000);
-  live.set(key, {child, state, lease, flush});
-  createInterface({input: child.stdout}).on("line", line => {
-    if (!current()) return;
-    try {
-      const row: Entry = JSON.parse(line);
-      if (row.kind === "error") return halt(key, "error", row.message);
-      const lane = state.lanes[row.lane - 1];
-      if (!lane || !["step","ok","fail"].includes(row.kind)) return;
-      row.seq += offsets[row.lane - 1];
-      lane.seq = row.seq;
-      lane.message = row.message;
-      if (row.kind === "ok" || row.kind === "fail") lane[row.kind]++;
-      event(state, row);
-    } catch {
-      halt(key, "error", "线程输出格式异常");
+// Called only after authenticating the foreground Agent's live job claim.
+export function grantBackgroundBatch(job: JobMeta, pollOnly = false) {
+  const found = stream(job);
+  if (!found || jobPhase(job) !== "running") return {round: null, active: false};
+  const {key, state} = found;
+  if (state.phase === "ended" || state.phase === "error") return {round: null, active: false};
+  if (state.pending && state.pending.until > Date.now()) {
+    if (state.phase !== "running") {
+      transition(state, "running");
+      save(key, state);
     }
-  });
-  transition(key, state, "running");
-  child.stdin.write(JSON.stringify({...plan, runKey: key}) + "\n");
+    // Retain the round if the Agent lost the reply before handing it to S50.
+    return {round: pollOnly ? null : state.pending.round, active: true};
+  }
+  if (pollOnly) return {round: null, active: true};
+  const round = Math.max(state.reported ?? 0, state.pending?.round ?? 0) + 1;
+  state.agentId = job.remote!.agentId || state.agentId;
+  transition(state, "running");
+  state.pending = {round, until: Date.now() + (state.timeout + 180) * 1000};
+  for (const [index, lane] of state.lanes.entries()) {
+    lane.seq = round;
+    lane.message = "已下发背景样本，等待设备写出与回包";
+    event(state, {lane: index + 1, seq: round, kind: "step", message: lane.message});
+  }
+  save(key, state);
+  return {round, active: true};
 }
 
-// Only an authenticated Agent confirmation or progress update may start/renew traffic.
-// Generic job writes (including UI requests) can only queue, pause or terminate it.
-export function syncStreams(job: JobMeta, confirmed = false) {
-  if (!job.background || !job.remote || !cloudMode() || job.taskType !== "sec-control" || job.demo) return;
-  const key = job.id + "__" + job.remote.attempt;
-  if (!keyPattern.test(key)) return;
-  const plan = job.background;
-  const remote = job.remote;
-  const phase = job.progress?.phase;
-  const target: Phase = job.status === "queued" ? "queued"
-    : job.status !== "running" || remote.command === "stop" || ["judging","finished","cancelled","error"].includes(phase || "") ? "ended"
-    : remote.command === "pause" || phase === "paused" ? "paused" : "running";
-  const worker = live.get(key);
-  if (worker) {
-    if (target !== "running") halt(key, target);
-    else if (confirmed) {
-      worker.lease.refresh();
-      worker.child.stdin?.write("alive\n");
-    }
-    return;
+export function reportBackgroundBatch(job: JobMeta, round: unknown, values: unknown) {
+  const found = stream(job);
+  if (!found || typeof round !== "number" || !Number.isSafeInteger(round) || round < 1 ||
+      !Array.isArray(values) || values.length !== found.state.lanes.length ||
+      values.some(value => typeof value !== "string" || !Object.hasOwn(outcomes, value))) return false;
+  const {key, state} = found;
+  if (state.reported === round) return true;
+  if (state.pending?.round !== round) return false;
+  for (const [index, lane] of state.lanes.entries()) {
+    const [kind, message] = outcomes[values[index] as keyof typeof outcomes];
+    if (kind !== "step") lane[kind]++;
+    lane.message = message;
+    event(state, {lane: index + 1, seq: round, kind, message});
   }
-  if (target === "running" && (!confirmed || !remote.claimId || !remote.agentId)) return;
-  const state = read(key) ?? {
-    id: job.id, attempt: remote.attempt, name: job.datasetName, agentId: remote.targetAgentId || "",
-    interval: plan.interval, timeout: plan.timeout, phase: "queued", entries: [],
-    lanes: plan.lanes.map(l => ({slot:l.slot, seq:0, ok:0, fail:0, message:"等待发送"})),
-  };
-  if (["error", "ended"].includes(state.phase)) return;
-  if (target === "running") {
-    state.agentId = remote.agentId!;
-    start(key, state, plan);
-  } else if (state.phase !== target || !state.entries.length) transition(key, state, target);
+  state.reported = round;
+  delete state.pending;
+  save(key, state);
+  return true;
+}
+
+export function failBackground(job: JobMeta) {
+  const found = stream(job);
+  if (!found || found.state.phase === "ended") return;
+  transition(found.state, "error", "S50 背景运行时退出，请查看现场 background-error.log");
+  delete found.state.pending;
+  save(found.key, found.state);
 }

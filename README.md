@@ -35,7 +35,7 @@ Echo Eval 在 Windows 笔记本上运行，通过无线 ADB 连接 S50，批量�
 
 ### 批量测试
 
-云端秒控支持 [秒控并发管理](docs/CLOUD_CONCURRENCY.md)。开测总并发数默认为 1，设置为 N 后，一台 S50 执行原评测，云端运行 N−1 个 AISF 背景线程。
+云端秒控支持 [秒控并发管理](docs/CLOUD_CONCURRENCY.md)。开测总并发数默认为 1。设为 N 后，所选 S50 执行 1 路主测，并通过开发签名的常驻测试 APK 发出 N−1 路背景请求。
 
 准备 Python 3.9+、Node.js 和 npm、ADB、FFmpeg。需要录制设备内播放的声音时，安装 scrcpy。首次使用时，在项目根目录运行以下 PowerShell 命令。若已有项目虚拟环境，可直接使用它安装依赖。
 

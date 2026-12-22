@@ -22,6 +22,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from echo_eval.dialogue_log import upload_original_lines
 from echo_eval.cloud_env_check import inspect_agent_environment
 from echo_eval.assistant_update import perform_update
+from echo_eval.background_s50 import available as background_available, background_runtime
 from echo_eval.cloud_model_proxy import local_model_proxy
 from echo_eval.cloud_transport import AgentTLSError, WebSocketRpc, agent_origin
 from echo_eval.cloud_tts_proxy import local_tts_proxy
@@ -387,6 +388,19 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
         except AdbError:
             agent_log("未能初始化调试日志，沿用当前采集方式。", level="WARN")
     write_json(marker, {"job": job, "state": "executing", "parentBound": bool(_worker_job_handle)})
+    if plan := job.get("background"):
+        agent_log(f"任务 {job['id']}：正在同一台 S50 上启动 {len(plan['lanes'])} 路常驻背景流。")
+        adb = AdbClient(cfg.adb.resolved_serial, adb_path=cfg.adb.adb_path)
+        resources.enter_context(background_runtime(
+            REPO_ROOT, adb, folder, plan, lambda action, **fields: notify(client, action, job, **fields), agent_log,
+            plays_voice=plays_voice,
+        ))
+        command = confirm_run(client, job) if supports_resume else notify(client, "progress", job).get("command")
+        if command == "stop":
+            raise InterruptedError("背景运行时就绪前已请求停止")
+        if command == "pause":
+            (folder / "pause").touch()
+        check_stop()
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     if os.name == "nt" and os.environ.get(SESSION_ENV):
         flags |= subprocess.CREATE_NO_WINDOW
@@ -919,7 +933,13 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
             with ExitStack() as resources:
                 relay = resources.enter_context(local_model_proxy(client, job)) if use_model else None
                 worker = start_worker(client, job, folder, config, marker, relay, resources=resources)
-                stopped = monitor_worker(client, job, folder, worker, uploaded, logged_errors)
+                try:
+                    stopped = monitor_worker(client, job, folder, worker, uploaded, logged_errors)
+                except BaseException:
+                    if job.get("background") and worker.poll() is None:
+                        stopped_process(worker)
+                        cleanup_case_apps(folder)
+                    raise
             error = worker_error(folder / "run.log") if not stopped and worker.returncode not in (0, 1) else None
             if not stopped and worker.returncode not in (0, 1):
                 cleanup_case_apps(folder)
@@ -1019,7 +1039,8 @@ def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_i
                        envCheckSupported=True, voiceBatch=os.name == "nt",
                        voiceprintBatch=os.name == "nt" and (REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                        agentTask=True, agentTaskCoverage=True, agentTaskOptions=True,
-                       wakeCheckControl=True, resumableRun=True, liveExperience=True, assistantUpdateSupported=True)
+                       wakeCheckControl=True, resumableRun=True, liveExperience=True, assistantUpdateSupported=True,
+                       backgroundS50=background_available(REPO_ROOT))
 
 
 def monitor_live_session(client: CloudClient, origin: str, agent_id: str, config: Path, session: dict) -> None:

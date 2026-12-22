@@ -126,7 +126,7 @@ export function ConcurrencyManager({initialKey}: {initialKey:string}) {
     setInfo("");
     try {
       const data = await api("", action, body);
-      if (action === "POST") setInfo("本地配置检查通过，未向网关发送请求。");
+      if (action === "POST") setInfo("配置参数通过校验。所选设备的 APK 和样本会在开测时确认。");
       else {
         setConfig(data); setForm(data.settings); setDirty(false);
         if (action === "PUT") setInfo("配置已保存，将用于新任务。");
@@ -142,7 +142,7 @@ export function ConcurrencyManager({initialKey}: {initialKey:string}) {
   }
   return <div className="animate-rise space-y-5">
     <PageHeading icon={Workflow} title="秒控并发管理"
-      description="1 台 S50 执行评测，云端补足其余并发。背景请求只统计响应成功和失败。"/>
+      description="同一台 S50 执行主测并发送背景请求。背景请求只统计业务回包。"/>
     <div className="grid items-start gap-5 min-[1120px]:grid-cols-[minmax(350px,0.85fr)_minmax(0,1.35fr)]">
       <Card className="space-y-5 p-5">
         <div className="flex items-center justify-between">
@@ -153,28 +153,21 @@ export function ConcurrencyManager({initialKey}: {initialKey:string}) {
           <div className="rounded-lg border bg-muted/30 p-3 text-sm">
             <p className="flex flex-wrap justify-between gap-2"><span>已配置背景流 <b>{config.capacity}</b> / {config.slots.length}</span>
               <span className="font-medium text-primary">总并发上限 {1 + config.capacity}</span></p>
-            <p className="mt-1.5 text-xs leading-relaxed">{config.accountMode === "random"
-              ? "PEM 证书 · 每路随机生成测试账号，暂停恢复后沿用，重跑时重新生成。开测前请离线检查证书和私钥口令。"
-              : "P12 证书 · 使用原有固定账号及对应凭据。"}</p>
-            {!!config.issues.length && <p className="mt-1.5 text-xs leading-relaxed text-amber-800">{config.issues.join("、")}</p>}
-            <details className="mt-2 text-xs leading-relaxed text-muted-foreground">
-              <summary className="cursor-pointer font-medium text-primary">如何配置网关与账号</summary>
-              <p className="mt-2">云端 .runtime/aisf/ 下保留 profiles.json 和 photo 目录。将开发提供的 ca.pem、tls.pem 和 tls.key 放入 tls 目录，或设置 AISF_TLS_DIR 指向独立证书目录。加密私钥的口令在云端 .env 设置 AISF_TLS_KEY_PASSWORD，修改后重启服务。</p>
-              <p>PEM 模式需要支持动态测试账号的网关。无需逐个配置账号或密码。离线检查可验证证书和私钥能否加载，登录和截图上传权限需联调确认。</p>
-              {config.accountMode === "fixed" && <p>旧版使用 ca.crt、tls.p12、AISF_P12_PASSWORD 和各账号的 Token 或密码。放入 PEM 文件后优先使用新模式。</p>}
-            </details>
+            <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+              将开发签名的 S50Background.apk、manifest.json 和 packets 文件夹放入现场 Agent 的 .runtime/s50-background 目录。
+            </p>
           </div>
           <fieldset disabled={busy} className="min-w-0 space-y-4">
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-2"><Label htmlFor="interval">轮间隔（秒）</Label>
                 <Input id="interval" type="number" min={1} max={60} value={form.interval || ""} onChange={e => edit({interval:Number(e.target.value)})}/></div>
               <div className="space-y-2"><Label htmlFor="timeout">回包超时（秒）</Label>
-                <Input id="timeout" type="number" min={1} max={60} value={form.timeout || ""} onChange={e => edit({timeout:Number(e.target.value)})}/></div>
+                <Input id="timeout" type="number" min={3} max={90} value={form.timeout || ""} onChange={e => edit({timeout:Number(e.target.value)})}/></div>
             </div>
             <div className="space-y-2">
               <Label htmlFor="background-text">统一背景语料（可选）</Label>
               <Input id="background-text" maxLength={200} value={form.text} placeholder="留空使用各路原始语料" onChange={e => edit({text:e.target.value})}/>
-              <p className="text-xs leading-relaxed text-muted-foreground">每个线程使用独立账号和对应截图，本轮结束后等待指定间隔再发下一轮。</p>
+              <p className="text-xs leading-relaxed text-muted-foreground">每路使用独立 SDK 会话和对应样本截图，本轮结束后按设定间隔发下一轮。</p>
             </div>
             {!!config.slots.length && <div className="space-y-2">
               <div className="flex items-center justify-between text-sm font-medium">
@@ -188,12 +181,10 @@ export function ConcurrencyManager({initialKey}: {initialKey:string}) {
                   <input type="checkbox" aria-label={"背景流 " + s.slot} checked={form.enabled.includes(s.slot)}
                     onChange={e => edit({enabled:e.target.checked ? [...form.enabled,s.slot] : form.enabled.filter(n => n !== s.slot)})}/>
                   <span className="font-mono font-semibold">{laneName(s.slot)}</span>
-                  <span className="min-w-0 flex-1"><span className="block truncate">{form.text || s.text}</span>
-                    <span className="block truncate text-muted-foreground">{s.photo}</span></span>
-                  <span className={s.issue ? "text-amber-800" : "text-emerald-700"}>{s.issue || "已配置"}</span>
+                  <span className="min-w-0 flex-1 truncate">{form.text || "使用样本原始语料"}</span>
                 </label>)}
               </div>
-              <p className="text-xs text-muted-foreground">按编号从小到大选取已勾选且可用的背景流。</p>
+              <p className="text-xs text-muted-foreground">按编号从小到大选取已勾选的背景样本。</p>
             </div>}
           </fieldset>
           <div className="flex flex-wrap gap-2">
