@@ -154,7 +154,7 @@ export function ConcurrencyManager({initialKey}: {initialKey:string}) {
             <p className="flex flex-wrap justify-between gap-2"><span>已配置背景流 <b>{config.capacity}</b> / {config.slots.length}</span>
               <span className="font-medium text-primary">总并发上限 {1 + config.capacity}</span></p>
             <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-              更新现场 Agent 后，将开发工具的 manifest.json 和 packets 文件夹放入 .runtime/s50-background。签名 APK 随代码提供。
+              更新现场 Agent 后即可使用仓库自带的签名 APK 和背景样本。
             </p>
           </div>
           <fieldset disabled={busy} className="min-w-0 space-y-4">

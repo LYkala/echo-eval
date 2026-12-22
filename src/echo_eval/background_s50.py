@@ -38,16 +38,28 @@ def tool_directory(root: Path) -> Path:
     return Path(os.environ.get("ECHO_EVAL_S50_BACKGROUND_DIR") or root / ".runtime" / "s50-background").expanduser()
 
 
+def bundled_directory(root: Path) -> Path:
+    return root / "tools" / "s50-background"
+
+
+def sample_directory(root: Path, directory: Path) -> Path:
+    if (os.environ.get("ECHO_EVAL_S50_BACKGROUND_DIR") or (directory / "manifest.json").exists()
+            or (directory / "packets").exists()):
+        return directory
+    return bundled_directory(root)
+
+
 def background_apk(root: Path, directory: Path) -> Path:
     local = directory / APK
-    return local if local.is_file() else root / "tools" / "s50-background" / APK
+    return local if local.is_file() else bundled_directory(root) / APK
 
 
 def available(root: Path) -> bool:
     directory = tool_directory(root)
     apk = background_apk(root, directory)
     try:
-        if not (directory / "manifest.json").is_file() or not (directory / "packets").is_dir():
+        samples = sample_directory(root, directory)
+        if not (samples / "manifest.json").is_file() or not (samples / "packets").is_dir():
             return False
         if not apk.is_file() or apk.stat().st_size > 8_000_000:
             return False
@@ -299,7 +311,7 @@ def background_runtime(root: Path, adb: AdbClient, work: Path, plan: dict, post,
         raise RuntimeError("本机缺少可用的已签名 S50Background.apk 或配套样本")
     directory = tool_directory(root)
     runtime = BackgroundRuntime(adb, background_apk(root, directory), work, plan, post, log, plays_voice=plays_voice)
-    payload = prepare_payload(directory, plan)
+    payload = prepare_payload(sample_directory(root, directory), plan)
     try:
         runtime.open(payload)
         log("S50 常驻背景运行时已就绪，开始启动主测。")

@@ -4,8 +4,8 @@
 
 ## 现场准备
 
-1. Agent 随代码获取已签名的 [S50Background.apk](../tools/s50-background/S50Background.apk)，要求 S50 安装与它对应的开发调试版助手。更换助手签名时，将开发团队签好的同名 APK 放进现场样本目录，用于覆盖仓库自带的包。
-2. 将开发样本包中的 `manifest.json` 和 `packets/` 放到现场 Agent 工程根目录的 `.runtime/s50-background/`。也可在启动 Agent 前将 `ECHO_EVAL_S50_BACKGROUND_DIR` 指向样本目录。
+1. Agent 随代码获取已签名的 [S50Background.apk](../tools/s50-background/S50Background.apk) 和 [10 路背景样本](../tools/s50-background/manifest.json)，要求 S50 安装与它对应的开发调试版助手。拉取更新并重启 Agent 后即可使用这套文件。
+2. 更换样本时，将配套的 `manifest.json` 和 `packets/` 放入现场 Agent 工程根目录的 `.runtime/s50-background/`，或通过 `ECHO_EVAL_S50_BACKGROUND_DIR` 指定目录。开发团队签好的同名 APK 可放在同一目录，用于覆盖仓库自带的包。
 3. 更新云端和现场 Agent。进入「秒控并发管理」，勾选样本、设置轮间隔及回包超时后保存。配置检查校验云端参数，现场 Agent 在领取任务后确认 APK 能否安装、加载助手运行时并连接。
 4. 在「开始测试」选择该 S50，先用总并发数 2 验证设备动作和背景回包。总并发数 5 表示同一台 S50 执行 1 路主测和 4 路背景流。默认值为 1，上限为 11。实际同时在途的请求数随回包和轮间隔变化。
 

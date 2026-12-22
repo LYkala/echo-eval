@@ -1,0 +1,112 @@
+[
+  {
+    "id": "01",
+    "text": "打开私人漫游",
+    "source": "2026-12-22 实机配对采集 discover",
+    "appName": "com.netease.cloudmusic.iot",
+    "jpegBytes": 119443,
+    "base64Chars": 159260,
+    "treeNodes": 9,
+    "jpegSha256": "865b532c782fe4b69b7cf37cd04611d97172ee12e2329418341c098cd844c291",
+    "file": "packets/01.json"
+  },
+  {
+    "id": "02",
+    "text": "点击爱心",
+    "source": "2026-12-21 实机图文报文 02",
+    "appName": "com.netease.cloudmusic.iot",
+    "jpegBytes": 65583,
+    "base64Chars": 87444,
+    "treeNodes": 12,
+    "jpegSha256": "8c817cf7274b8de35d1d544331e427228e7840e7808433c01aa28538e32131ae",
+    "file": "packets/02.json"
+  },
+  {
+    "id": "03",
+    "text": "点击下一首",
+    "source": "2026-12-21 实机图文报文 03",
+    "appName": "com.netease.cloudmusic.iot",
+    "jpegBytes": 51419,
+    "base64Chars": 68560,
+    "treeNodes": 12,
+    "jpegSha256": "11fcd4792047646cb5ffa1396f1c4f43b839af8b47b17e71784ea7cbf76366ad",
+    "file": "packets/03.json"
+  },
+  {
+    "id": "04",
+    "text": "打开音乐播客",
+    "source": "2026-12-22 实机配对采集 podcasts",
+    "appName": "com.netease.cloudmusic.iot",
+    "jpegBytes": 103961,
+    "base64Chars": 138616,
+    "treeNodes": 11,
+    "jpegSha256": "f417b0fc2fb733695150aee0c0669ec203c7ca20f9d8a20cee55a8f021bb2d93",
+    "file": "packets/04.json"
+  },
+  {
+    "id": "05",
+    "text": "点击播放列表",
+    "source": "2026-12-22 实机配对采集 player",
+    "appName": "com.netease.cloudmusic.iot",
+    "jpegBytes": 64767,
+    "base64Chars": 86356,
+    "treeNodes": 12,
+    "jpegSha256": "71845d05f03a306ab552ef64f43b9791ac6685b00e6d4d4308fc380b0d214752",
+    "file": "packets/05.json"
+  },
+  {
+    "id": "06",
+    "text": "点击第一行第二个视频",
+    "source": "2026-12-21 实机图文报文 06",
+    "appName": "com.mgtv.auto",
+    "jpegBytes": 222653,
+    "base64Chars": 296872,
+    "treeNodes": 31,
+    "jpegSha256": "a8c10df0c2c81a4aef48fee11b8c0e24d00c625b042dc4dd189526eacdad6f90",
+    "file": "packets/06.json"
+  },
+  {
+    "id": "07",
+    "text": "点击第二行第三个视频",
+    "source": "2026-12-21 实机图文报文 07",
+    "appName": "com.mgtv.auto",
+    "jpegBytes": 211388,
+    "base64Chars": 281852,
+    "treeNodes": 30,
+    "jpegSha256": "718b4791f471f1d61ad9874fe4204b116cfdd2713a40ff1298f62c6f80596789",
+    "file": "packets/07.json"
+  },
+  {
+    "id": "08",
+    "text": "点击综艺",
+    "source": "2026-11-28 实机配对采集 gui-2-1-before",
+    "appName": "com.mgtv.auto",
+    "jpegBytes": 153885,
+    "base64Chars": 205180,
+    "treeNodes": 29,
+    "jpegSha256": "dd60a712a34a0e0127fd5d4ed81b1038cdf5ffada7efcfdde9d797e65529deb5",
+    "file": "packets/08.json"
+  },
+  {
+    "id": "09",
+    "text": "点击第一行第一个视频",
+    "source": "2026-11-28 实机配对采集 gui-2-1-after",
+    "appName": "com.mgtv.auto",
+    "jpegBytes": 170891,
+    "base64Chars": 227856,
+    "treeNodes": 28,
+    "jpegSha256": "f84c791c06617300eb53751af678ff1912f39ec9a7704cbcebf05367d4a105a9",
+    "file": "packets/09.json"
+  },
+  {
+    "id": "10",
+    "text": "向上滑动一页",
+    "source": "2026-11-28 实机配对采集 swipe-2-3-direction-before",
+    "appName": "com.mgtv.auto",
+    "jpegBytes": 154088,
+    "base64Chars": 205452,
+    "treeNodes": 32,
+    "jpegSha256": "657bdde183f28276fece1c8155a35b020646bd1b864a3b4f0fb973467ec4e023",
+    "file": "packets/10.json"
+  }
+]

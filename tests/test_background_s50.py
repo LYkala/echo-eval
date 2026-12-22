@@ -7,25 +7,42 @@ from zipfile import ZipFile
 
 import pytest
 
-from echo_eval.background_s50 import APK, MODE, available, prepare_payload, tool_directory
+from echo_eval.background_s50 import APK, MODE, available, prepare_payload, sample_directory, tool_directory
 
 
-def test_checkout_supplies_signed_apk_but_requires_local_samples(tmp_path, monkeypatch):
+def test_checkout_supplies_signed_apk_and_all_samples(tmp_path, monkeypatch):
     monkeypatch.delenv("ECHO_EVAL_S50_BACKGROUND_DIR", raising=False)
-    relative_apk = Path("tools/s50-background") / APK
-    bundled = tmp_path / relative_apk
-    bundled.parent.mkdir(parents=True)
-    shutil.copyfile(Path(__file__).resolve().parents[1] / relative_apk, bundled)
+    relative_dir = Path("tools/s50-background")
+    source = Path(__file__).resolve().parents[1] / relative_dir
+    bundled = tmp_path / relative_dir
+    bundled.mkdir(parents=True)
+    shutil.copyfile(source / APK, bundled / APK)
 
     assert not available(tmp_path)
+    shutil.copyfile(source / "manifest.json", bundled / "manifest.json")
+    shutil.copytree(source / "packets", bundled / "packets")
     directory = tool_directory(tmp_path)
-    (directory / "packets").mkdir(parents=True)
-    (directory / "manifest.json").write_text("[]", encoding="utf-8")
     assert available(tmp_path)
+    assert sample_directory(tmp_path, directory) == bundled
+    plan = {"engine": "s50-batch", "timeout": 8, "interval": 2,
+            "lanes": [{"slot": i, "text": ""} for i in range(1, 11)]}
+    payload = prepare_payload(sample_directory(tmp_path, directory), plan)
+    assert len(json.loads(payload)["packets"]) == 10
 
     # A local APK is an explicit override for a different assistant build.
+    directory.mkdir(parents=True)
     (directory / APK).write_bytes(b"invalid local APK")
     assert not available(tmp_path)
+
+
+def test_local_sample_directory_takes_precedence(tmp_path, monkeypatch):
+    monkeypatch.delenv("ECHO_EVAL_S50_BACKGROUND_DIR", raising=False)
+    directory = tool_directory(tmp_path)
+    (directory / "packets").mkdir(parents=True)
+    assert sample_directory(tmp_path, directory) == directory
+    explicit = tmp_path / "custom-samples"
+    monkeypatch.setenv("ECHO_EVAL_S50_BACKGROUND_DIR", str(explicit))
+    assert sample_directory(tmp_path, tool_directory(tmp_path)) == explicit
 
 
 def test_prepare_payload_with_sample_integrity_and_optional_override(tmp_path):
