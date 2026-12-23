@@ -55,6 +55,43 @@ test("WSS mean weights slow utterances equally and counts status-only replies se
   assert.deepEqual(result.wssFirstOutput, { count: 3, meanMs: 500, p50Ms: 432, p90Ms: 940.8, statusOnlyCount: 1 });
 });
 
+test("ASR final to WSS write counts every paired slow voice utterance", async t => {
+  const at = ms => new Date(Date.UTC(2026, 11, 22, 10, 7, 14, ms)).toISOString();
+  const write = (index, requestAt, status = "no_output", actualPath = "slow") => ({
+    index, actual_path: actualPath, device_control_ms: null,
+    cloud: { session_status: "matched", wss_output_status: status, request_at: requestAt },
+  });
+  const voice = { schema_version: 2, input_mode: "voice", device_control_start_event: "asr_final" };
+  const primary = await capture(t, "paired", { latency_summary: {
+    ...voice,
+    utterances: [
+      write(1, at(400), "measured"),
+      write(2, at(600), "status_only"),
+      write(3, at(900), "measured", "fast"),
+      write(4, at(50)),
+      write(5, at(900), "ambiguous_request"),
+      write(6, undefined),
+      write(7, at(900)),
+    ],
+    asr_tail: { utterances: [1, 2, 3, 4, 5, 6].map(index => ({
+      index, status: "measured", end_at: "2026-12-22T18:07:14.100000+08:00",
+    })) },
+  } });
+  const legacy = await capture(t, "asr_final_fallback", { latency_summary: {
+    ...voice, utterances: [{ ...write(1, at(800)), device_control_started_at: at(100) }],
+  } });
+  const excluded = await Promise.all([
+    { ...voice, input_mode: "text" }, { ...voice, enabled: false },
+  ].map((summary, index) => capture(t, `excluded-${index}`, { latency_summary: {
+    ...summary, utterances: [{ ...write(1, at(900)), device_control_started_at: at(100) }],
+  } })));
+  const result = await readJobPathLatency({
+    status: "running", results: [{ ...primary, passed: false }, legacy, ...excluded],
+  });
+  assert.deepEqual(result.asrToWssWrite, { count: 3, meanMs: 500, p50Ms: 500, p90Ms: 660 });
+  assert.equal(result.wssFirstOutput.count, 0);
+});
+
 test("MGTV-SCR-019: a WSS reply without control timing is excluded even if another step has timing", async t => {
   const missing = { ...measured(2, 3977), status: "no_action", device_control_status: "no_action",
     device_control_ms: null, end_to_end_control_ms: null };

@@ -6,7 +6,7 @@ import { readJobUtteranceStatistics } from "./job-path-success";
 import { completedMetricKey, readJobMetric, saveJobMetric } from "./job-metric-snapshots";
 import { latencyStatistics } from "./latency-statistics";
 import { measuredPath, type MeasuredPath } from "./secperf-path";
-import { controlWssLatency, type CloudSecperfEvidence } from "./secperf-cloud-types";
+import { asrFinalToWssWriteMs, controlWssLatency, type CloudSecperfEvidence } from "./secperf-cloud-types";
 
 function metric(values: number[]) {
   const { count, mean, p50, p90 } = latencyStatistics(values);
@@ -20,6 +20,7 @@ export type JobLatency = JobPathLatency & {
   verdictsUnavailable?: boolean;
   asrTail: LatencyMetric;
   asrTailByPath: JobPathLatency;
+  asrToWssWrite: LatencyMetric;
   wssFirstOutput: LatencyMetric & { statusOnlyCount: number };
   control: Record<ControlSeries, JobPathLatency>;
   controlEndEvent: ControlEndEvent | null;
@@ -43,6 +44,8 @@ type Latency = StepKey & {
   latency_start_offset_sec?: number;
   play_end_offset_sec?: number;
   action_offset_sec?: number;
+  device_control_started_at?: string | null;
+  device_control_start_event?: string;
   device_control_ms?: number | null;
   device_control_status?: string;
   end_to_end_control_ms?: number | null;
@@ -61,7 +64,7 @@ type LatencySummary = {
   mode?: string; start_event?: string; end_event?: string; enabled?: boolean; utterances?: Latency[];
   schema_version?: number; input_mode?: "text" | "voice";
   device_control_start_event?: string;
-  asr_tail?: { utterances?: (StepKey & { status?: string; latency_ms?: number | null })[] };
+  asr_tail?: { utterances?: (StepKey & { status?: string; latency_ms?: number | null; end_at?: string | null })[] };
 };
 type Sample = { actualPath: MeasuredPath; milliseconds: number };
 type ControlSample = Sample & { series: ControlSeries };
@@ -141,13 +144,14 @@ async function readSamples({dir, verdicts, excluded, passed, judgeSkipped}: Capt
   ]);
   const summary = savedSummary ?? (await readJson<{ latency?: LatencySummary }>(dir, "run_meta.json"))?.latency;
   const asrTail = new Map<number, number>();
+  const asrTailRows = indexed(summary?.asr_tail?.utterances);
   const hasControlSchema = summary?.schema_version === 2;
   const voice = hasControlSchema ? summary?.input_mode === "voice" : summary?.start_event === "voice_playback_end";
   const versioned = hasControlSchema && (voice || summary?.start_event === "text_intent_start");
   const controlEndEvent: ControlEndEvent | null = !versioned ? null
     : summary?.end_event === "action_start" ? "action_start" : "action_end";
   if (voice) {
-    for (const [index, row] of indexed(summary?.asr_tail?.utterances)) {
+    for (const [index, row] of asrTailRows) {
       const value = row?.latency_ms;
       if ((row?.status === "measured" || row?.status === "final_before_start") &&
           typeof value === "number" && Number.isFinite(value)) asrTail.set(index, value);
@@ -156,6 +160,7 @@ async function readSamples({dir, verdicts, excluded, passed, judgeSkipped}: Capt
   const asrTailByPath: Sample[] = [];
   const paths: Sample[] = [];
   const control: ControlSample[] = [];
+  const asrToWssWrite: number[] = [];
   const wss = { values: [] as number[], statusOnlyCount: 0 };
 
   const timelineSteps = indexed(timeline?.steps);
@@ -169,12 +174,18 @@ async function readSamples({dir, verdicts, excluded, passed, judgeSkipped}: Capt
     if (!actualPath) continue;
     const tail = asrTail.get(index);
     if (tail !== undefined) asrTailByPath.push({ actualPath, milliseconds: tail });
-    if (summary?.enabled === false || excludedIndices.has(index)) continue;
+    if (summary?.enabled === false) continue;
+    const row = { ...step?.latency, ...recorded };
+    // A verified write is measurable even when the cloud reply or target action is absent.
+    if (voice && actualPath === "slow") {
+      const ms = asrFinalToWssWriteMs(row, asrTailRows.get(index)?.end_at, summary?.device_control_start_event);
+      if (ms !== undefined) asrToWssWrite.push(ms);
+    }
+    if (excludedIndices.has(index)) continue;
     const text = step?.text ?? recorded.text;
     if (judgeSkipped && typeof text === "string" &&
         text.normalize("NFKC").trim().replace(/[.!?。]+$/, "").replace(/[\s,，、。!?]/g, "") === "小翼管家") continue;
 
-    const row = { ...step?.latency, ...recorded };
     // Status-only replies are a diagnostic count, independent of the WSS sample.
     if (actualPath === "slow" && row.cloud?.wss_output_status === "status_only") wss.statusOnlyCount++;
     if (!judgeSkipped && (verdicts ? verdicts[index - 1] !== "passed" : !passed)) continue;
@@ -203,7 +214,7 @@ async function readSamples({dir, verdicts, excluded, passed, judgeSkipped}: Capt
       if (milliseconds !== undefined) paths.push({ actualPath, milliseconds });
     }
   }
-  return { paths, control, asrTail: asrTail.values(), asrTailByPath, controlEndEvent, wss };
+  return { paths, control, asrTail: asrTail.values(), asrTailByPath, asrToWssWrite, controlEndEvent, wss };
 }
 
 async function calculateLatency(job: JobMeta) {
@@ -244,11 +255,13 @@ async function aggregate(captures: Capture[]): Promise<JobLatency> {
   };
   const observedEndEvents = new Set<ControlEndEvent>();
   const tail: number[] = [];
+  const asrToWssWriteValues: number[] = [];
   const wssValues: number[] = [];
   let statusOnlyCount = 0;
   for (let i = 0; i < captures.length; i += 8) {
     const batch = await Promise.all(captures.slice(i, i + 8).map(readSamples));
-    for (const { paths, control, asrTail, asrTailByPath, controlEndEvent, wss } of batch) {
+    for (const { paths, control, asrTail, asrTailByPath, asrToWssWrite, controlEndEvent, wss } of batch) {
+      asrToWssWriteValues.push(...asrToWssWrite);
       for (const ms of wss.values) wssValues.push(ms);
       statusOnlyCount += wss.statusOnlyCount;
       for (const ms of asrTail) tail.push(ms);
@@ -277,6 +290,7 @@ async function aggregate(captures: Capture[]): Promise<JobLatency> {
   const legacyPaths = byPath(observedEndEvents.has("action_end") ? byEndEvent.action_end.paths : legacyTotals);
   return { ...(selected ? byPath(selected.paths) : legacyPaths), legacyPaths, controlEndEvent, asrTail: metric(tail),
     asrTailByPath: byPath(tailTotals),
+    asrToWssWrite: metric(asrToWssWriteValues),
     wssFirstOutput: { ...metric(wssValues), statusOnlyCount },
     control: { deviceVoice: byPath(control.deviceVoice), deviceText: byPath(control.deviceText),
       endToEnd: byPath(control.endToEnd) } };

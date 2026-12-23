@@ -1,3 +1,5 @@
+import { parseBeijingTimestamp } from "./beijing-time";
+
 export type SecPerfRawLogs = {
   raw_log_lines?: string[];
   raw_log_omitted?: number;
@@ -36,6 +38,21 @@ export type CloudSecperfEvidence = SecPerfRawLogs & {
   execution_finished_at?: string;
   execution_feedback_at?: string;
 };
+
+export function asrFinalToWssWriteMs(row: {
+  cloud?: CloudSecperfEvidence | null;
+  device_control_started_at?: string | null;
+  device_control_start_event?: string;
+}, asrFinalAt?: string | null, controlStartEvent?: string): number | undefined {
+  const { cloud } = row;
+  if (cloud?.session_status !== "matched" || !cloud.request_at ||
+      cloud.wss_output_status === "ambiguous_request" || cloud.wss_output_status === "ambiguous_window" ||
+      cloud.wss_output_status === "unmatched_request") return;
+  const start = asrFinalAt ?? ((row.device_control_start_event ?? controlStartEvent) === "asr_final"
+    ? row.device_control_started_at : undefined);
+  const ms = parseBeijingTimestamp(cloud.request_at) - parseBeijingTimestamp(start);
+  if (Number.isFinite(ms) && ms >= 0) return ms;
+}
 
 export function wssFirstOutputMs(cloud?: CloudSecperfEvidence | null): number | undefined {
   if (cloud?.session_status !== "matched") return;

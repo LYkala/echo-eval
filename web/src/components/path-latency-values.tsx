@@ -7,11 +7,12 @@ const stats = [
   { key: "p90Ms", label: "P90" },
 ] as const;
 
-export function PathLatencyValues({ metrics, path, loading = false, showWss = false }: {
+export function PathLatencyValues({ metrics, path, loading = false, showWss = false, showAsrToWss = false }: {
   metrics?: JobLatency;
   path: MeasuredPath;
   loading?: boolean;
   showWss?: boolean;
+  showAsrToWss?: boolean;
 }) {
   const voice = metrics?.control.deviceVoice[path];
   const text = metrics?.control.deviceText[path];
@@ -25,6 +26,10 @@ export function PathLatencyValues({ metrics, path, loading = false, showWss = fa
       { label: "端侧操控（语音）", metric: voice, title: controlEndLabel },
       { label: "端侧操控（文字）", metric: text, title: controlEndLabel },
     ] : [{ label: "端侧操控", metric: voice?.count ? voice : text, title: controlEndLabel }]),
+    ...(showAsrToWss && path === "slow" ? [{
+      label: "ASR 终稿 → WSS 写出", metric: metrics?.asrToWssWrite,
+      title: "从同一轮 ASR FINAL 到 TaskAssignment 的 TX_WRITTEN，统计所有具备有效配对的语料。",
+    }] : []),
     ...(includeWss ? [{
       label: "WSS 写出 → 首条业务输出", metric: metrics?.wssFirstOutput,
       title: "从写出 TaskAssignment 到收到同一会话的首条 UserOutput。缺少有效端侧操控时延的语料不参与统计。",
@@ -33,7 +38,7 @@ export function PathLatencyValues({ metrics, path, loading = false, showWss = fa
 
   return (
     <div className="overflow-x-auto text-xs tabular-nums">
-      {metrics?.verdictsUnavailable && <p role="status" className="text-amber-800">逐句判定加载失败，操控和 WSS 时延统计不完整，请刷新重试。</p>}
+      {metrics?.verdictsUnavailable && <p role="status" className="text-amber-800">逐句判定加载失败，操控时延和 WSS 首条业务输出时延统计不完整，请刷新重试。</p>}
       <table className="w-full text-right" aria-label={path === "fast" ? "实测快路径时延（秒）" : "实测慢路径时延（秒）"}>
         <thead className="text-muted-foreground">
           <tr>
@@ -59,7 +64,7 @@ export function PathLatencyValues({ metrics, path, loading = false, showWss = fa
         </tbody>
       </table>
       {includeWss && !!metrics?.wssFirstOutput?.statusOnlyCount && (
-        <p className="mt-1 text-muted-foreground">另有 {metrics.wssFirstOutput.statusOnlyCount} 句仅收到任务状态，不参与 WSS 时延统计。</p>
+        <p className="mt-1 text-muted-foreground">另有 {metrics.wssFirstOutput.statusOnlyCount} 句仅收到任务状态，WSS 首条业务输出时延留空。</p>
       )}
     </div>
   );

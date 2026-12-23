@@ -6,7 +6,7 @@ import { CaseActualPaths, UtteranceVerdictBadge } from "@/components/case-execut
 import type { UtteranceVerdict } from "@/lib/job-case-status";
 import { SecPerfCloudStatus, SecPerfRawLog } from "@/components/secperf-cloud-status";
 import { formatBeijingLog, formatBeijingTime, parseBeijingTimestamp } from "@/lib/beijing-time";
-import { controlWssLatency, type CloudSecperfEvidence, type SecPerfRawLogs } from "@/lib/secperf-cloud-types";
+import { asrFinalToWssWriteMs, controlWssLatency, type CloudSecperfEvidence, type SecPerfRawLogs } from "@/lib/secperf-cloud-types";
 import { measuredPath } from "@/lib/secperf-path";
 
 type AsrUtterance = {
@@ -32,6 +32,8 @@ type LatencyUtterance = {
   playback_ended_at?: string | null;
   device_received_at?: string | null;
   device_received_event?: string | null;
+  device_control_started_at?: string | null;
+  device_control_start_event?: string;
   device_control_ms?: number | null;
   device_control_status?: string;
   end_to_end_control_ms?: number | null;
@@ -179,7 +181,7 @@ function LatencyValue({ label, value, status }: { label: string; value?: number 
   );
 }
 
-function CloudLatencyValues({ row }: { row: LatencyUtterance }) {
+function CloudLatencyValues({ row, asrToWssWrite }: { row: LatencyUtterance; asrToWssWrite?: number | null }) {
   const { cloud } = row;
   const { ms, missingDevice } = controlWssLatency(row);
   const reason = missingDevice ? "缺少有效端侧操控时延，未计入统计"
@@ -190,6 +192,10 @@ function CloudLatencyValues({ row }: { row: LatencyUtterance }) {
     : cloud?.wss_output_status === "no_output" ? "未收到业务输出" : "缺少可配对的日志";
   return (
     <>
+      {asrToWssWrite !== undefined && (
+        <LatencyValue label="ASR 终稿 → WSS 写出" value={asrToWssWrite}
+          status={asrToWssWrite === null ? "缺少有效的同轮打点" : undefined} />
+      )}
       <LatencyValue
         label="WSS 写出 → 首条业务输出"
         value={ms}
@@ -226,6 +232,8 @@ function SecControlLatencyPanel({ latency, utteranceLogs, utteranceVerdicts, man
           const tail = tailRows.get(step);
           const actualPath = measuredPath(row.actual_path, row.plan);
           const showWss = actualPath === "slow" && latency.enabled !== false;
+          const asrToWssWrite = voice && showWss
+            ? asrFinalToWssWriteMs(row, tail?.end_at, latency.device_control_start_event) ?? null : undefined;
           const fullLog = utteranceLogs[step];
           const endsAtStart = (row.end_event ?? latency.end_event) === "action_start";
           return (
@@ -235,7 +243,7 @@ function SecControlLatencyPanel({ latency, utteranceLogs, utteranceVerdicts, man
                 <CaseActualPaths paths={actualPath ? [actualPath] : []} />
                 {utteranceVerdicts && <UtteranceVerdictBadge verdict={verdict} manual={manual} />}
                 {utteranceVerdicts && verdict !== "passed" && (
-                  <span className="text-xs text-muted-foreground">不计入操控和 WSS 时延统计</span>
+                  <span className="text-xs text-muted-foreground">不计入操控和 WSS 首条业务输出时延统计</span>
                 )}
                 {(row.match_source === "asr_window" || row.match_source === "asr_final_window") && (
                   <Badge variant="secondary">按时间窗口关联</Badge>
@@ -253,7 +261,7 @@ function SecControlLatencyPanel({ latency, utteranceLogs, utteranceVerdicts, man
                   status={latencyStatuses[row.device_control_status ?? ""]} />
                 {voice && <LatencyValue label="端到端操控时延" value={row.end_to_end_control_ms}
                   status={latencyStatuses[row.end_to_end_control_status ?? ""]} />}
-                {showWss && <CloudLatencyValues row={row} />}
+                {showWss && <CloudLatencyValues row={row} asrToWssWrite={asrToWssWrite} />}
               </dl>
               <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground" aria-label="取点（北京时间）">
                 {voice && <><span>播放结束取时 {displayLatencyTime(row.playback_ended_at)}</span>
@@ -457,7 +465,11 @@ export function CaseMetricsPanels({
                   <div className="mt-0.5 text-xs text-muted-foreground">日志转写 {u.asr_text}</div>
                 ) : null}
                 {fromSecperf && latency.enabled !== false && measuredPath(u.actual_path, u.plan) === "slow" &&
-                  <dl className="mt-2"><CloudLatencyValues row={u} /></dl>}
+                  <dl className="mt-2">
+                    <CloudLatencyValues row={u} asrToWssWrite={latency.start_event === "voice_playback_end"
+                      ? asrFinalToWssWriteMs(u, latency.asr_tail?.utterances.find(({ index }) => index === (u.index ?? i + 1))?.end_at,
+                        latency.device_control_start_event) ?? null : undefined} />
+                  </dl>}
                 {u.cloud && <div className="mt-2"><SecPerfCloudStatus evidence={u.cloud} /></div>}
                 {u.local_logs && <SecPerfRawLog evidence={u.local_logs} label={u.cloud ? "查看端侧原始日志" : undefined} />}
                 {u.action_frame ? (

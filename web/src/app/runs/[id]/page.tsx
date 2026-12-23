@@ -53,7 +53,7 @@ const pathLatencyTiles = [
   { path: "slow", label: "实测慢路径", color: "bg-orange-50 text-orange-800" },
 ] as const;
 
-function PathLatencyTiles({ metrics }: { metrics?: JobLatency }) {
+function PathLatencyTiles({ metrics, showAsrToWss }: { metrics?: JobLatency; showAsrToWss: boolean }) {
   return (
     <section aria-label="按实测路径统计平均时延、P50 和 P90" aria-busy={!metrics} className="grid gap-2 sm:grid-cols-2 sm:gap-3">
       {pathLatencyTiles.map(({ path, label, color }) => (
@@ -64,7 +64,7 @@ function PathLatencyTiles({ metrics }: { metrics?: JobLatency }) {
             </span>
             {label}
           </h2>
-          <PathLatencyValues metrics={metrics} path={path} loading={!metrics} showWss />
+          <PathLatencyValues metrics={metrics} path={path} loading={!metrics} showWss showAsrToWss={showAsrToWss} />
         </Card>
       ))}
     </section>
@@ -72,7 +72,7 @@ function PathLatencyTiles({ metrics }: { metrics?: JobLatency }) {
 }
 
 async function RunPathLatency({ job }: { job: JobMeta }) {
-  return <PathLatencyTiles metrics={await readJobPathLatency(job)} />;
+  return <PathLatencyTiles metrics={await readJobPathLatency(job)} showAsrToWss={job.params?.use_text_interface !== true} />;
 }
 
 const successRateFormat = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
@@ -355,8 +355,11 @@ export default async function RunDetailPage({ params, searchParams }: {
               <RunPathSuccess job={job} showAsr={showAsrFilter} />
             </Suspense>
           )}
-          <p className="text-xs text-muted-foreground">时延按实测路径统计。端侧、端到端和 WSS 计入独立通过或跳过评判的语料中有效的样本。ASR 尾字保留全部有效样本。</p>
-          <Suspense fallback={<PathLatencyTiles />}>
+          <p className="text-xs text-muted-foreground">
+            时延按实测路径统计。端侧、端到端和 WSS 首条业务输出时延统计独立通过或跳过评判的有效样本。
+            {showAsrFilter && " ASR 尾字和 ASR 终稿 → WSS 写出统计全部有效样本。"}
+          </p>
+          <Suspense fallback={<PathLatencyTiles showAsrToWss={showAsrFilter} />}>
             <RunPathLatency job={job} />
           </Suspense>
         </>
