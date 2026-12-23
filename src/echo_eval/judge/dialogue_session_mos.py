@@ -59,6 +59,8 @@ def mic_bounds(meta):
 
 def session_audio(directories, records):
     metas, info = actual_rounds(directories,records)
+    if any(m.get("context_reset_at") for m in metas):
+        raise ValueError("原会话已中断，不跨会话拼接整场录音")
     chunks, gaps, origins = [], [], []
     rate = last_end = last_clock = None
     count = 0

@@ -432,6 +432,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                 previous = {}
                 case_start = len(records)
                 for i,(d,events,meta,extended) in enumerate(zip(directories,timelines,metas,captions)):
+                    if meta.get("context_reset_at") == meta.get("turn") and meta.get("turn") is not None:
+                        history, previous, prior_bots = [], {}, set()
                     dest = out/d.relative_to(batch)
                     dest.mkdir(parents=True,exist_ok=True)
                     path = dest/"metrics.json"
@@ -518,7 +520,7 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                                               else "播完未确认，未取得可评分的完整字幕")
                     caption_hash = hashlib.sha256(audio_caption.encode()).hexdigest() if audio_caption else None
                     owner = meta.get("attribution") or {}
-                    linked = (r["played"] and meta.get("match_status") == "matched" and meta.get("tts_first_output")
+                    linked = (r["played"] and not meta.get("context_reset_at") and meta.get("match_status") == "matched" and meta.get("tts_first_output")
                               and not owner.get("reply_reassigned") and not owner.get("reply_source_turns")
                               and owner.get("status") != "uncertain" and not meta.get("reply_interrupted")
                               and meta.get("recording_end_reason") != "interrupted_reply_ready")

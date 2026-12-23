@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import mkdtemp
 
-from echo_eval.runner import dialogue_diagnostics
+from echo_eval.runner import dialogue_diagnostics, dialogue_recovery
 from echo_eval.runner.dialogue_text import compact, joined_parts, text_events, utf16_length
 from echo_eval.runner.voice_clock import device_event_ms
 
@@ -999,7 +999,9 @@ def probe_idle(monitor, wake, start, timeout):
                 or (event["event"] == "service_state" and event["state"] != "LISTENING")
                 or (event["event"] == "interaction" and (event["fields"].get("admitted") == "true"
                     or event["fields"].get("playback", "IDLE") != "IDLE"
-                    or event["fields"].get("generation") not in (None, str(wake.get("generation")))))):
+                    or event["fields"].get("lifecycle") in ("ACTIVE", "STOPPING", "CLOSE_PENDING", "FAULTED")
+                    or (wake.get("generation") is not None
+                        and event["fields"].get("generation") not in (None, str(wake["generation"])))))):
             return "恢复期间设备或会话已变化", None
     return "空闲", end
 
@@ -1242,6 +1244,13 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
             elif wake_mode == "adb":
                 action("调用 ADB 唤醒语音助手")
                 result["voice_wake_confirmed"] = None
+                if require_admission and getattr(args, "unattended", False):
+                    # Do not bind the new stimulus to an admission during the idle probe.
+                    end = stream.mark()
+                    if any(e["event"] in ("wake_attempt", "WAKE_DETECTED", "WAKE_REQUESTED", "WAKE_ACCEPTED",
+                                          "TTS_FIRST_OUTPUT", "ASR_FINAL") for e in stream.items[start:end]):
+                        raise WakeBoundaryError("开播前发现其他会话活动，未尝试唤醒")
+                    start = end
                 wake = adb_dialogue_wake(stream, start, seen_wakes, service["pid"], result, action)
                 if wake is None and getattr(args, "recover_ready_timeout", False):
                     wake = retry_finished_wake(stream, start, seen_wakes, service["pid"], result, action)
@@ -2044,7 +2053,9 @@ def review_case_scores(directory, rounds, adb, monitor_events=(), single=False):
             write_json(path / "evaluation.json", dict(passed=r["outcome"]=="reply_output_logged",mode="dialogue_voice",**r))
 
 
-def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_checkpoint=None):
+def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_checkpoint=None, *, start_at=0):
+    # A recovered suffix has a new session and a separate ASR/TTS attribution window.
+    rows = case.rounds[start_at:]
     rounds = []
     case_log_start = len(monitor.items)
     wake = None
@@ -2432,8 +2443,8 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
             excluded = {utterance_key(e) for e in monitor.items[first_mark:end]} - {None}
         empty_track_sample = None
         handoff_reference = None
-        if len(rounds) + 1 < len(case.rounds):
-            handoff_reference = (case.rounds[len(rounds)].input_text, case.rounds[len(rounds)-1].input_text if rounds else "")
+        if len(rounds) + 1 < len(rows):
+            handoff_reference = (rows[len(rounds)].input_text, rows[len(rounds)-1].input_text if rounds else "")
         captured_events = ()
         quiet.reset()
         handoff_quiet.reset()
@@ -2468,7 +2479,7 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
         write_json(directory / "voice.json", record)
         return record
 
-    for j, row in enumerate(case.rounds):
+    for j, row in enumerate(rows):
         if j:
             if not wake or rounds[-1]["outcome"] in ("capture_error", "interrupted", "boundary_unconfirmed"):
                 previous_failure = "上一轮未建立可继续采集的会话"
@@ -2476,7 +2487,13 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
             since = rounds[-1].get("question_end_monotonic", time.monotonic())
             last_progress = rounds[-1].get("last_progress_monotonic", time.monotonic())
             handoff_start = time.perf_counter()
-            status = check_handoff(last_progress)
+            try:
+                status = check_handoff(last_progress)
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                if not getattr(args, "unattended", False):
+                    raise
+                previous_failure = f"追问前设备检查失败：{exc}"
+                break
             rounds[-1].setdefault("stage_timings_ms", {})["followup_wait"] = _elapsed_ms(handoff_start)
             rounds[-1]["followup_decision_seconds"] = round(time.monotonic() - since, 3)
             rounds[-1]["followup_basis"] = basis
@@ -2493,10 +2510,14 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
         result = capture_case(args, case, index, directory / f"turn-{row.turn}", seen, True,
                               before_wake if not j else None, row=row, inherited_wake=wake,
                               session_adb=monitor.adb, before_question=mark_question, next_phase=observed_phase,
-                              wait_after_missing_asr=False, close_at_end=j+1 == len(case.rounds),
+                              wait_after_missing_asr=False, close_at_end=j+1 == len(rows),
                               monitor_events=lambda: monitor.items[turn_mark:])
-        if result["outcome"] == "boundary_unconfirmed" and not j:
+        if not j and (result["outcome"] == "boundary_unconfirmed" or
+                      (getattr(args, "unattended", False) and not dialogue_recovery.started(result))):
             return result
+        if start_at:
+            result["context_reset_at"] = rows[0].turn
+            write_json(directory / f"turn-{row.turn}" / "voice.json", result)
         # Save the playback evidence at the decision, including the last turn
         # which has no subsequent handoff and closes the device session.
         if result.get("recording_end_reason") == "follow_up_ready" and last_device_state:
@@ -2510,7 +2531,7 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
         if result["outcome"] in ("boundary_unconfirmed", "pid_changed", "pid_timeout"):
             previous_failure = result.get("error") or "追问前未确认原会话仍可追问"
             break
-        if j + 1 < len(case.rounds):
+        if j + 1 < len(rows):
             checkpoint_start = time.perf_counter()
             checkpoint = snapshot("in_progress")
             if on_checkpoint is not None:
@@ -2629,7 +2650,7 @@ def stop_reason(result, *, monitors_readiness=False):
     return ""
 
 
-def save_summary(batch, cases, records, stopped, *, audio_checks=None):
+def save_summary(batch, cases, records, stopped, *, audio_checks=None, recovery=None):
     mixed = any(len(c.rounds) > 1 for c in cases)
     has_matching = mixed or any(r.get("attribution") for r in records)
     if has_matching:
@@ -2650,6 +2671,9 @@ def save_summary(batch, cases, records, stopped, *, audio_checks=None):
                         played_rounds=sum(played(r) for r in records),
                         skipped_in_finished_cases=sum(len(c.rounds) - played(r) for c, r in zip(cases, records)
                                                       if r["outcome"] != "in_progress"))
+    if recovery is not None:
+        round_counts.update(recovery_events=recovery.events,
+                            remaining_turns=dialogue_recovery.missing_turns(cases, records))
     round_counts["window_diagnostics"] = dialogue_diagnostics.summary(records)
     if has_matching:
         reviewed = [t for r in records for t in r.get("rounds",[r]) if t.get("attribution")]
@@ -2721,11 +2745,15 @@ def run(args):
     args.output.mkdir(parents=True, exist_ok=True)
     batch = Path(mkdtemp(prefix="voice-", dir=args.output)).resolve()
     print(f"批次目录：{batch}", flush=True)
-    def init_order():
+    recovery = (dialogue_recovery.BatchRecovery(batch)
+                if getattr(args, "unattended", False) and args.wake_mode == "adb" else None)
+    def write_order():
         write_json(batch / "input.json", dict(
             csv_sha256=hashlib.sha256(args.excel.read_bytes()).hexdigest(),
             case_ids=[case.case_id for case in cases],
         ))
+    def init_order():
+        write_order()
         progress.init_progress([(c.case_id, c.rounds[0].input_text) for c in cases])
 
     init_order()
@@ -2741,12 +2769,12 @@ def run(args):
         raise ValueError("就绪等待时长须为正整数，单位为秒")
     def save_checkpoint(index, record):
         records[index - 1:index] = [record]
-        save_summary(batch, cases, records, "", audio_checks=audio_checks)
+        save_summary(batch, cases, records, "", audio_checks=audio_checks, recovery=recovery)
         write_results_csv(batch, cases, records, "")
 
     def report_audio_block(message):
         progress.set_batch_phase(phase="audio_enhancements_enabled", phase_label=message)
-        save_summary(batch, cases, records, message, audio_checks=audio_checks)
+        save_summary(batch, cases, records, message, audio_checks=audio_checks, recovery=recovery)
         write_results_csv(batch, cases, records, message)
         print(f"summary_path: {batch / 'summary.json'}", flush=True)
         # Cloud Agent extracts the line immediately after this marker.
@@ -2757,7 +2785,7 @@ def run(args):
         check_input_effects(audio_checks, auto_disable=auto_disable_mic)
     except AudioEnhancementsEnabled as exc:
         return report_audio_block(str(exc))
-    save_summary(batch, cases, records, stopped, audio_checks=audio_checks)
+    save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
     vp_report = {}
     quality = None
     if not getattr(args, "no_quality", False):
@@ -2781,25 +2809,35 @@ def run(args):
                 if ordered != cases:
                     cases = ordered
                     init_order()
-                    save_summary(batch, cases, records, stopped, audio_checks=audio_checks)
+                    save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
 
             progress.wait_if_paused()
             voiceprint = prepare(connected_adb(args), cases, args.voiceprint_dir, vp_report,
                                  batch / "voiceprint.pending", on_plan=apply_plan,
                                  strategy=getattr(args, "voiceprint_grouping", "auto"))
-        monitor_context = nullcontext()
         mixed = any(len(c.rounds) > 1 for c in cases)
         if mixed:
             args.turn_wait_seconds = TURN_WAIT_SECONDS
         if mixed or getattr(args, "recover_ready_timeout", False):
             timeout = min(timeout, TURN_WAIT_SECONDS)
-        if len(cases) > 1 or mixed:
-            state_dir = batch / "wake-state"
-            state_dir.mkdir()
-            monitor_type = DialogueMonitor if mixed or getattr(args, "recover_ready_timeout", False) else WakeMonitor
-            monitor_context = monitor_type(connected_adb(args), state_dir)
-        with voiceprint as activate, monitor_context as monitor:
+        with voiceprint as activate, ExitStack() as streams:
+            monitor = None
             previous_start = None
+            recovery_probe = None
+            monitor_type = DialogueMonitor if mixed or getattr(args, "recover_ready_timeout", False) else WakeMonitor
+
+            def open_monitor(path):
+                streams.close()
+                path.mkdir(parents=True, exist_ok=True)
+                return streams.enter_context(monitor_type(connected_adb(args), path))
+
+            if len(cases) > 1 or mixed or recovery:
+                try:
+                    monitor = open_monitor(batch / "wake-state")
+                except (AdbError, subprocess.TimeoutExpired) as exc:
+                    if not recovery:
+                        raise
+                    recovery.reason = f"开测连接失败：{exc}"
             from echo_eval.runner.voice_state import can_request_new_admission
             allowed = ("已就绪", "未观察到新会话", "仅可请求新会话")
 
@@ -2822,6 +2860,13 @@ def run(args):
                 nonlocal previous_start
                 require_admission = False
                 end = boundary_mark()
+                if recovery_probe is not None:
+                    pid, cursor = recovery_probe
+                    status, _ = probe_idle(monitor, {"device_pid": pid}, cursor, timeout=5)
+                    if status != "空闲":
+                        raise WakeBoundaryError(f"恢复后开播复核未通过：{status}")
+                    previous_start = end
+                    return True
                 if records and records[-1]["outcome"] != "pid_changed":
                     previous = records[-1]
                     handover = previous["wake_handover"]
@@ -2867,8 +2912,7 @@ def run(args):
                 previous_start = end
                 return require_admission
 
-            for i, case in enumerate(cases, 1):
-                progress.wait_if_paused()
+            def handover():
                 # A replaced process cannot emit the old session's finish signals.
                 # The next case preflights the new service and requires a fresh wake.
                 if records and records[-1]["outcome"] != "pid_changed":
@@ -2899,12 +2943,115 @@ def run(args):
                                  "listening_reusable": "ROUND_FINISHED → LISTENING → 同代 INACTIVE 且可复用"}
                         print("收尾恢复依据：" + basis.get(proof["recovery"], "服务 STARTING → LISTEN_READY → LISTENING"), flush=True)
                     if proof["status"] not in allowed:
-                        stopped = "未确认上一轮已退出并恢复待唤醒：" + proof["status"]
+                        return "未确认上一轮已退出并恢复待唤醒：" + proof["status"]
+                return ""
+
+            def recover_device(case, reason):
+                """No active stimulus: wait for independent, live evidence before re-admission."""
+                nonlocal monitor, recovery_probe
+                recovery_probe = None
+                if monitor is not None:
+                    # A timed-out wake may have been admitted without reaching capture_case.
+                    for e in monitor.items[previous_start or 0:]:
+                        if e["event"] == "WAKE_ACCEPTED" and wake_identity(e):
+                            seen_wakes.add(wake_identity(e))
+                for attempt, delay in enumerate(recovery.delays, 1):
+                    label = f"用例 {case.case_id} 等待设备恢复 {attempt}/{len(recovery.delays)}，{reason}"
+                    print(label, flush=True)
+                    progress.set_batch_phase(phase="waiting_ready", phase_label=label)
+                    time.sleep(delay)
+                    progress.wait_if_paused()
+                    try:
+                        monitor = open_monitor(batch / "wake-state" / f"retry-{len(recovery.events)+1}")
+                        pid = ensure_wake_service(monitor.adb)["pid"]
+                        status, cursor = probe_idle(monitor, {"device_pid": pid}, monitor.mark(), timeout=5)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                        status, cursor = f"重连失败：{exc}", None
+                    recovery.log(case, "idle_probe", attempt=attempt, reason=reason, status=status)
+                    if cursor is not None:
+                        recovery_probe = (pid, cursor)
+                        return True
+                return False
+
+            def capture_unattended(case, index):
+                # Each segment computes attribution independently. Only a sealed
+                # case is offered to the scoring and upload workers.
+                directory = batch / str(index)
+                prefix, breaks = [], []
+                retries = 0
+
+                def checkpoint(number, segment):
+                    if prefix:
+                        segment = dialogue_recovery.join_segments(case, prefix, segment, breaks, pending=True)
+                        write_json(directory / "voice.json", segment)
+                    save_checkpoint(number, segment)
+
+                while True:
+                    segment = capture_multi(args, case, index, directory, seen_wakes, monitor, before_wake,
+                                            on_checkpoint=checkpoint, start_at=len(prefix))
+                    result = (dialogue_recovery.join_segments(case, prefix, segment, breaks)
+                              if prefix else segment)
+                    if result["outcome"] == "interrupted" or dialogue_recovery.unplayed(result):
                         break
+                    rounds = result.get("rounds", [])
+                    count = len(rounds)
+                    while count and not dialogue_recovery.started(rounds[count - 1]):
+                        count -= 1
+                    if count == len(case.rounds) or not count:
+                        break
+                    # Start only at a known untouched suffix. A failed playback
+                    # call may already have emitted sound and is never retried.
+                    if not all(dialogue_recovery.started(t) for t in rounds[:count]):
+                        break
+                    retries = retries + 1 if count == len(prefix) else 0
+                    if retries >= recovery.attempts:
+                        recovery.log(case, "resume_exhausted", turn=case.rounds[count].turn)
+                        recovery.reason = "补播仍未建会，下一例需重新验证设备"
+                        break
+                    next_turn = case.rounds[count].turn
+                    cause = (segment.get("device_session_stop") or {}).get("reason") or segment["outcome"]
+                    label = f"第 {next_turn} 轮未播，重新建会（{cause}）"
+                    if not recover_device(case, label):
+                        result["recovery_exhausted"] = True
+                        break
+                    saved = recovery.archive(directory / f"turn-{next_turn}")
+                    recovery.log(case, "resume_turn", turn=next_turn, reason=cause,
+                                 evidence=str(saved.relative_to(batch)) if saved else None)
+                    if count != len(prefix):
+                        breaks.append(dict(next_turn=next_turn, reason=cause, outcome=segment["outcome"],
+                                           wake_event=segment.get("wake_event"),
+                                           session_close=segment.get("session_close")))
+                    prefix = rounds[:count]
+                if prefix:
+                    write_json(directory / "voice.json", result)
+                return result
+
+            i = 1
+            while i <= len(cases):
+                case = cases[i - 1]
+                progress.wait_if_paused()
+                recovery_probe = None
+                if recovery and recovery.failures[case.case_id] >= recovery.attempts:
+                    stopped = "其余用例已完成，剩余用例多次未能安全开播，保留待补跑"
+                    break
+                try:
+                    reason = (recovery and recovery.reason) or handover()
+                except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                    if not recovery:
+                        raise
+                    reason = f"交接异常：{exc}"
+                if reason:
+                    if not recovery or not recover_device(case, reason):
+                        stopped = reason + ("；设备恢复超时，保留未播放用例" if recovery else "")
+                        break
+                    recovery.reason = ""
                 if activate and activate(case):
                     if records and records[-1].get("wake_handover"):
                         records[-1]["wake_handover"].update(process_replaced=True, voiceprint_group_changed=True)
                     progress.wait_if_paused()
+                    if recovery_probe is not None and not recover_device(case, "声纹切换后重新核对设备"):
+                        stopped = "声纹切换后设备未恢复"
+                        break
                 # Waiting for a previous session or a pause can outlast a settings change.
                 check_input_effects(audio_checks, case.case_id, auto_disable=auto_disable_mic)
                 print(f"[{i}/{len(cases)}] {case.case_id}  {case.rounds[0].input_text}", flush=True)
@@ -2913,14 +3060,25 @@ def run(args):
                     from echo_eval.runner.case_video import record_case
                     video = record_case(args, batch / str(i))
                 with video:
-                    if len(case.rounds) > 1:
+                    if len(case.rounds) > 1 and recovery:
+                        result = capture_unattended(case, i)
+                    elif len(case.rounds) > 1:
                         result = capture_multi(args, case, i, batch / str(i), seen_wakes, monitor, before_wake,
                                                on_checkpoint=save_checkpoint)
                     else:
                         result = capture_case(args, case, i, batch / str(i), seen_wakes, monitor is not None,
                                               before_wake if monitor is not None else None,
                                               wait_after_missing_asr=monitor is None)
-                if result["outcome"] == "boundary_unconfirmed":
+                if recovery and dialogue_recovery.unplayed(result):
+                    if result["outcome"] == "interrupted":
+                        progress.defer_unplayed(case.case_id)
+                        stopped = result.get("error") or "操作员中止批次"
+                        break
+                    recovery.defer(cases, i, result)
+                    write_order()
+                    save_summary(batch, cases, records, "", audio_checks=audio_checks, recovery=recovery)
+                    continue
+                if not recovery and result["outcome"] == "boundary_unconfirmed":
                     stopped = result.get("error") or result.get("note") or "未确认用例开始边界"
                     if not (result.get("question_playback_started") or result.get("question_playback_completed")
                             or result.get("played_rounds")):
@@ -2928,14 +3086,19 @@ def run(args):
                     break
                 records[i - 1:i] = [result]
                 # Recover a turn-local capture failure only after the question actually ran.
-                # Setup failures, a broken log stream or a changed session must still stop.
+                # A broken log stream or changed session cannot authorize a close.
                 recover_capture = (result["outcome"] == "capture_error" and i < len(cases)
                                    and monitor is not None and previous_start is not None
                                    and getattr(args, "recover_ready_timeout", False) and result.get("wake_event")
                                    and (result.get("rounds") or [result])[-1].get("question_playback_completed"))
                 if recover_capture and not result.get("session_close"):
                     wake = result.get("wake_event") or {}
-                    tail = admitted_tail(monitor.items[previous_start:monitor.mark()], wake)
+                    try:
+                        tail = admitted_tail(monitor.items[previous_start:monitor.mark()], wake)
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                        if not recovery:
+                            raise
+                        tail = None
                     if tail is not None:
                         result["session_close"] = close_session(monitor.adb, wake["device_pid"], tail, wake)
                 # For a missed utterance, the batch monitor handles readiness after recording.
@@ -2953,7 +3116,14 @@ def run(args):
                         and result.get("wake_event") and result["outcome"] in ("reply_unconfirmed", "playback_end_unconfirmed")):
                     # Keep the failed result; the monitored handover gates the next stimulus.
                     stopped = ""
-                save_summary(batch, cases, records, stopped, audio_checks=audio_checks)
+                if result.get("recovery_exhausted"):
+                    stopped = "设备恢复超时，保留已播放轮次和未播清单"
+                elif recovery and i < len(cases) and result["outcome"] != "interrupted" and (
+                        stopped or result["outcome"] in ("boundary_unconfirmed", "pid_changed", "capture_error")):
+                    recovery.reason = stopped or result.get("error") or result["outcome"]
+                    stopped = ""
+                    pid_timeout = False
+                save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
                 passed = result["outcome"] == "reply_output_logged"
                 status = "passed" if passed else "failed"
                 progress.update_case(index=i, case_id=case.case_id, name=case.rounds[0].input_text,
@@ -2961,6 +3131,7 @@ def run(args):
                                      device_label="采集结束", judge_label="已记录用例结果", run_dir=str(batch / str(i)))
                 if quality:
                     quality.checkpoint(i)
+                i += 1
                 if stopped:
                     break
     except AudioEnhancementsEnabled as exc:
@@ -2989,7 +3160,7 @@ def run(args):
     if (stopped and getattr(args, "voiceprint_dir", None)
             and (vp_report.get("switch_pending") or vp_report.get("registration_pending")
                  or not vp_report.get("restored"))):
-        save_summary(batch, cases, records, stopped, audio_checks=audio_checks)
+        save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
         write_results_csv(batch, cases, records, stopped)
         progress.set_batch_phase(phase="finished", phase_label=stopped)
         print(f"run: FAIL\n{stopped}", flush=True)
@@ -3005,9 +3176,13 @@ def run(args):
             raise RuntimeError(f"主对话评分未完成，请检查 {quality.out / 'worker.log'}")
     if audio_blocked:
         return 2
+    if recovery and not stopped:
+        missing = dialogue_recovery.missing_turns(cases, records)
+        if missing:
+            stopped = f"用例已遍历，仍有 {sum(map(len, missing.values()))} 轮未确认播完，见 remaining_turns"
     if stopped:
         print(f"批次停止：{stopped}；未执行 {len(cases)-len(records)} 条", flush=True)
-        save_summary(batch, cases, records, stopped, audio_checks=audio_checks)
+        save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
         if not pid_timeout:
             progress.set_batch_phase(phase="finished", phase_label=stopped)
     else:
