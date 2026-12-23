@@ -43,6 +43,7 @@ export type JobRerunMode = "case" | "non_success" | "pending" | "failed" | "erro
 /** Parallel metrics (ASR / latency / MOS) brief for list views. */
 export type CaseMetricsBrief = {
   asr_accuracy?: number | null;
+  asr_has_match?: boolean;
   asr_text_differs?: boolean;
   asr_transcript_status?: "match" | "mismatch" | "unavailable";
   asr_passed?: number;
@@ -382,12 +383,15 @@ function readJsonFile(filePath: string): Record<string, unknown> | null {
   }
 }
 
-type CaseTimingFilterMetrics = Pick<CaseMetricsBrief, "asr_transcript_status" | "actual_paths">;
+type CaseTimingFilterMetrics = Pick<CaseMetricsBrief, "asr_has_match" | "asr_transcript_status" | "actual_paths">;
 
 function caseTimingFilterMetrics(latency: Record<string, unknown> | undefined): CaseTimingFilterMetrics {
   const asr = (latency?.asr_tail as { utterances?: unknown } | undefined)?.utterances;
   const utterances = Array.isArray(asr) ? asr : [];
-  const metrics: CaseTimingFilterMetrics = { asr_transcript_status: "unavailable" };
+  const metrics: CaseTimingFilterMetrics = {
+    asr_has_match: utterances.some((row) => row?.text_differs === false),
+    asr_transcript_status: "unavailable",
+  };
   if (utterances.some((row) => row?.text_differs === true)) {
     metrics.asr_transcript_status = "mismatch";
   } else if (utterances.length && utterances.every((row) => row?.text_differs === false) &&

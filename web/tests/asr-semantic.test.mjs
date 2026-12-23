@@ -58,6 +58,23 @@ async function fixture(t) {
   return {job,root,base,row,raw,file};
 }
 
+test("a case has a matching transcript even if other utterances differ or have no transcript", async t => {
+  const { row, file } = await fixture(t);
+  const { readCaseTimingFilterMetrics, loadCaseMetricsBrief } = await import("../src/lib/jobs.ts");
+  for (const [differs, hasMatch, status] of [
+    [[false, true, null], true, "mismatch"],
+    [[false, null], true, "unavailable"],
+    [[true, null], false, "mismatch"],
+    [[null], false, "unavailable"],
+  ]) {
+    await put(file, { total: differs.length, asr_tail: { utterances: differs.map(text_differs => ({ text_differs })) } });
+    assert.equal(readCaseTimingFilterMetrics(row.run_dir).asr_has_match, hasMatch);
+    const metrics = loadCaseMetricsBrief(row.run_dir);
+    assert.equal(metrics.asr_has_match, hasMatch);
+    assert.equal(metrics.asr_transcript_status, status);
+  }
+});
+
 test("cloud voice semantic review requires screenshots and recording", async t => {
   const {job,row,raw,file} = await fixture(t);
   assert.equal(readRunParamDefaults().asr_semantic_enabled,true);

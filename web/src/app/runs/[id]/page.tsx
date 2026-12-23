@@ -235,14 +235,17 @@ export default async function RunDetailPage({ params, searchParams }: {
       if (!runDir) return false;
       const cached = runDir === currentResult?.run_dir ? currentResult.metrics : undefined;
       const cachedAsr = cached?.asr_transcript_status ?? (cached?.asr_text_differs === true ? "mismatch" : undefined);
-      const evidence = (activeAsr !== "all" && cachedAsr === undefined) ||
+      const cachedHasMatch = cached?.asr_has_match ?? (cachedAsr === "match" ? true : undefined);
+      const needsAsrEvidence = activeAsr === "match" ? cachedHasMatch === undefined
+        : activeAsr === "mismatch" && cachedAsr === undefined;
+      const evidence = needsAsrEvidence ||
         (actualPath !== "all" && cached?.actual_paths === undefined)
         ? readCaseTimingFilterMetrics(runDir)
         : undefined;
-      const transcript = cachedAsr ?? evidence?.asr_transcript_status;
+      if (activeAsr === "match" && !(cachedHasMatch ?? evidence?.asr_has_match)) return false;
+      if (activeAsr === "mismatch" && (cachedAsr ?? evidence?.asr_transcript_status) !== "mismatch") return false;
       const actualPaths = cached?.actual_paths ?? evidence?.actual_paths;
-      return (activeAsr === "all" || transcript === activeAsr) &&
-        (actualPath === "all" || actualPaths?.some((path) => measuredPath(path) === actualPath));
+      return actualPath === "all" || actualPaths?.some((path) => measuredPath(path) === actualPath);
     });
   }
   const filterCounts = matchingCases === cases ? resultCounts : countResults(matchingCases);
