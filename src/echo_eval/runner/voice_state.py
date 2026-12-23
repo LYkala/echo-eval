@@ -216,6 +216,44 @@ class CaseTimingStream(WakeMonitor):
         return state_event(line) or timing_event(line)
 
 
+def finished_wake_attempt(events, pid, seen):
+    """Only a single, new, finished ADB attempt is eligible for a pre-play retry."""
+    accepted = [e for e in events if e["event"] == "WAKE_ACCEPTED"]
+    if len(accepted) != 1 or not wake_identity(accepted[0]) or wake_identity(accepted[0]) in seen:
+        return None
+    wake = accepted[0]
+    if any(e.get("device_pid", pid) != pid for e in events):
+        return None
+    if sum(e["event"] == "wake_attempt" for e in events) != 1:
+        return None
+    for name in ("WAKE_DETECTED", "WAKE_REQUESTED"):
+        signals = [e for e in events if e["event"] == name]
+        if len(signals) > 1 or any(e.get("wake_sequence") not in (None, wake.get("wake_sequence"))
+                                   for e in signals):
+            return None
+    proof = readiness(events, wake)
+    if (proof["status"] not in ("已就绪", "未见完整就绪信号")
+            or not proof.get("finished_at") or not proof.get("attempt")):
+        return None
+    listening = False
+    finished = False
+    for e in events:
+        name = e["event"]
+        if name == "round_finished":
+            if finished or e["attempt"] != proof["attempt"]:
+                return None
+            finished = True
+        elif name == "service_state" and finished:
+            if e["state"] not in ("STARTING", "LISTENING"):
+                return None
+            listening = e["state"] == "LISTENING"
+        elif name in ("TTS_FIRST_OUTPUT", "ASR_FINAL", "INTERRUPT_STOPPED"):
+            return None
+        elif finished and name in ("wake_attempt", "WAKE_DETECTED", "WAKE_REQUESTED", "WAKE_ACCEPTED"):
+            return None
+    return wake if listening else None
+
+
 def can_request_new_admission(events, previous, proof):
     """v84 STOP_NOT_CONFIRMED: allow only the ADB handshake, never reuse a stale admission."""
     from echo_eval.judge.dialogue_links import device_hash

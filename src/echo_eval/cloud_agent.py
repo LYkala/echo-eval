@@ -216,6 +216,7 @@ def case_rows(client: CloudClient, job: dict, folder: Path, progress: dict, done
     for row in progress.get("cases", []):
         case_id = row["case_id"]
         interrupted_voice = final and job.get("taskType") == "dialogue-voice" and row.get("run_dir")
+        unplayed = interrupted_voice and row.get("phase") == "wake_pending" and row.get("status") == "pending"
         if case_id in done or (row.get("status") not in TERMINAL and not interrupted_voice):
             continue
         result = {key: row[key] for key in ("case_id", "name", "error", "started_at", "finished_at", "path_labels") if key in row}
@@ -231,6 +232,10 @@ def case_rows(client: CloudClient, job: dict, folder: Path, progress: dict, done
                 ) or re.fullmatch(r"utterance_logs/step-[1-9][0-9]*\.log", rel.as_posix()) is not None
                 allowed = TURN_FILE.fullmatch(rel.as_posix()) if job.get("taskType") == "dialogue-voice" else legacy
                 upload_name = rel.as_posix()
+                # A case-level voice.json marks a started case on the server.
+                # Keep preflight evidence under turn-1, including single-turn cases.
+                if unplayed and allowed and not upload_name.startswith("turn-"):
+                    upload_name = "turn-1/" + upload_name
                 if (job.get("taskType") == "dialogue-voice" and job.get("voiceCaseVideo") is True
                         and upload_name in ("screen/capture.mp4", "screen/capture-status.json")):
                     upload_name = file.name
@@ -245,6 +250,8 @@ def case_rows(client: CloudClient, job: dict, folder: Path, progress: dict, done
                                 upload_original_lines(client, job, case_id, upload_name, file)
                             except OSError as error:
                                 agent_log(f"APP 关键原行未回传（{type(error).__name__}），保留时间线。", level="WARN")
+        if unplayed:
+            continue
         if oversized:
             result["evidence_warning"] = f"以下证据超过上传上限，已保存在现场：{', '.join(oversized)}"
         status = row["status"]

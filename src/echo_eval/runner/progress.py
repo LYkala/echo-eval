@@ -287,6 +287,26 @@ def update_case(
         )
 
 
+def defer_unplayed(case_id: str) -> None:
+    """Return an aborted first wake to the pending rerun scope, keeping local evidence."""
+    path = _path()
+    if not path:
+        return
+    with _lock:
+        data = _read(path)
+        for row in data.get("cases", []):
+            if str(row.get("case_id")) != str(case_id) or row.get("device_status") != "running":
+                continue
+            row.pop("started_at", None)
+            row.update(status="pending", phase="wake_pending", device_status="pending",
+                       device_label="未播放正文", judge_status="pending", judge_label="等待",
+                       phase_label="未确认新会话，等待重跑")
+            data.update(device_phase_label=f"设备：用例 {case_id} 未播放正文，等待重跑", updated_at=_now())
+            _recompute(data)
+            _write(path, data)
+            return
+
+
 def set_batch_phase(*, phase: str, phase_label: str) -> None:
     path = _path()
     if not path:
