@@ -232,6 +232,8 @@ def update_case(
         row["name"] = name or row.get("name") or ""
         if device_status is not None:
             row["device_status"] = device_status
+            if device_status == "running" and row.get("phase") == "wake_pending":
+                row["phase"] = "device_running"
             if device_status == "running" and not row.get("started_at"):
                 row["started_at"] = now
             if device_status in ("done", "error", "skipped") and row.get("started_at") and not row.get("finished_at"):
@@ -287,7 +289,7 @@ def update_case(
         )
 
 
-def defer_unplayed(case_id: str) -> None:
+def defer_unplayed(case_id: str, *, run_dir: Path | None = None) -> None:
     """Return an aborted first wake to the pending rerun scope, keeping local evidence."""
     path = _path()
     if not path:
@@ -298,6 +300,8 @@ def defer_unplayed(case_id: str) -> None:
             if str(row.get("case_id")) != str(case_id) or row.get("device_status") != "running":
                 continue
             row.pop("started_at", None)
+            if run_dir is not None:
+                row["run_dir"] = str(run_dir)
             row.update(status="pending", phase="wake_pending", device_status="pending",
                        device_label="未播放正文", judge_status="pending", judge_label="等待",
                        phase_label="未确认新会话，等待重跑")

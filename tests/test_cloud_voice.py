@@ -248,10 +248,12 @@ def test_upload_secperf_logs_for_a_case_with_an_execution_error(tmp_path):
 
 
 @pytest.mark.parametrize("video", [True, False])
-def test_cloud_capture_enables_live_scoring(tmp_path, monkeypatch, video):
+@pytest.mark.parametrize("wake_mode", ["adb", "voice", "auto"])
+def test_cloud_capture_enables_live_scoring(tmp_path, monkeypatch, video, wake_mode):
     dest = tmp_path / "captures"
     monkeypatch.setattr(sys, "argv", ["worker", "--data", str(tmp_path / "dataset.csv"),
-                                     "--config", "device.json", "--output", str(dest), "--case-id", "12"])
+                                     "--config", "device.json", "--output", str(dest), "--case-id", "12",
+                                     "--wake-mode", wake_mode])
     cfg = SimpleNamespace(adb=SimpleNamespace(resolved_serial="S50", adb_path="adb"),
                           capture=SimpleNamespace(dialogue_case_video=video, dialogue_reply_quiet_sec=9,
                                                   dialogue_auto_disable_mic_effects=not video))
@@ -259,6 +261,7 @@ def test_cloud_capture_enables_live_scoring(tmp_path, monkeypatch, video):
     monkeypatch.setattr(cloud_voice, "voice_serial_lock", lambda _: nullcontext())
     monkeypatch.setattr(cloud_voice, "find_model_config_path", lambda: tmp_path / "model.yaml")
     def capture(args):
+        assert args.unattended == (wake_mode == "adb")
         assert args.case_video is video and args.reply_quiet_seconds == 9
         assert args.turn_wait_seconds == cloud_voice.TURN_WAIT_SECONDS
         assert args.auto_disable_mic_effects is (not video)

@@ -35,6 +35,7 @@ def main():
     args.playback_timeout, args.ready_timeout = 180, 210
     args.playback_hard_limit = 600
     args.recover_ready_timeout = True
+    args.unattended = args.wake_mode == "adb"
     # Single-turn jobs also need the device clock and the drained-track check.
     # The assistant can keep its audio player started after the last frame.
     args.turn_wait_seconds = TURN_WAIT_SECONDS

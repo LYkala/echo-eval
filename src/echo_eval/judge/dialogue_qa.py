@@ -88,6 +88,8 @@ def decide(meta, asr, timing):
         if meta.get("question_playback_started"):
             return "失败", "问句未播完"
         return "未执行", "未播放"
+    if meta.get("context_reset_at"):
+        return "待确认", "原会话已中断，新会话补播"
     if meta.get("recording_end_reason") == "playback_timeout" and not (
             meta.get("match_status") == "matched" and meta.get("tts_first_output")):
         return "失败", "播报等待超时"
