@@ -10,6 +10,7 @@ import { readRunParamDefaults, sanitizeOverrides, validBargePlan, type RunParamO
 import { cloudMode } from "@/lib/cloud-mode";
 import { makeBackgroundPlan } from "@/lib/concurrency-config";
 import { readDisplayMetrics, readVoiceScoring, voiceAttempt } from "@/lib/cloud-voice-reports";
+import { runPageSizes } from "@/lib/run-list-query";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,16 +39,29 @@ export async function GET(req: Request) {
     ensureDemoJob();
     return NextResponse.json({ items: listJobSummaries() });
   }
+  let ids: string[] | undefined;
+  const requestedIds = params.get("ids");
+  if (requestedIds !== null && (view === "media-bytes" || view === "path-latency" ||
+      view === "utterance-success" || view === "path-success")) {
+    ids = requestedIds ? requestedIds.split(",") : [];
+    if (ids.length > runPageSizes[runPageSizes.length - 1] ||
+        ids.some(id => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(id))) {
+      return NextResponse.json({ error: "任务 ID 列表无效" }, { status: 400 });
+    }
+    ids = [...new Set(ids)];
+  }
   if (view === "media-bytes") {
-    const { data, status } = await readJobsMediaBytes(listJobs({ includeMetrics: false }));
+    const jobs = listJobs({ includeMetrics: false, ids });
+    if (!jobs.length) return NextResponse.json({ items: {} });
+    const { data, status } = await readJobsMediaBytes(jobs);
     return NextResponse.json(data, { status });
   }
   if (view === "utterance-success" || view === "path-success") {
-    const { data, status } = await readJobsPathSuccess(listJobsForMetrics("path-success").filter((job) => job.taskType !== "dialogue-voice"));
+    const { data, status } = await readJobsPathSuccess(listJobsForMetrics(["path-success"], ids).filter((job) => job.taskType !== "dialogue-voice"));
     return NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
   }
   if (view === "path-latency") {
-    const jobs = listJobsForMetrics("path-latency").filter((job) => job.taskType !== "dialogue-voice");
+    const jobs = listJobsForMetrics(["path-latency"], ids).filter((job) => job.taskType !== "dialogue-voice");
     const entries: Array<[string, JobLatency]> = [];
     for (let offset = 0; offset < jobs.length; offset += 3) {
       const batch = await Promise.all(jobs.slice(offset, offset + 3).map(async (job): Promise<[string, JobLatency]> =>

@@ -31,6 +31,7 @@ import {
   type RunParamOverrides,
 } from "./run-params";
 import { needsWakeCheckControl } from "./run-wake-check";
+import type { RunListSelection } from "./run-list-query";
 import { measuredPath, type MeasuredPath } from "./secperf-path";
 
 export { aggregateJobMetrics } from "./metrics-aggregate";
@@ -743,9 +744,14 @@ function listMediaUrls(
 
 function readStoredRunJob(id: string): JobMeta | null {
   const p = path.join(jobDir(id), "job.json");
-  if (!fs.existsSync(p)) return null;
-  const job = JSON.parse(fs.readFileSync(p, "utf-8")) as JobMeta & { kind?: string };
-  return job.kind === "precondition_calibrate" ? null : job;
+  try {
+    const job = JSON.parse(fs.readFileSync(p, "utf-8")) as JobMeta & { kind?: string };
+    return job.kind === "precondition_calibrate" ? null : job;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
 }
 
 export function confirmResumableRun(
@@ -889,24 +895,26 @@ function hasCompletedRun(job: JobMeta): boolean {
   return Date.parse(String(summary.finished_at ?? "")) >= startedAt;
 }
 
-function* storedRunJobs(): Generator<JobMeta> {
+function* storedRunJobs(ids?: readonly string[]): Generator<JobMeta> {
   const root = jobsRoot();
   if (!fs.existsSync(root)) return;
-  for (const id of fs.readdirSync(root)) {
+  for (const id of ids ?? fs.readdirSync(root)) {
     const job = readStoredRunJob(id);
     if (job) yield job;
   }
 }
 
-export function listJobs({ includeMetrics = true, includeAgentTasks = false } = {}): JobMeta[] {
-  return Array.from(storedRunJobs())
+export function listJobs({ includeMetrics = true, includeAgentTasks = false, ids }: {
+  includeMetrics?: boolean; includeAgentTasks?: boolean; ids?: readonly string[];
+} = {}): JobMeta[] {
+  return Array.from(storedRunJobs(ids))
     .filter((job) => includeAgentTasks || job.taskType !== "agent-task")
     .map((job) => hydrateJob(job, includeMetrics))
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
-export function listJobsForMetrics(...metrics: JobMetric[]): JobMeta[] {
-  return Array.from(storedRunJobs())
+export function listJobsForMetrics(metrics: JobMetric[], ids?: readonly string[]): JobMeta[] {
+  return Array.from(storedRunJobs(ids))
     .filter((job) => job.taskType !== "agent-task")
     .map((job) => metrics.every((metric) => readJobMetric(job, metric) !== undefined) ? job : hydrateJob(job, false));
 }
@@ -995,22 +1003,23 @@ function summarizeJobVerdicts(job: JobMeta) {
   return verdicts;
 }
 
-export function listJobSummaries() {
-  const datasetLabels = new Map<string, EvaluationLabel | undefined>();
-  return listJobs({ includeMetrics: false }).map((job) => {
-    let evaluationLabel = job.evaluationLabel;
-    if (!isEvaluationLabel(evaluationLabel)) {
-      if (job.datasetId && !datasetLabels.has(job.datasetId)) {
-        let label: unknown;
-        try {
-          label = getDataset(job.datasetId)?.label;
-        } catch {
-          // The saved task type is still available if dataset metadata is unreadable.
-        }
-        datasetLabels.set(job.datasetId, isEvaluationLabel(label) ? label : undefined);
-      }
-      evaluationLabel = datasetLabels.get(job.datasetId) ?? (job.taskType === "dialogue-voice" ? "dialogue-voice" : "sec-control");
+function getJobLabel(job: JobMeta, datasetLabels: Map<string, EvaluationLabel | undefined>): EvaluationLabel {
+  if (isEvaluationLabel(job.evaluationLabel)) return job.evaluationLabel;
+  if (job.datasetId && !datasetLabels.has(job.datasetId)) {
+    let label: unknown;
+    try {
+      label = getDataset(job.datasetId)?.label;
+    } catch {
+      // The saved task type is still available if dataset metadata is unreadable.
     }
+    datasetLabels.set(job.datasetId, isEvaluationLabel(label) ? label : undefined);
+  }
+  return datasetLabels.get(job.datasetId) ?? (job.taskType === "dialogue-voice" ? "dialogue-voice" : "sec-control");
+}
+
+function summarizeJobs(jobs: JobMeta[], datasetLabels: Map<string, EvaluationLabel | undefined>) {
+  return jobs.map((job) => {
+    const evaluationLabel = getJobLabel(job, datasetLabels);
     const isDialogue = (job.taskType ?? evaluationLabel) === "dialogue-voice";
     const dialogue = isDialogue ? readDialogueMetrics(path.join(jobDir(job.id),"attempts",String(job.remote?.attempt || 1))) : undefined;
     return {
@@ -1041,7 +1050,33 @@ export function listJobSummaries() {
   });
 }
 
+export function listJobSummaries() {
+  return summarizeJobs(listJobs({ includeMetrics: false }), new Map());
+}
+
 export type JobSummary = ReturnType<typeof listJobSummaries>[number];
+
+export function listJobSummaryPage(selection: RunListSelection) {
+  const {label, pageSize} = selection;
+  const datasetLabels = new Map<string, EvaluationLabel | undefined>();
+  const matching: { id: string; createdAt: number }[] = [];
+  for (const job of storedRunJobs()) {
+    if (job.taskType === "agent-task" || (label !== "all" && getJobLabel(job, datasetLabels) !== label)) continue;
+    matching.push({ id: job.id, createdAt: Date.parse(job.createdAt) || 0 });
+  }
+  matching.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+  const total = matching.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(selection.page, totalPages);
+  const offset = (page - 1) * pageSize;
+  const jobs = matching.slice(offset, offset + pageSize).flatMap(({id}) => {
+    const job = readJob(id, { includeMetrics: false });
+    return job ? [job] : [];
+  });
+  return { items: summarizeJobs(jobs, datasetLabels), label, page, pageSize, total, totalPages };
+}
+
+export type JobSummaryPage = ReturnType<typeof listJobSummaryPage>;
 
 function findActiveRunJob(agentId?: string): JobMeta | null {
   let queued: JobMeta | null = null;

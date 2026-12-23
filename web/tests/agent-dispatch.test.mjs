@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
@@ -32,7 +32,9 @@ const reruns = await import("../src/app/api/runs/[id]/rerun/route.ts");
 const { datasetsRoot, webDataRoot } = await import("../src/lib/paths.ts");
 const { queueAgentEnvCheck } = await import("../src/lib/agent-env-check.ts");
 const { createCloudAgent } = await import("../src/lib/cloud-agent-config.ts");
-const { cancelJob, jobDir, readJob, setJobPaused, writeJob } = await import("../src/lib/jobs.ts");
+const { cancelJob, jobDir, listJobSummaryPage, readJob, setJobPaused, writeJob } = await import("../src/lib/jobs.ts");
+const { completedMetricKey } = await import("../src/lib/job-metric-snapshots.ts");
+const { parseRunListQuery, runListHref } = await import("../src/lib/run-list-query.ts");
 hooks.deregister();
 
 async function connect(agentId) {
@@ -98,6 +100,55 @@ const rerun = id => reruns.POST(request({ mode: "case", caseId: "one" }), { para
 const active = async (agentId, id = "") => (await runs.GET(
   new Request(url + "?" + new URLSearchParams({ view: "active", agentId, id })),
 )).json();
+
+test("task list paginates after filtering and only loads current-page metrics", async t => {
+  await devices(t);
+  const idAt = number => `job_${String(number).padStart(2, "0")}`;
+  const saved = new Map();
+  for (let number = 1; number <= 25; number++) {
+    const id = idAt(number);
+    const job = {
+      id, datasetName: id, createdAt: new Date(Date.UTC(2024, 0, number)).toISOString(),
+      taskType: number === 25 ? "agent-task" : number % 2 === 0 ? "dialogue-voice" : "sec-control",
+      results: [], status: number === 1 ? "scheduled" : "passed",
+      remote: { attempt: 1, targetAgentId: "s50-a" },
+      ...(number === 1 ? { scheduledAt: "2024-01-01T00:00:00Z" } : {}),
+    };
+    saved.set(id, job);
+    await mkdir(jobDir(id), { recursive: true });
+    await writeFile(path.join(jobDir(id), "job.json"), JSON.stringify(job));
+  }
+
+  const first = listJobSummaryPage(parseRunListQuery({}));
+  assert.equal(first.total, 24);
+  assert.equal(first.totalPages, 3);
+  assert.deepEqual(first.items.map(item => item.id), [24, 23, 22, 21, 20, 19, 18, 17, 16, 15].map(idAt));
+  const lastDialoguePage = listJobSummaryPage(parseRunListQuery({ label: "dialogue-voice", page: "99" }));
+  assert.equal(lastDialoguePage.page, 2);
+  assert.equal(lastDialoguePage.total, 12);
+  assert.deepEqual(lastDialoguePage.items.map(item => item.id), [4, 2].map(idAt));
+  assert.equal(runListHref(parseRunListQuery({ label: "sec-control", pageSize: "20", page: "2" })),
+    "/runs?label=sec-control&pageSize=20&page=2");
+  assert.deepEqual(parseRunListQuery({ label: "invalid", page: ["1", "2"], pageSize: "999" }),
+    {label: "all", page: 1, pageSize: 10});
+
+  const selected = idAt(23);
+  await writeFile(path.join(jobDir(selected), "metrics-path-latency.json"), JSON.stringify({
+    key: completedMetricKey(saved.get(selected), "path-latency"), value: { fast: { count: 0 } },
+  }));
+  // A missed appointment would be rewritten if this unrelated job were hydrated.
+  const oldId = idAt(1);
+  const metric = (view, ids) => runs.GET(new Request(url + "?" + new URLSearchParams({view, ids})));
+  assert.deepEqual(await (await metric("path-latency", selected)).json(), {items:{[selected]:{fast:{count:0}}}});
+  assert.deepEqual(await (await metric("media-bytes", "")).json(), {items:{}});
+  assert.deepEqual(await (await metric("utterance-success", "job_absent")).json(), {items:{}});
+  assert.equal((await metric("media-bytes", "../job_01")).status, 400);
+  assert.equal((await metric("path-latency", Array(101).fill(selected).join(","))).status, 400);
+  assert.equal(JSON.parse(await readFile(path.join(jobDir(oldId), "job.json"), "utf8")).status, "scheduled");
+  const largerPage = listJobSummaryPage(parseRunListQuery({ pageSize: "20", page: "2" }));
+  assert.deepEqual(largerPage.items.map(item => item.id), [4, 3, 2, 1].map(idAt));
+  assert.equal(largerPage.items.at(-1).status, "error");
+});
 
 const capability = { s50Ip: "192.168.8.100", assistantUpdateSupported: true };
 const apk = Buffer.concat([Buffer.from("504b0304", "hex"), Buffer.alloc(90000, 1)]);

@@ -1,15 +1,16 @@
 import Link from "next/link";
 import { ClipboardList, Plus } from "lucide-react";
-import { ensureDemoJob, listJobSummaries } from "@/lib/jobs";
+import { ensureDemoJob, listJobSummaryPage } from "@/lib/jobs";
+import { parseRunListQuery, type RunListQuery } from "@/lib/run-list-query";
 import { PageHeading } from "@/components/page-heading";
 import { RunsListClient } from "@/components/runs-list-client";
 import { Button } from "@/components/ui/button";
 
 export const dynamic = "force-dynamic";
 
-export default function RunsPage() {
+export default async function RunsPage({searchParams}: {searchParams: Promise<RunListQuery>}) {
   ensureDemoJob();
-  const jobs = listJobSummaries();
+  const listing = listJobSummaryPage(parseRunListQuery(await searchParams));
   return (
     <div className="animate-rise space-y-6">
       <PageHeading
@@ -18,7 +19,7 @@ export default function RunsPage() {
         description="查看评测任务的状态和结果，或清理已结束任务的录屏。"
         actions={<Button asChild><Link href="/run"><Plus className="size-4" aria-hidden="true" />新建测试</Link></Button>}
       />
-      <RunsListClient initialJobs={jobs} />
+      <RunsListClient listing={listing} />
     </div>
   );
 }

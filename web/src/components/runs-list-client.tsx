@@ -1,21 +1,23 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { ArrowUpRight, Eraser } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { formatExecutionTime } from "@/components/case-execution-details";
-import { EvaluationLabelFilter, type EvaluationLabelFilterValue } from "@/components/evaluation-label-filter";
+import { EvaluationLabelFilter } from "@/components/evaluation-label-filter";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { RunStatusBadge } from "@/components/run-task-controls";
 import { parseBeijingTimestamp } from "@/lib/beijing-time";
-import { evaluationLabels } from "@/lib/evaluation-label";
+import { evaluationLabels, isEvaluationLabel } from "@/lib/evaluation-label";
 import type { JobLatency } from "@/lib/job-path-latency";
 import { PathLatencyValues } from "@/components/path-latency-values";
 import type { JobPathSuccess } from "@/lib/job-path-success";
 import { utteranceSuccessRule } from "@/lib/job-case-status";
-import type { JobSummary } from "@/lib/jobs";
+import type { JobSummary, JobSummaryPage } from "@/lib/jobs";
+import { runListHref, runPageSizes } from "@/lib/run-list-query";
 
 const pathMetrics = [
   { key: "fast", label: "快路径", dot: "bg-emerald-500" },
@@ -46,9 +48,10 @@ function formatElapsedTime(startedAt?: string, finishedAt?: string) {
     .join(" ");
 }
 
-export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
-  const [jobs, setJobs] = useState(initialJobs);
-  const [labelFilter, setLabelFilter] = useState<EvaluationLabelFilterValue>("all");
+export function RunsListClient({ listing }: { listing: JobSummaryPage }) {
+  const {items: jobs, label, page, pageSize, total} = listing;
+  const router = useRouter();
+  const [navigating, startTransition] = useTransition();
   const [busyJob, setBusyJob] = useState<{ id: string; action: "purge" | "delete" } | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [msg, setMsg] = useState("");
@@ -58,28 +61,25 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
   const [successRefresh, setSuccessRefresh] = useState(0);
   const [mediaBytes, setMediaBytes] = useState<MediaBytesState>({ status: "loading" });
   const [mediaRefresh, setMediaRefresh] = useState(0);
-  const operationsBusy = batchBusy || busyJob !== null;
-  const hasJobs = jobs.length > 0;
-  const visibleJobs = labelFilter === "all" ? jobs : jobs.filter((job) => job.evaluationLabel === labelFilter);
-  const showPaths = visibleJobs.some(job=>!job.isDialogue);
+  const operationsBusy = batchBusy || busyJob !== null || navigating;
+  const jobIds = jobs.map(job => job.id).join(",");
+  const pathJobIds = jobs.filter(job => !job.isDialogue).map(job => job.id).join(",");
   const emptySuccess = pathSuccess.status === "loading" ? "…" : pathSuccess.status === "error" ? "待重试" : "—";
 
-  const refresh = useCallback(async () => {
-    const res = await fetch("/api/runs?view=summary", { cache: "no-store" });
-    const data = (await res.json()) as { items?: JobSummary[] };
-    setJobs(data.items || []);
+  function refresh() {
+    startTransition(() => router.refresh());
     setLatencyRefresh((revision) => revision + 1);
     setSuccessRefresh((revision) => revision + 1);
     setMediaRefresh((revision) => revision + 1);
-  }, []);
+  }
 
   useEffect(() => {
-    if (!hasJobs) return;
+    if (!pathJobIds) return;
     const controller = new AbortController();
     setPathLatency({ status: "loading" });
     async function load() {
       try {
-        const response = await fetch("/api/runs?view=path-latency", { cache: "no-store", signal: controller.signal });
+        const response = await fetch(`/api/runs?view=path-latency&ids=${encodeURIComponent(pathJobIds)}`, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = (await response.json()) as { items: Record<string, JobLatency> };
         if (!controller.signal.aborted) setPathLatency({ status: "ready", items: data.items });
@@ -89,15 +89,15 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
     }
     void load();
     return () => controller.abort();
-  }, [hasJobs, latencyRefresh]);
+  }, [pathJobIds, latencyRefresh]);
 
   useEffect(() => {
-    if (!hasJobs) return;
+    if (!pathJobIds) return;
     const controller = new AbortController();
     setPathSuccess({ status: "loading" });
     async function load() {
       try {
-        const response = await fetch("/api/runs?view=utterance-success", { cache: "no-store", signal: controller.signal });
+        const response = await fetch(`/api/runs?view=utterance-success&ids=${encodeURIComponent(pathJobIds)}`, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = (await response.json()) as { items?: Record<string, JobPathSuccess>; error?: string } | null;
         if (!data?.items || Array.isArray(data.items) || Object.values(data.items).some((item) => !item?.overall)) {
@@ -110,15 +110,15 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
     }
     void load();
     return () => controller.abort();
-  }, [hasJobs, successRefresh]);
+  }, [pathJobIds, successRefresh]);
 
   useEffect(() => {
-    if (!hasJobs) return;
+    if (!jobIds) return;
     const controller = new AbortController();
     setMediaBytes({ status: "loading" });
     async function load() {
       try {
-        const response = await fetch("/api/runs?view=media-bytes", { cache: "no-store", signal: controller.signal });
+        const response = await fetch(`/api/runs?view=media-bytes&ids=${encodeURIComponent(jobIds)}`, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = (await response.json()) as { items: Record<string, number | null> };
         if (!controller.signal.aborted) setMediaBytes({ status: "ready", items: data.items });
@@ -128,7 +128,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
     }
     void load();
     return () => controller.abort();
-  }, [hasJobs, mediaRefresh]);
+  }, [jobIds, mediaRefresh]);
 
   async function purgeOne(jobId: string) {
     if (operationsBusy) return;
@@ -159,7 +159,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
           ? data.reason || "已跳过"
           : `已清理 ${jobId}，释放约 ${data.bytesFreedLabel || "0 B"}`
       );
-      await refresh();
+      refresh();
     } catch (e) {
       setMsg(String(e));
     } finally {
@@ -196,7 +196,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
           data.bytesFreedLabel || "0 B"
         }`
       );
-      await refresh();
+      refresh();
     } catch (e) {
       setMsg(String(e));
     } finally {
@@ -214,8 +214,12 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
       const res = await fetch(`/api/runs/${encodeURIComponent(jobId)}/history`, { method: "DELETE" });
       const data: { deleted?: boolean; error?: string; warning?: string } = await res.json().catch(() => ({}));
       if (!res.ok || data?.deleted !== true) throw new Error(data?.error || `删除任务失败（HTTP ${res.status}）`);
-      setJobs((current) => current.filter((job) => job.id !== jobId));
       setMsg(data.warning ? `已删除任务 ${jobId}。${data.warning}` : `已删除任务 ${jobId}`);
+      if (jobs.length === 1 && page > 1) {
+        startTransition(() => router.replace(runListHref({label, page: page - 1, pageSize}), {scroll: false}));
+      } else {
+        startTransition(() => router.refresh());
+      }
     } catch (e) {
       setMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -224,14 +228,19 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
   }
 
   return (
-    <Card>
+    <Card id="run-records" className="scroll-mt-4" aria-busy={navigating}>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-4 sm:px-6">
         <div>
-          <h2 className="text-base font-semibold">任务记录 <span className="ml-1 text-sm font-medium text-muted-foreground">{visibleJobs.length}</span></h2>
+          <h2 className="text-base font-semibold">任务记录 <span className="ml-1 text-sm font-medium text-muted-foreground">{total}</span></h2>
           <p className="mt-1 text-xs text-muted-foreground">清理媒体可释放磁盘空间，保留任务与评判结果。</p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <EvaluationLabelFilter value={labelFilter} onChange={setLabelFilter} />
+          <EvaluationLabelFilter value={label} onChange={(next) => {
+            const nextLabel = isEvaluationLabel(next) ? next : "all";
+            if (label !== nextLabel) {
+              startTransition(() => router.push(runListHref({label: nextLabel, page: 1, pageSize}), {scroll: false}));
+            }
+          }} />
           <Button
             type="button"
             variant="outline"
@@ -245,31 +254,31 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
         </div>
       </div>
       {msg ? <p role="status" className="border-b bg-accent/50 px-4 py-3 text-sm text-muted-foreground [overflow-wrap:anywhere] sm:px-6">{msg}</p> : null}
-      {showPaths && pathLatency.status === "error" ? (
+      {pathJobIds && pathLatency.status === "error" ? (
         <div role="status" className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-4 py-2.5 text-sm text-muted-foreground sm:px-6">
           路径时延加载失败。
           <Button type="button" size="sm" variant="outline" onClick={() => setLatencyRefresh((revision) => revision + 1)}>重试</Button>
         </div>
       ) : null}
-      {showPaths && (pathSuccess.status === "error" || (pathSuccess.status === "ready" && pathSuccess.incomplete)) ? (
+      {pathJobIds && (pathSuccess.status === "error" || (pathSuccess.status === "ready" && pathSuccess.incomplete)) ? (
         <div role="status" className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-4 py-2.5 text-sm text-muted-foreground sm:px-6">
           {pathSuccess.status === "error" ? "语料成功率加载失败。" : "部分任务的语料成功率尚未加载。"}
           <Button type="button" size="sm" variant="outline" onClick={() => setSuccessRefresh((revision) => revision + 1)}>重试</Button>
         </div>
       ) : null}
-      {hasJobs && mediaBytes.status === "error" ? (
+      {jobIds && mediaBytes.status === "error" ? (
         <div role="status" className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-4 py-2.5 text-sm text-muted-foreground sm:px-6">
           媒体占用加载失败。
           <Button type="button" size="sm" variant="outline" onClick={() => setMediaRefresh((revision) => revision + 1)}>重试</Button>
         </div>
       ) : null}
-      {visibleJobs.length === 0 ? (
+      {jobs.length === 0 ? (
         <p className="px-6 py-10 text-center text-sm text-muted-foreground">
-          {hasJobs ? "暂无符合筛选条件的任务" : "暂无任务记录"}
+          {label === "all" ? "暂无任务记录" : "暂无符合筛选条件的任务"}
         </p>
       ) : null}
-      <ul className="divide-y" data-dialogue-view={labelFilter==="dialogue-voice" || undefined}>
-        {visibleJobs.map((j) => {
+      <ul className="divide-y" data-dialogue-view={label === "dialogue-voice" || undefined}>
+        {jobs.map((j) => {
           const active = j.status === "scheduled" || j.status === "running" || j.status === "queued";
           const deletable = !j.demo && ["passed", "failed", "error", "cancelled"].includes(j.status);
           const elapsedTime = formatElapsedTime(j.startedAt, j.finishedAt);
@@ -284,7 +293,7 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
             >
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <Link href={`/runs/${j.id}`} className="inline-flex min-w-0 items-center gap-1.5 text-sm font-semibold hover:text-primary">
+                  <Link href={`/runs/${j.id}`} prefetch={false} className="inline-flex min-w-0 items-center gap-1.5 text-sm font-semibold hover:text-primary">
                     <span className="min-w-0 [overflow-wrap:anywhere]">{j.datasetName}</span>
                     <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   </Link>
@@ -412,7 +421,51 @@ export function RunsListClient({ initialJobs }: { initialJobs: JobSummary[] }) {
           );
         })}
       </ul>
+      {total > 0 && <RunsPagination listing={listing} />}
     </Card>
+  );
+}
+
+function RunsPagination({ listing }: { listing: JobSummaryPage }) {
+  const {items, label, page, pageSize, total, totalPages} = listing;
+  const offset = (page - 1) * pageSize;
+  const pageHref = (number: number, size = pageSize) => `${runListHref({label, page: number, pageSize: size})}#run-records`;
+  const numberedPages = [...new Set([1, page - 1, page, page + 1, totalPages])]
+    .filter(number => number >= 1 && number <= totalPages)
+    .sort((a, b) => a - b);
+  const pageButton = buttonVariants({size: "sm", variant: "outline"});
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3 sm:px-6">
+      <p className="text-sm tabular-nums text-muted-foreground">第 {offset + 1}–{offset + items.length} 条，共 {total} 条</p>
+      <div className="ml-auto flex flex-wrap items-center justify-end gap-x-4 gap-y-2">
+        {totalPages > 1 && (
+          <nav className="flex flex-wrap items-center justify-end gap-1.5" aria-label="任务分页">
+            {page > 1
+              ? <Link href={pageHref(page - 1)} prefetch={false} className={pageButton}>上一页</Link>
+              : <Button type="button" variant="outline" size="sm" disabled>上一页</Button>}
+            {numberedPages.map((number, index) => (
+              <span key={number} className="flex items-center gap-1.5">
+                {index > 0 && number - numberedPages[index - 1] > 1 && <span aria-hidden="true">…</span>}
+                {number === page
+                  ? <span className={buttonVariants({size: "sm"})} aria-current="page" aria-label={`第 ${number} 页`}>{number}</span>
+                  : <Link href={pageHref(number)} prefetch={false} className={pageButton} aria-label={`第 ${number} 页`}>{number}</Link>}
+              </span>
+            ))}
+            {page < totalPages
+              ? <Link href={pageHref(page + 1)} prefetch={false} className={pageButton}>下一页</Link>
+              : <Button type="button" variant="outline" size="sm" disabled>下一页</Button>}
+          </nav>
+        )}
+        <nav className="flex items-center justify-end gap-1" aria-label="任务每页条数">
+          <span className="text-sm text-muted-foreground">每页</span>
+          {runPageSizes.map((size) => size === pageSize
+            ? <span key={size} className={buttonVariants({size: "sm", variant: "secondary"})}
+                aria-current="true" aria-label={`每页 ${size} 条`}>{size}</span>
+            : <Link key={size} href={pageHref(1, size)} prefetch={false}
+                className={buttonVariants({size: "sm", variant: "ghost"})} aria-label={`每页 ${size} 条`}>{size}</Link>)}
+        </nav>
+      </div>
+    </div>
   );
 }
 

@@ -14,7 +14,7 @@ export async function GET(request: Request) {
   if (kind !== "sec-control" && kind !== "dialogue-voice") {
     return NextResponse.json({ error: "无效的评测类型" }, { status: 400 });
   }
-  const completed = listJobsForMetrics(...(kind === "sec-control" ? ["path-success", "path-latency"] as const : []))
+  const completed = listJobsForMetrics(kind === "sec-control" ? ["path-success", "path-latency"] : [])
     .flatMap((job) => {
       const jobKind = job.taskType ?? "sec-control";
       if (jobKind !== kind || job.demo || ["scheduled", "queued", "running"].includes(job.status)) return [];
