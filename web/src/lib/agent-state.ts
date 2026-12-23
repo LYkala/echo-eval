@@ -14,6 +14,7 @@ export type AgentState = {
   liveExperience?: boolean;
   agentTask?: boolean;
   agentTaskCoverage?: boolean;
+  dialogueBarge?: boolean;
   voiceprintBatch?: boolean;
   agentTaskOptions?: boolean;
   wakeCheckControl?: boolean;
@@ -26,7 +27,7 @@ export type AgentState = {
 
 type StoredAgentState = AgentState & { disconnected?: boolean; disconnectedAt?: string };
 type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
-  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "assistantUpdateSupported" | "liveExperience" | "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate" | "s50Ip" | "detail">>;
+  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "assistantUpdateSupported" | "liveExperience" | "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate" | "s50Ip" | "detail">>;
 type DeviceWithCapabilities = CloudAgentDevice & { agentTask: boolean };
 const statePath = () => path.join(webDataRoot(), "agent.json");
 const heartbeatTimeoutMs = 60_000;
@@ -49,6 +50,7 @@ function isState(value: unknown): value is StoredAgentState {
     (state.liveExperience === undefined || typeof state.liveExperience === "boolean") &&
     (state.agentTask === undefined || typeof state.agentTask === "boolean") &&
     (state.agentTaskCoverage === undefined || typeof state.agentTaskCoverage === "boolean") &&
+    (state.dialogueBarge === undefined || typeof state.dialogueBarge === "boolean") &&
     (state.voiceprintBatch === undefined || typeof state.voiceprintBatch === "boolean") &&
     (state.wakeCheckControl === undefined || typeof state.wakeCheckControl === "boolean") &&
     (state.backgroundS50 === undefined || typeof state.backgroundS50 === "boolean") &&
@@ -101,6 +103,7 @@ export function updateAgentState(state: AgentStateUpdate): boolean {
     liveExperience: state.liveExperience ?? previous?.liveExperience,
     agentTask: state.agentTask ?? previous?.agentTask,
     agentTaskCoverage: state.agentTaskCoverage ?? previous?.agentTaskCoverage,
+    dialogueBarge: state.dialogueBarge ?? previous?.dialogueBarge,
     voiceprintBatch: state.voiceprintBatch ?? previous?.voiceprintBatch,
     agentTaskOptions: state.agentTaskOptions ?? previous?.agentTaskOptions,
     wakeCheckControl: state.wakeCheckControl ?? previous?.wakeCheckControl,
@@ -161,6 +164,7 @@ function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): D
     liveBusy: liveBusy(agent.agentId),
     agentTask: online && state?.agentTask === true,
     agentTaskCoverage: online && state?.agentTask === true && state.agentTaskCoverage === true,
+    dialogueBarge: online && state?.dialogueBarge === true,
     voiceprintBatch: online && state?.voiceprintBatch === true,
     agentTaskOptions: online && state?.agentTaskOptions === true,
     wakeCheckControl: online && state?.wakeCheckControl === true,
@@ -182,7 +186,7 @@ export function listCloudAgentDevices(): DeviceWithCapabilities[] {
 
 export function selectReadyCloudAgent(
   agentId?: string,
-  { agentTask = false, agentTaskCoverage = false, agentTaskOptions = false, voiceprintBatch = false, wakeCheckControl = false } = {},
+  { agentTask = false, agentTaskCoverage = false, agentTaskOptions = false, voiceprintBatch = false, dialogueBarge = false, wakeCheckControl = false } = {},
 ): string {
   const online = listCloudAgentDevices().filter((agent) => agent.enabled && agent.online && agent.deviceOk);
   const connected = online.filter((agent) => !agent.liveBusy);
@@ -190,12 +194,16 @@ export function selectReadyCloudAgent(
     throw new Error("现场设备正在实时体验，请结束体验后再启动任务");
   }
   const ready = connected.filter((agent) =>
+    (!dialogueBarge || agent.dialogueBarge) &&
     (!voiceprintBatch || agent.voiceprintBatch) &&
     (!agentTask || agent.agentTask) && (!agentTaskCoverage || agent.agentTaskCoverage) &&
     (!wakeCheckControl || agent.wakeCheckControl) && (!agentTaskOptions || agent.agentTaskOptions),
   );
   if (agentId) {
     if (ready.some((agent) => agent.agentId === agentId)) return agentId;
+    if (dialogueBarge && connected.some(a => a.agentId === agentId && !a.dialogueBarge)) {
+      throw new Error("端侧打断需要新版现场 Agent，请更新并重启");
+    }
     if (voiceprintBatch && connected.some((agent) => agent.agentId === agentId && !agent.voiceprintBatch)) {
       throw new Error("请更新现场 Agent 并准备声纹注册音频");
     }
@@ -209,6 +217,7 @@ export function selectReadyCloudAgent(
   }
   if (ready.length === 1) return ready[0].agentId;
   if (ready.length > 1) throw new Error("有多个可用的现场 Agent，请选择要执行任务的设备");
+  if (dialogueBarge && connected.length) throw new Error("没有支持端侧打断的在线设备，请更新现场 Agent");
   if (wakeCheckControl && connected.length) throw new Error("在线的现场 Agent 不支持所选唤醒确认方式，请更新 Agent");
   if ((agentTask || agentTaskCoverage) && connected.length) throw new Error("在线的现场 Agent 暂不支持任务式评测，请更新 Agent");
   throw new Error("没有在线且已连接 S50 的现场 Agent");

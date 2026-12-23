@@ -3,10 +3,28 @@ import path from "path";
 import { pythonChildEnv } from "./python-env";
 import { repoRoot } from "./paths";
 
+export type BargePlan = {
+  policy: "second" | "even" | "odd" | "specified";
+  turns: number[];
+  delayMs: number;
+  windowMs: number;
+};
+
+export function validBargePlan(value: unknown): value is BargePlan {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const {policy, turns, delayMs, windowMs} = value as BargePlan;
+  return ["second", "even", "odd", "specified"].includes(policy) &&
+    Number.isSafeInteger(delayMs) && delayMs >= 0 && delayMs <= 120000 &&
+    Number.isSafeInteger(windowMs) && windowMs >= 1 && windowMs <= 120000 &&
+    Array.isArray(turns) && turns.length <= 100 && (policy === "specified" ? turns.length > 0 : !turns.length) &&
+    new Set(turns).size === turns.length && turns.every(n => Number.isSafeInteger(n) && n >= 2 && n <= 9999);
+}
+
 export type CaptureBackend = "scrcpy" | "screenrecord";
 
 /** Flat overrides the console can pass for a single job (not written to device.yaml). */
 export type RunParamOverrides = {
+  dialogue_barge?: BargePlan;
   dialogue_voiceprint?: boolean;
   voiceprint_grouping?: "auto" | "balanced" | "three-first";
   dialogue_adb_wake?: boolean;
@@ -196,6 +214,10 @@ export function sanitizeOverrides(input: RunParamOverrides | null | undefined): 
   if (!input) return {};
   const out: RunParamOverrides = {};
   if (typeof input.dialogue_case_video === "boolean") out.dialogue_case_video = input.dialogue_case_video;
+  if (validBargePlan(input.dialogue_barge)) {
+    const {policy, turns, delayMs, windowMs} = input.dialogue_barge;
+    out.dialogue_barge = {policy, turns, delayMs, windowMs};
+  }
   if (input.dialogue_voiceprint === true) {
     out.dialogue_voiceprint = true;
     out.voiceprint_grouping = input.voiceprint_grouping === "balanced" || input.voiceprint_grouping === "three-first"

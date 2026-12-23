@@ -6,7 +6,7 @@ import { runEnvCheck } from "@/lib/env-check";
 import { readJobsMediaBytes } from "@/lib/job-media";
 import { readJobPathLatency, type JobLatency } from "@/lib/job-path-latency";
 import { readJobsPathSuccess } from "@/lib/job-path-success";
-import { readRunParamDefaults, sanitizeOverrides, type RunParamOverrides } from "@/lib/run-params";
+import { readRunParamDefaults, sanitizeOverrides, validBargePlan, type RunParamOverrides } from "@/lib/run-params";
 import { cloudMode } from "@/lib/cloud-mode";
 import { makeBackgroundPlan } from "@/lib/concurrency-config";
 import { readDisplayMetrics, readVoiceScoring, voiceAttempt } from "@/lib/cloud-voice-reports";
@@ -111,6 +111,9 @@ export async function POST(req: Request) {
   }
   if (body.params?.dialogue_voiceprint !== undefined && typeof body.params.dialogue_voiceprint !== "boolean") {
     return NextResponse.json({error: "无效的声纹注册开关"}, {status: 400});
+  }
+  if (body.params?.dialogue_barge !== undefined && !validBargePlan(body.params.dialogue_barge)) {
+    return NextResponse.json({error: "打断设置无效，请检查轮次、插话延时和判定窗口"}, {status: 400});
   }
   const grouping = body.params?.voiceprint_grouping;
   if (grouping !== undefined && grouping !== "auto" && grouping !== "balanced" && grouping !== "three-first") {

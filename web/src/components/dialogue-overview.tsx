@@ -89,7 +89,7 @@ export function DialogueOverview({ metrics: m }: { metrics: DialogueMetrics }) {
     {
       label: "问答成功率",
       text: percent(m.success / m.planned),
-      sub: m.success + " / " + m.planned + " 计划轮",
+      sub: m.success + " / " + m.planned + (m.plannedInterruptions ? " 问答轮 · 排除 " + m.plannedInterruptions + " 轮计划打断" : " 计划轮"),
       Icon: CircleCheck,
       color: "bg-emerald-50 text-emerald-700",
     },

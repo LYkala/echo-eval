@@ -99,6 +99,7 @@ class PcmMicrophone:
         self.stopping = threading.Event()
         self.thread = None
         self.wav = None
+        self.wav_lock = threading.Lock()
 
     def call(self, name, *args):
         code = getattr(self.api, name)(self.handle, *args)
@@ -135,6 +136,16 @@ class PcmMicrophone:
             raise
         return self
 
+    def rotate(self, path):
+        """Cut at the next unread PCM buffer without resetting the capture device."""
+        with self.wav_lock:
+            elapsed_ms = round(self.wav.getnframes() * 1000 / self.rate)
+            self.wav.close()
+            self.wav = wave.open(str(path), "wb")
+            self.wav.setparams((1, 2, self.rate, 0, "NONE", "not compressed"))
+            self.start_bounds_ms = tuple(t + elapsed_ms for t in self.start_bounds_ms)
+            self.path = path
+
     def consume(self, hdr):
         if hdr.recorded:
             b = ct.string_at(hdr.data, hdr.recorded)
@@ -150,7 +161,8 @@ class PcmMicrophone:
                     self.stopping.wait(0.01)
                     continue
                 self.pending.popleft()
-                self.consume(hdr)
+                with self.wav_lock:
+                    self.consume(hdr)
                 hdr.recorded = 0
                 self.call("waveInAddBuffer", ct.byref(hdr), ct.sizeof(hdr))
                 self.pending.append(hdr)

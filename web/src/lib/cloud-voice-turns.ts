@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { readBarge } from "./dialogue-barge";
 import { voiceCaseDir } from "./cloud-voice-reports";
 import { readOriginal } from "./dialogue-original";
 import { keyLog, type LogMeta } from "./dialogue-key-log";
@@ -19,6 +20,7 @@ function caseRows(file: string, caseId: string) {
 
 type Capture = LogMeta & {
   turn?: number; expected_text?: string; asr_text?: string; reply_text?: string;
+  barge?: unknown;
   rounds?: Capture[]; question_event_index?: number; question_playback_completed?: boolean;
   note?: string; match_status?: string;
 };
@@ -86,7 +88,7 @@ export function readVoiceCase(attemptDir: string, caseId: string) {
     const inferredCaption = Boolean(reply && score?.["回复归属"]?.includes("推定"));
     const capturedAsr = meta?.asr_text || row?.["ASR原文"];
     return {
-      n, log: keyLog(logEvents, meta ?? {}, n, owners, originals),
+      n, barge: readBarge(meta?.barge), log: keyLog(logEvents, meta ?? {}, n, owners, originals),
       question: score?.["参考问句"] || meta?.expected_text || row?.["参考问句"], capturedAsr, scoredAsr: score?.["ASR 评分原文"],
       reply, interruptedCaption, inferredCaption, captions: !reply && !interruptedCaption && turnDir && typeof meta?.question_event_index === "number" && meta?.question_playback_completed !== false
         ? finalWindowCaption(events, meta.question_event_index) : "",

@@ -6,6 +6,7 @@ from pathlib import Path
 from echo_eval.config import REPO_ROOT, load_config
 from echo_eval.judge.dialogue_quality import default_config
 from echo_eval.judge.model_config import find_model_config_path
+from echo_eval.runner.dialogue_barge import parse_plan
 from echo_eval.runner.dialogue_voice import TURN_WAIT_SECONDS, run
 from echo_eval.runner.pc2_local import voice_serial_lock
 
@@ -20,6 +21,7 @@ def main():
     parser.add_argument("--voiceprint", action="store_true", help="在本机注册本批说话人的声纹")
     # Tasks queued before the wake switch used voice with an ADB fallback.
     parser.add_argument("--wake-mode", choices=("adb", "voice", "auto"), default="auto")
+    parser.add_argument("--barge", type=parse_plan, help="端侧主动打断任务参数")
     args = parser.parse_args()
     args.voiceprint_dir = REPO_ROOT / "artifacts" / "voiceprints" if args.voiceprint else None
     cfg = load_config(args.config)

@@ -44,13 +44,14 @@ function agentFor(req: Request): string | null {
 function queuedForAgent(
   job: JobMeta,
   agentId: string,
-  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate">,
+  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate">,
 ): boolean {
   const { status, remote, taskType, agentTask } = job;
   const due = status === "scheduled" && remote?.targetAgentId === agentId && startWindow(job.scheduledAt) === "due";
   return (status === "queued" || due) && !!remote && !remote.command &&
     (taskType !== "agent-task" || (capabilities.agentTask === true && (!agentTask?.selection || capabilities.agentTaskCoverage === true))) &&
     (!(agentTask?.options?.goal || agentTask?.options?.useTextInterface === false) || capabilities.agentTaskOptions === true) &&
+    (!job.params?.dialogue_barge || capabilities.dialogueBarge === true) &&
     (!job.params?.dialogue_voiceprint || capabilities.voiceprintBatch === true) &&
     (!needsWakeCheckControl(job) || capabilities.wakeCheckControl === true) &&
     (job.background?.engine !== "s50-batch" || supportsBackgroundPlan(job.background, capabilities)) &&
@@ -250,6 +251,7 @@ export async function POST(req: Request) {
   if (body.action === "heartbeat" || body.action === "claim") {
     const deviceOk = body.deviceOk === true;
     const capabilities = {
+      dialogueBarge: body.voiceBatch === true && body.dialogueBarge === true,
       voiceprintBatch: body.voiceBatch === true && body.voiceprintBatch === true,
       agentTask: body.agentTask === true,
       agentTaskCoverage: body.agentTask === true && body.agentTaskCoverage === true,

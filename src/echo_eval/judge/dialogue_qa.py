@@ -90,6 +90,8 @@ def decide(meta, asr, timing):
         return "未执行", "未播放"
     if meta.get("context_reset_at"):
         return "待确认", "原会话已中断，新会话补播"
+    if meta.get("planned_interruption"):
+        return "计划打断", "已确认插话重叠，上一轮不计普通问答"
     if meta.get("recording_end_reason") == "playback_timeout" and not (
             meta.get("match_status") == "matched" and meta.get("tts_first_output")):
         return "失败", "播报等待超时"
@@ -162,11 +164,12 @@ def aggregate(summary, records, count_chars, percentile):
     full, n = accuracy(records)
     ok, m = accuracy(valid)
     planned = summary["planned_rounds"]
-    reasons = Counter(r["qa"]["reason"] for r in records if not successful(r))
+    interruptions = sum(r["qa"]["status"] == "计划打断" for r in records)
+    reasons = Counter(r["qa"]["reason"] for r in records if not successful(r) and r["qa"]["status"] != "计划打断")
     missing = max(0,planned-len(records)) if summary["state"] != "running" else 0
     if missing:
         reasons["未播放"] += missing
-    summary["qa"] = dict(planned=planned,success=len(valid),played=sum(r["played"] for r in records),
+    summary["qa"] = dict(planned=planned-interruptions,planned_interruptions=interruptions,success=len(valid),played=sum(r["played"] for r in records),
                          threshold=THRESHOLD,asr_accuracy=full,asr_success_accuracy=ok,asr_count=n,asr_success_count=m,
                          empty_asr=reasons.get("空识别",0),sentence_matches=sum(r["asr"].get("sentence_match") is True for r in records),
                          suspected_truncations=sum(r["qa"]["truncated"] for r in records),

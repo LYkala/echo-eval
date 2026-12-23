@@ -331,6 +331,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const [voiceVideo, setVoiceVideo] = useState("agent");
   const [voiceprintGrouping, setVoiceprintGrouping] = useState("auto");
   const [voiceprint, setVoiceprint] = useState(false);
+  const [bargePolicy, setBargePolicy] = useState("off");
+  const [bargeTurns, setBargeTurns] = useState("2");
+  const [bargeDelay, setBargeDelay] = useState("3000");
+  const [bargeWindow, setBargeWindow] = useState("2000");
   const [dialogueAdbWake, setDialogueAdbWake] = useState(true);
   const [voiceQuiet, setVoiceQuiet] = useState("");
   const [modelJudgeEnabled, setModelJudgeEnabled] = useState(true);
@@ -1311,6 +1315,26 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       setMsg("主对话追问等待秒数必须是正整数");
       return;
     }
+    const barge = !demo && cloud && voiceSelected && bargePolicy !== "off" ? {
+      policy: bargePolicy, delayMs: Number(bargeDelay), windowMs: Number(bargeWindow),
+      turns: bargePolicy === "specified" ? bargeTurns.trim().split(/[，,\s]+/).map(Number) : [],
+    } : undefined;
+    if (barge) {
+      if (selectedAgent && !selectedAgent.dialogueBarge) {
+        setMsg("请先更新并重启支持端侧打断的现场 Agent");
+        return;
+      }
+      if (!bargeDelay || !Number.isInteger(barge.delayMs) || barge.delayMs < 0 || barge.delayMs > 120000 ||
+          !Number.isInteger(barge.windowMs) || barge.windowMs < 1 || barge.windowMs > 120000) {
+        setMsg("插话延时为 0 至 120000 毫秒，尾音后窗口为 1 至 120000 毫秒，请填写整数");
+        return;
+      }
+      if (barge.turns.some(n => !Number.isInteger(n) || n < 2 || n > 9999) ||
+          barge.turns.length > 100 || new Set(barge.turns).size !== barge.turns.length) {
+        setMsg("请指定 2 至 9999 的轮次，以逗号分隔，最多 100 个且不能重复");
+        return;
+      }
+    }
     const block = getDeviceBlock(scheduledAt !== undefined);
     if (!demo && block) {
       setMsg(block.reason);
@@ -1348,6 +1372,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   ...(!voiceSelected && !params.use_text_interface ? { wake_enabled: params.wake_enabled } : {}),
                   ...(!voiceSelected && wakeActive ? { wake_check_enabled: params.recording_enabled && params.wake_check_enabled } : {}),
                   ...(cloud && voiceSelected && voiceprint ? {dialogue_voiceprint: true, voiceprint_grouping: voiceprintGrouping} : {}),
+                  ...(barge ? {dialogue_barge: barge} : {}),
                   ...(cloud && voiceSelected ? {dialogue_adb_wake: dialogueAdbWake} : {}),
                   ...(cloud && voiceSelected && voiceVideo !== "agent" ? {dialogue_case_video: voiceVideo === "on"} : {}),
                   ...(cloud && voiceSelected && voiceQuiet ? {dialogue_reply_quiet_sec: Number(voiceQuiet)} : {}),
@@ -2064,6 +2089,35 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   <p id="dialogue-wake-help" className="text-xs text-muted-foreground">
                     {dialogueAdbWake ? "每个用例开始时调用一次 ADB，跳过唤醒词播放。" : "每个用例开始时只播放语音唤醒词。"}
                   </p>
+                  <fieldset className="space-y-2 rounded-lg border bg-muted/30 p-3">
+                    <Label htmlFor="barge-policy">端侧打断测试</Label>
+                    <select id="barge-policy" className="w-full rounded border bg-background p-2" value={bargePolicy}
+                      onChange={e => setBargePolicy(e.target.value)}>
+                      <option value="off">关闭 · 普通追问</option>
+                      <option value="second">仅第 2 轮插话</option>
+                      <option value="even">偶数轮插话</option>
+                      <option value="odd">奇数轮插话（从第 3 轮起）</option>
+                      <option value="specified">指定轮次</option>
+                    </select>
+                    {bargePolicy !== "off" && <>
+                      {bargePolicy === "specified" && <>
+                        <Label htmlFor="barge-turns">插话轮次（如 2,4,6）</Label>
+                        <Input id="barge-turns" value={bargeTurns} onChange={e => setBargeTurns(e.target.value)} />
+                      </>}
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <div><Label htmlFor="barge-delay">首播后延时（毫秒）</Label>
+                          <Input id="barge-delay" type="number" min={0} max={120000} value={bargeDelay}
+                            onChange={e => setBargeDelay(e.target.value)} /></div>
+                        <div><Label htmlFor="barge-window">尾音后窗口（毫秒）</Label>
+                          <Input id="barge-window" type="number" min={1} max={120000} value={bargeWindow}
+                            onChange={e => setBargeWindow(e.target.value)} /></div>
+                      </div>
+                      <p className="text-xs text-muted-foreground">上一问首播后按延时播放下一问原声。仅统计确认重叠的插话，其他轮次照常播放。</p>
+                      {selectedAgent && !selectedAgent.dialogueBarge && <p className="text-xs text-destructive" role="alert">
+                        当前设备未报告打断能力，请更新并重启现场 Agent。
+                      </p>}
+                    </>}
+                  </fieldset>
                   <label className="flex items-center gap-2 text-sm font-medium">
                     <input type="checkbox" role="switch" checked={voiceprint}
                       onChange={e => setVoiceprint(e.target.checked)} aria-describedby="voiceprint-help" />

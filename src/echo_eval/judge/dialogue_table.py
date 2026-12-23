@@ -138,18 +138,24 @@ def write_table(out, records, summary):
     qa = summary.get("qa")
     counts = [character_counts(record) for record in records]
     rows = [cells(record, pair) for record, pair in zip(records, counts)]
+    barge_fields = {}
+    if any(r.get("barge") for r in records):
+        barge_fields = {"outcome": "端侧打断结果", "reason": "打断判定依据", "actual_delay_ms": "首播至插话放音(ms)",
+                        "request_ms": "开口至停播请求(ms)", "stop_ms": "开口至端侧确认(ms)", "flush_ms": "请求至清队列(ms)",
+                        "recognized": "插话已识别", "asr_match": "插话识别一致", "replied": "打断后已接话"}
     with open_report(out / "turns.csv", encoding="utf-8-sig", newline="") as tmp:
         writer = csv.writer(tmp)
         writer.writerow([*HEADERS, "参考问句", "已归属回复原文", "ASR 中间文本（未评分）", "ASR 归属", "回复归属", "首音定位", "播报切分",
                          *(dialogue_qa.COLUMNS if qa else ()),
-                         *(f"端侧日志 {label}（ms）" for label in SDK_INTERVALS.values())])
+                         *(f"端侧日志 {label}（ms）" for label in SDK_INTERVALS.values()), *barge_fields.values()])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
             basis = ("推定·"+asr["ownership"]["basis"] if asr.get("ownership") else "本轮正文终稿") if asr["status"]=="scored" else ""
             writer.writerow([*row, record.get("question"), record.get("reply"), asr.get("interim_text"), basis,
                              record.get("reply_basis"),record["timing"].get("audio_source"),record["mos"].get("end_basis"),
                              *(dialogue_qa.csv_cells(record,pair) if qa else ()),
-                             *(record["timing"].get(key) for key in SDK_INTERVALS)])
+                             *(record["timing"].get(key) for key in SDK_INTERVALS),
+                             *(record.get("barge", {}).get(key) for key in barge_fields)])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -187,6 +193,15 @@ def write_table(out, records, summary):
         acc = f'{qa["asr_success_accuracy"]:.2%}' if qa["asr_success_count"] else "—"
         sdk = (f'<p>问答成功率 {ratio}（{qa["success"]}/{qa["planned"]} 轮） · 问答成功轮 ASR {acc}。'
                '各指标单独统计有效样本，失败和待确认轮保留已有测量值。设备首播与录音首音分开统计。</p>') + sdk
+    if barge_fields:
+        attempts = [r["barge"] for r in records if r.get("barge")]
+        passed = sum(a["outcome"] == "passed" for a in attempts)
+        decided = passed + sum(a["outcome"] == "failed" for a in attempts)
+        rate = f"{passed/decided:.2%}" if decided else "—"
+        sdk += f"<p>端侧停播确认率 {rate}（{passed}/{decided} 次可判定插话）。实际停声需回听录音。</p>"
+        for row, r in zip(rows, records):
+            if a := r.get("barge"):
+                row[9] = " · ".join(filter(None, (row[9], "端侧打断", a["reason"])))
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>S50 主对话逐轮评测</title><style>body{font:15px/1.55 system-ui,'Microsoft YaHei',sans-serif;color:#20313b;margin:2rem 3vw}section{overflow:auto}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{padding:.65em;border-bottom:1px solid #d5dfe3;text-align:left}

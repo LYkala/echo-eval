@@ -490,6 +490,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             inferred_snapshot = True
                             r.update(reply=reply, reply_basis="推定·播放器排空、录音尾静音与末次非终稿字幕")
                             audio_caption = ""
+                    if meta.get("barge"):
+                        r["barge"] = meta["barge"]
                     if with_qa:
                         if dialogue_qa.confirmed_interrupt(meta, events):
                             meta["reply_interrupted"] = True
@@ -520,7 +522,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                                               else "播完未确认，未取得可评分的完整字幕")
                     caption_hash = hashlib.sha256(audio_caption.encode()).hexdigest() if audio_caption else None
                     owner = meta.get("attribution") or {}
-                    linked = (r["played"] and not meta.get("context_reset_at") and meta.get("match_status") == "matched" and meta.get("tts_first_output")
+                    linked = (r["played"] and not meta.get("planned_interruption")
+                              and not meta.get("context_reset_at") and meta.get("match_status") == "matched" and meta.get("tts_first_output")
                               and not owner.get("reply_reassigned") and not owner.get("reply_source_turns")
                               and owner.get("status") != "uncertain" and not meta.get("reply_interrupted")
                               and meta.get("recording_end_reason") != "interrupted_reply_ready")

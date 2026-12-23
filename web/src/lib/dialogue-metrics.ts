@@ -15,6 +15,7 @@ export type Segment = keyof typeof segmentColumns;
 export type DialogueMetrics = {
   perMetric: boolean;
   planned: number;
+  plannedInterruptions?: number;
   played: number;
   success: number;
   pending: number;
@@ -49,6 +50,7 @@ export function parseDialogueMetrics(report: ReturnType<typeof JSON.parse>): Dia
   return {
     perMetric: report.metric_scope === "per_metric",
     planned: q.planned,
+    plannedInterruptions: count(q.planned_interruptions),
     success: q.success,
     played: count(q.played),
     pending: count(q.pending),
@@ -113,7 +115,7 @@ function merge(first: DialogueMetrics, dirs: string[]): DialogueMetrics | undefi
     let records = 0;
     for (const { headers, row } of voiceReportRows(file)) {
       const fields: Turn = Object.fromEntries(headers.map((key, i) => [key, row[i] ?? ""]));
-      if (!["成功", "失败", "待确认", "未执行"].includes(fields["问答结果"]) || row.length !== headers.length) return;
+      if (!["成功", "失败", "待确认", "未执行", "计划打断"].includes(fields["问答结果"]) || row.length !== headers.length) return;
       records++;
       if (batch.metric_scope === "per_metric") independent.add(fields);
       distinct.set(JSON.stringify([row[0], Number(row[1])]), fields);
@@ -121,7 +123,9 @@ function merge(first: DialogueMetrics, dirs: string[]): DialogueMetrics | undefi
     if (records !== batch.processed_rounds) return;
   }
   const rows = [...distinct.values()];
-  if (rows.length > first.planned) return;
+  const total = first.planned + (first.plannedInterruptions ?? 0);
+  const plannedInterruptions = rows.filter(r => r["问答结果"] === "计划打断").length;
+  if (rows.length > total || plannedInterruptions >= total) return;
   const passed = rows.filter((r) => r["问答结果"] === "成功");
   const played = rows.filter((r) => r["正文已播放"] === "是");
   // Older agents only certified successful rows. Keep each latest row's own rules.
@@ -129,13 +133,13 @@ function merge(first: DialogueMetrics, dirs: string[]): DialogueMetrics | undefi
   const reasons = new Map<string, number>();
   for (const row of rows) {
     const reason = row["问答原因"];
-    if (reason && row["问答结果"] !== "成功") reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+    if (reason && row["问答结果"] !== "成功" && row["问答结果"] !== "计划打断") reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
   }
-  const missing = running ? 0 : first.planned - rows.length;
+  const missing = running ? 0 : total - rows.length;
   if (missing) reasons.set("未播放", (reasons.get("未播放") ?? 0) + missing);
   return {
     perMetric: rows.some((r) => independent.has(r)),
-    planned: first.planned,
+    planned: total - plannedInterruptions, plannedInterruptions,
     threshold: first.threshold,
     merged: true,
     success: passed.length,

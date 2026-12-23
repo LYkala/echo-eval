@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import mkdtemp
 
-from echo_eval.runner import dialogue_diagnostics, dialogue_recovery
+from echo_eval.runner import dialogue_barge, dialogue_diagnostics, dialogue_recovery
 from echo_eval.runner.dialogue_text import compact, joined_parts, text_events, utf16_length
 from echo_eval.runner.voice_clock import device_event_ms
 
@@ -744,6 +744,15 @@ def wait_for_reply(stream, index, expected, wake, adb, pid, baseline, first_wait
         if idle is not None:
             if any(e["event"] == "round_finished" and e.get("device_pid") == pid for e in rows):
                 return "session_finished", sorted(tracked)
+        if idle and idle.get("barge_target"):
+            output = dialogue_barge.anchor(rows, info, wake, idle["question_ms"])
+            # Continue normal playback tracking for long delays. A short answer
+            # can drain and release a normal follow-up before the selected cut.
+            device_now = idle["question_ms"] + round((now - idle["play_start"]) * 1000)
+            if output and device_event_ms(output) + idle["barge_delay_ms"] <= device_now + 1500:
+                idle["barge_output"] = output
+                action("已匹配正文首个播报输出，准备同会话插话")
+                return "barge_anchor", sorted(tracked)
         # Late nonempty revisions have appeared 10–17 s after question playback.
         # Keep the same microphone window open after a provisional empty final.
         waiting_late_final = (idle is not None and idle.get("question_ms") is not None
@@ -864,7 +873,7 @@ def wait_for_reply(stream, index, expected, wake, adb, pid, baseline, first_wait
                 idle["last_seq_at_timeout"] = max((e["record_seq"] for e in rows
                     if isinstance(e.get("record_seq"), int)), default=None)
             return "no_progress_timeout", sorted(tracked)
-        time.sleep(0.5)
+        time.sleep(.05 if idle and idle.get("barge_target") and not audio_started else .5)
 
 
 class WakeBoundaryError(RuntimeError):
@@ -1125,7 +1134,8 @@ def retry_finished_wake(stream, start, seen, pid, result, action):
 
 def capture_case(args, case, index, directory, seen_wakes, require_identity, before_wake=None,
                  *, wait_after_missing_asr=True, row=None, inherited_wake=None, before_question=None, next_phase=None,
-                 close_at_end=True, session_adb=None, allow_adb_fallback=True, monitor_events=None):
+                 close_at_end=True, session_adb=None, allow_adb_fallback=True, monitor_events=None,
+                 barge=None, next_barge=False):
     import winsound
 
     stage_start = time.perf_counter()
@@ -1161,6 +1171,7 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
     wake = None
     excluded = set()
     before_files = None
+    joining = barge and barge.pending
     write_json(directory / "case.json", dict(case_id=case.case_id, input_mode="dialogue_voice", name=row.input_text))
     try:
         wake_path = media / "wake.wav"
@@ -1201,16 +1212,23 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
         except (OSError, ValueError, AdbError) as exc:
             result["aisf_file_note"] = str(exc)
         stream = CaseTimingStream(adb, directory)
-        with stream, ExitStack() as recorder:
-            mic_before = time.monotonic_ns() // 1_000_000
-            mic = recorder.enter_context(WindowsMicrophone(media / "microphone.wav"))
+        with ExitStack() as resources:
+            if barge and (joining or next_barge):
+                mic_before = time.monotonic_ns() // 1_000_000
+                stream, recorder, mic = resources.enter_context(
+                    barge.recording(stream, WindowsMicrophone, media / "microphone.wav"))
+            else:
+                resources.enter_context(stream)
+                recorder = resources.enter_context(ExitStack())
+                mic_before = time.monotonic_ns() // 1_000_000
+                mic = recorder.enter_context(WindowsMicrophone(media / "microphone.wav"))
             mic_after = time.monotonic_ns() // 1_000_000
-            if getattr(args, "case_video", False) and getattr(mic, "start_bounds_ms", None):
+            if not joining and getattr(args, "case_video", False) and getattr(mic, "start_bounds_ms", None):
                 try:
                     write_json(media / "microphone-clock.json", list(mic.start_bounds_ms))
                 except OSError as exc:
                     print(f"录屏缺少本轮音轨位置：{exc}", flush=True)
-            if before_files is not None:
+            if before_files is not None and not joining:
                 device = result["device_window_start_ms"]
                 result["mic_start_device_bounds_ms"] = [
                     device + mic_before - cursor_after, device + mic_after - cursor_before,
@@ -1291,8 +1309,8 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                     seen_wakes.add(identity)
                 elif require_identity:
                     raise ValueError("本轮 WAKE_ACCEPTED 缺少可区分用例的 request_id 或 run/generation")
-                baseline = read_players(adb, service["pid"])
-                question_start = stream.mark()
+                baseline = None if joining else read_players(adb, service["pid"])
+                question_start = len(stream.items) if joining else stream.mark()
                 if before_question:
                     timings["prepare"] = _elapsed_ms(stage_start)
                     stage_start = time.perf_counter()
@@ -1302,10 +1320,24 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                         timings["pre_playback_check"] = _elapsed_ms(stage_start)
                     stage_start = time.perf_counter()
                     question_start = len(stream.items)
+                if joining:
+                    # The PCM device keeps running. Rotate just before the next
+                    # stimulus so the preceding reply stays in its own WAV.
+                    previous_start = mic.start_bounds_ms[0]
+                    mic.rotate(media / "microphone.wav")
+                    if bounds := result.get("mic_start_device_bounds_ms"):
+                        result["mic_start_device_bounds_ms"] = [t + mic.start_bounds_ms[0] - previous_start for t in bounds]
+                    if getattr(args, "case_video", False):
+                        write_json(media / "microphone-clock.json", list(mic.start_bounds_ms))
                 question_ms = None
                 if getattr(args, "turn_wait_seconds", None):
                     question_ms = int(shell_bytes(adb, "date +%s%3N", timeout=2).strip())
                     result["question_device_start_ms"] = question_ms
+                if joining:
+                    stream.check_live()
+                    if dialogue_barge.changed(monitor_events(), wake, joining):
+                        raise WakeBoundaryError("插话前会话或输出已改变")
+                    result["barge_delay_actual_ms"] = question_ms - device_event_ms(joining)
                 if require_admission and wake_mode == "adb":
                     # An accepted wake can finish while players and clocks are read.
                     tail = admitted_tail(stream.items[start:], wake)
@@ -1318,6 +1350,7 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                     timings["playback_setup"] = _elapsed_ms(stage_start)
                     stage_start = time.perf_counter()
                 result["question_playback_started"] = True
+                play_start = time.monotonic()
                 winsound.PlaySound(str(media / "question.wav"), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
                 result["question_playback_completed"] = True
                 if before_question:
@@ -1330,6 +1363,8 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                 idle = dict(last=observed_from, source="问句播完", question_ms=question_ms, previous_text=prior) if limit else None
                 if idle is not None:
                     idle["playback_hard_limit"] = getattr(args, "playback_hard_limit", playback_limit)
+                    if next_barge and hasattr(mic, "rotate"):
+                        idle.update(barge_target=True, play_start=play_start, barge_delay_ms=barge.plan["delayMs"])
                 reason, players = wait_for_reply(stream, question_start, row.input_text, wake, adb,
                     service["pid"], baseline, args.observe, playback_limit, action, mic.levels, require_identity,
                     excluded, next_phase, idle, close_at_end)
@@ -1357,7 +1392,10 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                 result["question_end_monotonic"] = observed_from
                 if monitor_events and question_ms is not None:
                     recover_monitor_records(stream, monitor_events(), wake, question_ms, excluded)
-                question_end = stream.mark()
+                question_end = len(stream.items) if reason == "barge_anchor" else stream.mark()
+                if joining:
+                    # Exclude session teardown and all later case traffic from the stop window.
+                    result["barge_observed_until_ms"] = int(shell_bytes(adb, "date +%s%3N", timeout=2).strip())
                 window = [e for e in stream.items[question_start:question_end] if utterance_key(e) not in excluded]
                 association = (idle or {}).get("output_association") if reason == "follow_up_ready" else None
                 result.update(evidence(window, row.input_text, wake, require_identity, association))
@@ -1369,7 +1407,10 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                     result.pop("note", None)
                 result.update(recording_end_reason=reason, playback_player_ids=players,
                               playback_timeout_seconds=playback_limit)
-                if reason == "playback_timeout":
+                if reason == "barge_anchor":
+                    barge.pending = idle["barge_output"]
+                    result.update(outcome="reply_output_logged", barge_output=barge.pending)
+                elif reason == "playback_timeout":
                     result.update(outcome="playback_end_unconfirmed", note="已达播报等待上限，未确认播完")
                 elif reason == "unattributed_tail_ready":
                     result.update(outcome="reply_unconfirmed", note="播报归属待确认；设备输入就绪、播放空闲，仅放行下一问")
@@ -1432,6 +1473,13 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
     finally:
         if stream is not None and start is not None:
             events = stream.items[start:question_end]
+            if joining:
+                # Keep the new question's local raw evidence available to the
+                # existing per-turn allowlisted original-line uploader.
+                try:
+                    shutil.copyfile(stream.raw, directory / "s50-timing.log")
+                except OSError as exc:
+                    result["barge_log_note"] = str(exc)
             if inherited_wake is None:
                 accepted = wake
                 if wake and wake["event"] == "WAKE_DETECTED":
@@ -1442,7 +1490,7 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                     result["wake_accepted"] = accepted is not None
                 if not result.get("adb_wake_fallback") and not result.get("adb_wake"):
                     result["wake_latency_ms"] = wake_latency(events, accepted)
-        if before_files is not None:
+        if before_files is not None and not result.get("barge_output"):
             try:
                 with (directory / "aisf-timing.log").open("w", encoding="utf-8") as out:
                     for line in changed_log_lines(adb, before_files):
@@ -1477,7 +1525,8 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
             if diagnostic["asr_log"] == dialogue_diagnostics.MISSING:
                 action("本轮 " + dialogue_diagnostics.WARNING)
         try:
-            analyze_first_sound(directory, result, result["speech_offset_ms"])
+            if not result.get("barge_output"):
+                analyze_first_sound(directory, result, result["speech_offset_ms"])
         except (OSError, ValueError) as exc:
             result["first_sound_note"] = str(exc)
         write_json(directory / "timeline.json", events)
@@ -2054,6 +2103,16 @@ def review_case_scores(directory, rounds, adb, monitor_events=(), single=False):
 
 
 def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_checkpoint=None, *, start_at=0):
+    plan = getattr(args, "barge", None)
+    barge = dialogue_barge.Capture(plan, dialogue_barge.targets(case, plan)) if plan else None
+    try:
+        return _capture_multi(args, case, index, directory, seen, monitor, before_wake, on_checkpoint, start_at, barge)
+    finally:
+        if barge:
+            barge.close()
+
+
+def _capture_multi(args, case, index, directory, seen, monitor, before_wake, on_checkpoint, start_at, barge):
     # A recovered suffix has a new session and a separate ASR/TTS attribution window.
     rows = case.rounds[start_at:]
     rounds = []
@@ -2425,7 +2484,12 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
         nonlocal captured_events, basis
         nonlocal question_clock
         monitor.mark()
-        if wake:
+        output = rounds[-1].get("barge_output") if barge and rounds else None
+        if output:
+            now = int(shell_bytes(monitor.adb, "date +%s%3N", timeout=2).strip())
+            if not barge.wait(monitor, turn_mark, wake, output, now):
+                raise WakeBoundaryError("等待插话时会话、时钟或输出已改变")
+        elif wake:
             # Include all retries of the original pre-playback check in the fresh file path.
             state_logs.final_review = True
             status = handoff()
@@ -2488,7 +2552,10 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
             last_progress = rounds[-1].get("last_progress_monotonic", time.monotonic())
             handoff_start = time.perf_counter()
             try:
-                status = check_handoff(last_progress)
+                if barge and barge.pending:
+                    status, basis = "可追问", "计划插话，保持原会话连续录音"
+                else:
+                    status = check_handoff(last_progress)
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 if not getattr(args, "unattended", False):
                     raise
@@ -2511,7 +2578,9 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
                               before_wake if not j else None, row=row, inherited_wake=wake,
                               session_adb=monitor.adb, before_question=mark_question, next_phase=observed_phase,
                               wait_after_missing_asr=False, close_at_end=j+1 == len(rows),
-                              monitor_events=lambda: monitor.items[turn_mark:])
+                              monitor_events=lambda: monitor.items[turn_mark:],
+                              **(dict(barge=barge, next_barge=not start_at and j+1 < len(rows) and rows[j+1].turn in barge.turns)
+                                 if barge else {}))
         if not j and (result["outcome"] == "boundary_unconfirmed" or
                       (getattr(args, "unattended", False) and not dialogue_recovery.started(result))):
             return result
@@ -2531,7 +2600,7 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
         if result["outcome"] in ("boundary_unconfirmed", "pid_changed", "pid_timeout"):
             previous_failure = result.get("error") or "追问前未确认原会话仍可追问"
             break
-        if j + 1 < len(rows):
+        if j + 1 < len(rows) and not (barge and barge.pending):
             checkpoint_start = time.perf_counter()
             checkpoint = snapshot("in_progress")
             if on_checkpoint is not None:
@@ -2591,8 +2660,19 @@ def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_c
     preflight_failure = rounds[-1]["outcome"] in ("pid_changed", "pid_timeout")
     # The interrupted round has no stimulus. Only review the earlier questions.
     review_rounds = rounds[:-1] if preflight_failure else rounds
+    if barge:
+        barge.close()
+        for r in review_rounds:
+            if r.get("barge_output"):
+                path = directory / f"turn-{r['turn']}"
+                try:
+                    analyze_first_sound(path, r, r.get("speech_offset_ms"))
+                except (OSError, ValueError) as exc:
+                    r["first_sound_note"] = str(exc)
     if review_rounds:
         review_case_scores(directory, review_rounds, monitor.adb, monitor.items[first_mark:] if first_mark is not None else ())
+    if barge:
+        dialogue_barge.review(barge, directory, rounds, monitor.items[case_log_start:])
     if any(r.get("attribution") for r in rounds):
         failed = next((r for r in rounds if r["outcome"] != "reply_output_logged"), None)
         if execution_outcome not in ("capture_error","interrupted","boundary_unconfirmed"):
@@ -2650,7 +2730,7 @@ def stop_reason(result, *, monitors_readiness=False):
     return ""
 
 
-def save_summary(batch, cases, records, stopped, *, audio_checks=None, recovery=None):
+def save_summary(batch, cases, records, stopped, *, audio_checks=None, recovery=None, barge=None):
     mixed = any(len(c.rounds) > 1 for c in cases)
     has_matching = mixed or any(r.get("attribution") for r in records)
     if has_matching:
@@ -2674,6 +2754,8 @@ def save_summary(batch, cases, records, stopped, *, audio_checks=None, recovery=
     if recovery is not None:
         round_counts.update(recovery_events=recovery.events,
                             remaining_turns=dialogue_recovery.missing_turns(cases, records))
+    if barge:
+        round_counts["barge"] = dialogue_barge.summary(cases, records, barge)
     round_counts["window_diagnostics"] = dialogue_diagnostics.summary(records)
     if has_matching:
         reviewed = [t for r in records for t in r.get("rounds",[r]) if t.get("attribution")]
@@ -2732,10 +2814,14 @@ def load_batch(args):
         cases = [c for c in cases if c.case_id in ids]
     if not cases:
         raise ValueError("没有可执行的语音用例")
+    plan = getattr(args, "barge", None)
     for case in cases:
-        if any(str(row.metadata.get(k) or "no").strip().lower() not in ("no", "false", "0")
+        selected = dialogue_barge.targets(case, plan)
+        if any(row.turn not in selected and str(row.metadata.get(k) or "no").strip().lower() not in ("no", "false", "0")
                for row in case.rounds for k in ("is_bargein", "expect_bargein")):
-            raise ValueError(f"{case.case_id}：当前语音联调不支持打断用例")
+            raise ValueError(f"{case.case_id}：数据集含打断用例，请启用端侧打断并选中对应轮次")
+    if plan and not any(dialogue_barge.targets(case, plan) for case in cases):
+        raise ValueError("所选用例无可插话轮次，请选择多轮用例并核对打断设置")
     validate_assets(cases, args.audio_dir or args.excel.parent)
     return cases
 
@@ -2762,6 +2848,7 @@ def run(args):
     stopped = ""
     pid_timeout = False
     audio_checks = []
+    summary_options = dict(audio_checks=audio_checks, recovery=recovery, barge=getattr(args, "barge", None))
     auto_disable_mic = getattr(args, "auto_disable_mic_effects", False) is True
     audio_blocked = False
     timeout = getattr(args, "ready_timeout", 90)
@@ -2769,12 +2856,12 @@ def run(args):
         raise ValueError("就绪等待时长须为正整数，单位为秒")
     def save_checkpoint(index, record):
         records[index - 1:index] = [record]
-        save_summary(batch, cases, records, "", audio_checks=audio_checks, recovery=recovery)
+        save_summary(batch, cases, records, "", **summary_options)
         write_results_csv(batch, cases, records, "")
 
     def report_audio_block(message):
         progress.set_batch_phase(phase="audio_enhancements_enabled", phase_label=message)
-        save_summary(batch, cases, records, message, audio_checks=audio_checks, recovery=recovery)
+        save_summary(batch, cases, records, message, **summary_options)
         write_results_csv(batch, cases, records, message)
         print(f"summary_path: {batch / 'summary.json'}", flush=True)
         # Cloud Agent extracts the line immediately after this marker.
@@ -2785,7 +2872,7 @@ def run(args):
         check_input_effects(audio_checks, auto_disable=auto_disable_mic)
     except AudioEnhancementsEnabled as exc:
         return report_audio_block(str(exc))
-    save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
+    save_summary(batch, cases, records, stopped, **summary_options)
     vp_report = {}
     quality = None
     if not getattr(args, "no_quality", False):
@@ -2809,7 +2896,7 @@ def run(args):
                 if ordered != cases:
                     cases = ordered
                     init_order()
-                    save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
+                    save_summary(batch, cases, records, stopped, **summary_options)
 
             progress.wait_if_paused()
             voiceprint = prepare(connected_adb(args), cases, args.voiceprint_dir, vp_report,
@@ -3076,7 +3163,7 @@ def run(args):
                         break
                     recovery.defer(cases, i, result)
                     write_order()
-                    save_summary(batch, cases, records, "", audio_checks=audio_checks, recovery=recovery)
+                    save_summary(batch, cases, records, "", **summary_options)
                     continue
                 if not recovery and result["outcome"] == "boundary_unconfirmed":
                     stopped = result.get("error") or result.get("note") or "未确认用例开始边界"
@@ -3123,7 +3210,7 @@ def run(args):
                     recovery.reason = stopped or result.get("error") or result["outcome"]
                     stopped = ""
                     pid_timeout = False
-                save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
+                save_summary(batch, cases, records, stopped, **summary_options)
                 passed = result["outcome"] == "reply_output_logged"
                 status = "passed" if passed else "failed"
                 progress.update_case(index=i, case_id=case.case_id, name=case.rounds[0].input_text,
@@ -3160,7 +3247,7 @@ def run(args):
     if (stopped and getattr(args, "voiceprint_dir", None)
             and (vp_report.get("switch_pending") or vp_report.get("registration_pending")
                  or not vp_report.get("restored"))):
-        save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
+        save_summary(batch, cases, records, stopped, **summary_options)
         write_results_csv(batch, cases, records, stopped)
         progress.set_batch_phase(phase="finished", phase_label=stopped)
         print(f"run: FAIL\n{stopped}", flush=True)
@@ -3182,7 +3269,7 @@ def run(args):
             stopped = f"用例已遍历，仍有 {sum(map(len, missing.values()))} 轮未确认播完，见 remaining_turns"
     if stopped:
         print(f"批次停止：{stopped}；未执行 {len(cases)-len(records)} 条", flush=True)
-        save_summary(batch, cases, records, stopped, audio_checks=audio_checks, recovery=recovery)
+        save_summary(batch, cases, records, stopped, **summary_options)
         if not pid_timeout:
             progress.set_batch_phase(phase="finished", phase_label=stopped)
     else:

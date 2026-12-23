@@ -595,3 +595,33 @@ test("a scheduled control run can be booked during another run and stays bound t
   await a("heartbeat");
   assert.equal(readJob(scheduled.id).status, "running");
 });
+
+test("endpoint interruption requires a capable desktop at submit, signal, claim and rerun", async t => {
+  const {a} = await devices(t);
+  await dataset("dialogue-voice");
+  await dataset("sec-control");
+  const send = (plan, datasetId = "dialogue-voice") => runs.POST(request({
+    agentId: "s50-a", datasetId, backend: "mock", params: {dialogue_barge: plan},
+  }));
+  const plan = {policy: "specified", turns: [2, 4], delayMs: 3000, windowMs: 2000};
+  for (const invalid of [null, true, {}, {...plan, turns: [1]}, {...plan, turns: [2, 2]},
+      {...plan, turns: []}, {...plan, policy: "bad"}, {...plan, delayMs: -1}, {...plan, windowMs: 0}]) {
+    assert.equal((await send(invalid)).status, 400);
+  }
+  assert.equal((await send(plan)).status, 409);
+  const caps = {dialogueBarge: true};
+  await a("heartbeat", caps);
+  assert.equal((await send(plan, "sec-control")).status, 409);
+  const response = await send(plan);
+  assert.equal(response.status, 200);
+  assert.equal((await a("signal")).ready, true);
+  assert.equal((await a("claim")).job, null);
+  assert.equal((await a("signal")).ready, false);
+  const {job} = await a("claim", caps);
+  assert.deepEqual(job.params.dialogue_barge, plan);
+  assert.equal(job.params.dialogue_adb_wake, true);
+  await a("finish", {id: job.id, claimId: job.claimId, stopped: true});
+  await a("heartbeat");
+  const result = await rerun(job.id);
+  assert.match((await result.json()).error, /端侧打断/);
+});

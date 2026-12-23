@@ -366,6 +366,9 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
             args.append("--voiceprint")
             if grouping := job["params"].get("voiceprint_grouping"):
                 args.extend(["--voiceprint-grouping", grouping])
+        barge = (job.get("params") or {}).get("dialogue_barge")
+        if barge is not None:
+            args.extend(["--barge", json.dumps(barge, separators=(",", ":"))])
         adb_wake = (job.get("params") or {}).get("dialogue_adb_wake")
         if isinstance(adb_wake, bool):
             args.extend(["--wake-mode", "adb" if adb_wake else "voice"])
@@ -1043,7 +1046,7 @@ def check_device(config: Path) -> tuple[bool, str]:
 
 def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
     return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None,
-                       envCheckSupported=True, voiceBatch=os.name == "nt",
+                       envCheckSupported=True, voiceBatch=os.name == "nt", dialogueBarge=os.name == "nt",
                        voiceprintBatch=os.name == "nt" and (REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                        agentTask=True, agentTaskCoverage=True, agentTaskOptions=True,
                        wakeCheckControl=True, resumableRun=True, liveExperience=True, assistantUpdateSupported=True,

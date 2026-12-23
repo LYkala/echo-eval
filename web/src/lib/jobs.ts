@@ -1282,11 +1282,12 @@ export function createAndStartJob(opts: {
     delete params.asr_semantic_enabled;
   }
   if (taskType !== "dialogue-voice") {
+    if (params.dialogue_barge) throw new Error("端侧打断仅适用于主对话语音任务");
     delete params.dialogue_voiceprint;
     delete params.voiceprint_grouping;
   }
   const targetAgentId = cloudMode()
-    ? selectReadyCloudAgent(opts.agentId, { voiceprintBatch: params.dialogue_voiceprint === true,
+    ? selectReadyCloudAgent(opts.agentId, { dialogueBarge: !!params.dialogue_barge, voiceprintBatch: params.dialogue_voiceprint === true,
         wakeCheckControl: needsWakeCheckControl({ taskType, backend, params }) })
     : undefined;
   if (opts.background && !supportsBackgroundPlan(opts.background, targetAgentId ? getAgentState(targetAgentId) : undefined)) {
@@ -1469,8 +1470,10 @@ function rerunTargetAgent(job: JobMeta): string {
   const agentId = target ?? (previous && getCloudAgent(previous)?.enabled ? previous : undefined);
   const wakeCheckControl = needsWakeCheckControl(job);
   const voiceprintBatch = job.params?.dialogue_voiceprint === true;
-  if (!agentId) return selectReadyCloudAgent(undefined, { wakeCheckControl, voiceprintBatch });
-  const state = wakeCheckControl || voiceprintBatch ? getAgentState(agentId) : null;
+  const dialogueBarge = !!job.params?.dialogue_barge;
+  if (!agentId) return selectReadyCloudAgent(undefined, { wakeCheckControl, voiceprintBatch, dialogueBarge });
+  const state = wakeCheckControl || voiceprintBatch || dialogueBarge ? getAgentState(agentId) : null;
+  if (dialogueBarge && !state?.dialogueBarge) throw new Error("重跑端侧打断前请连接支持此功能的新版 Agent");
   if (voiceprintBatch && state && !state.voiceprintBatch) {
     throw new Error("重跑前请更新现场 Agent 并准备声纹注册音频");
   }

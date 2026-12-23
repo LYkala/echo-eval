@@ -2,6 +2,7 @@ import { AudioLines, Camera, FileText, ListChecks, MessageSquareText } from "luc
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { DialogueOverview, TurnTimeline } from "@/components/dialogue-overview";
+import { readBargeSummary, verdicts, type BargeAttempt } from "@/lib/dialogue-barge";
 import { readDialogueMetrics, segmentColumns } from "@/lib/dialogue-metrics";
 import fs from "node:fs";
 import path from "node:path";
@@ -40,6 +41,48 @@ function MetricGrid({ values }: { values: [string, string | undefined, string?][
   );
 }
 
+const ms = (value?: number) => typeof value === "number" && Number.isFinite(value) ? value + " ms" : "—";
+const flag = (value?: boolean) => typeof value !== "boolean" ? "—" : value ? "是" : "否";
+
+function Interruption({ row }: { row: BargeAttempt }) {
+  return <div className="rounded-lg border bg-muted/30 p-3 text-sm">
+    <strong>端侧打断 · {verdicts[row.outcome]}</strong>　{row.reason}
+    <p className="mt-1 text-xs tabular-nums text-muted-foreground">
+      首播至插话放音 {ms(row.actual_delay_ms)} · 开口至停播请求 {ms(row.request_ms)} · 开口至端侧确认 {ms(row.stop_ms)}
+      {" "}· 请求至清队列 {ms(row.flush_ms)} · 已识别 {flag(row.recognized)} · 识别一致 {flag(row.asr_match)} · 已接话 {flag(row.replied)}
+    </p>
+  </div>;
+}
+
+function InterruptionSummary({ dir, job }: { dir: string; job: JobMeta }) {
+  const plan = job.params?.dialogue_barge;
+  if (!plan) return null;
+  const report = readBargeSummary(dir);
+  const policy = {second: "第 2 轮", even: "偶数轮", odd: "奇数轮", specified: "第 " + plan.turns.join("、") + " 轮"};
+  return <section className="space-y-2 rounded-lg border border-primary/20 bg-accent/20 p-3 text-sm">
+    <h4 className="font-semibold">端侧打断 · {policy[plan.policy]} · 首播后 {ms(plan.delayMs)} 插话 · 尾音后 {ms(plan.windowMs)} 截止</h4>
+    {report ? <>
+      <MetricGrid values={[
+        ["端侧停播确认率", report.decided ? (100 * report.passed / report.decided).toFixed(1) + "%" : "—",
+          "已确认 " + report.passed + " · 失败 " + report.failed],
+        ["可判定 / 计划插话", report.decided + " / " + report.rows.length,
+          "未重叠 " + report.missed + " · 待确认 " + report.uncertain + " · 未执行 " + report.skipped],
+        ["开口至端侧确认 · 成功样本均值", ms(report.mean), "按录音对齐人声起点，终点为设备清队列确认"],
+      ]} />
+      <details>
+        <summary className="cursor-pointer text-primary">逐次打断结果与接话情况</summary>
+        <div className="mt-2 max-h-96 space-y-2 overflow-auto">
+          {report.rows.map(row => <div key={JSON.stringify([row.case_id, row.turn])}>
+            <p className="mb-1 font-medium">用例 {row.case_id} · 第 {row.turn} 轮</p>
+            <Interruption row={row} />
+          </div>)}
+        </div>
+      </details>
+    </> : <p>等待现场回传打断结果</p>}
+    <p className="text-xs text-muted-foreground">确认率只统计可判定的重叠样本。端侧确认反映播放器清队列，实际停声需回听。接话另行记录。</p>
+  </section>;
+}
+
 export function CloudVoiceResults({ job }: { job: JobMeta }) {
   const attempts = attemptsFor(job);
   const latest = attempts[0];
@@ -73,6 +116,7 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
               <h3 className="text-sm font-semibold">第 {attempt} 次执行</h3>
               <VoiceScoringProgress status={scoring} />
             </div>
+            <InterruptionSummary dir={dir} job={job} />
             {!overview &&
               (metrics.length > 0 ? (
                 <>
@@ -199,6 +243,7 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                   <span className="text-sm text-muted-foreground">{reason || turn.status}</span>
                   {turn.score?.["疑似截断"] === "是" && <Badge variant="running">疑似截断</Badge>}
                 </header>
+                {turn.barge && <Interruption row={turn.barge} />}
                 <dl className="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-[auto_1fr]">
                   <dt>参考问句</dt>
                   <dd className="whitespace-pre-wrap break-words">{turn.question || "暂无问句"}</dd>
