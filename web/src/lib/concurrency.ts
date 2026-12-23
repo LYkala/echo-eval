@@ -9,6 +9,7 @@ type Entry = { at: string; lane: number; seq: number; kind: "step" | "ok" | "fai
 export type StreamStatus = {
   id: string; attempt: number; name: string; agentId: string; phase: Phase;
   interval: number; timeout: number;
+  cadence?: "fixed-rate";
   lanes: { slot: number; ok: number; fail: number; seq: number; message: string }[];
   entries: Entry[];
   pending?: { round: number; until: number };
@@ -27,6 +28,8 @@ const outcomes = {
   tool_error: ["fail", "背景 S50 批次未完成，详见现场 Agent 日志"],
   cancelled: ["step", "背景请求随任务暂停或停止"],
 } as const;
+type Outcome = keyof typeof outcomes;
+const maxUnreportedRounds = 180;
 const keyPattern = /^job_[\w-]+__\d+$/;
 const folder = () => path.join(webDataRoot(), "concurrency");
 const file = (key: string) => path.join(folder(), key + ".json");
@@ -85,7 +88,7 @@ function stream(job: JobMeta) {
   const state: StreamStatus = read(key) ?? {
     id: job.id, attempt: job.remote.attempt, name: job.datasetName,
     agentId: job.remote.agentId || job.remote.targetAgentId || "",
-    interval: plan.interval, timeout: plan.timeout, phase: "queued", entries: [],
+    interval: plan.interval, timeout: plan.timeout, cadence: plan.cadence, phase: "queued", entries: [],
     lanes: plan.lanes.map(lane => ({slot: lane.slot, seq: 0, ok: 0, fail: 0, message: "等待发送"})),
   };
   return {key, state};
@@ -119,7 +122,7 @@ export function suspendStreams(agentId: string) {
 // Called only after authenticating the foreground Agent's live job claim.
 export function grantBackgroundBatch(job: JobMeta, pollOnly = false) {
   const found = stream(job);
-  if (!found || jobPhase(job) !== "running") return {round: null, active: false};
+  if (!found || job.background?.cadence || jobPhase(job) !== "running") return {round: null, active: false};
   const {key, state} = found;
   if (state.phase === "ended" || state.phase === "error") return {round: null, active: false};
   if (state.pending && state.pending.until > Date.now()) {
@@ -135,33 +138,79 @@ export function grantBackgroundBatch(job: JobMeta, pollOnly = false) {
   state.agentId = job.remote!.agentId || state.agentId;
   transition(state, "running");
   state.pending = {round, until: Date.now() + (state.timeout + 180) * 1000};
-  for (const [index, lane] of state.lanes.entries()) {
-    lane.seq = round;
-    lane.message = "已下发背景样本，等待设备写出与回包";
-    event(state, {lane: index + 1, seq: round, kind: "step", message: lane.message});
-  }
+  recordDispatch(state, round, "已下发背景样本，等待设备写出与回包");
   save(key, state);
   return {round, active: true};
 }
 
 export function reportBackgroundBatch(job: JobMeta, round: unknown, values: unknown) {
   const found = stream(job);
-  if (!found || typeof round !== "number" || !Number.isSafeInteger(round) || round < 1 ||
-      !Array.isArray(values) || values.length !== found.state.lanes.length ||
-      values.some(value => typeof value !== "string" || !Object.hasOwn(outcomes, value))) return false;
+  if (!found || job.background?.cadence || !validRound(round) || round < 1 ||
+      !validOutcomes(values, found.state.lanes.length)) return false;
   const {key, state} = found;
   if (state.reported === round) return true;
   if (state.pending?.round !== round) return false;
-  for (const [index, lane] of state.lanes.entries()) {
-    const [kind, message] = outcomes[values[index] as keyof typeof outcomes];
-    if (kind !== "step") lane[kind]++;
-    lane.message = message;
-    event(state, {lane: index + 1, seq: round, kind, message});
-  }
-  state.reported = round;
+  recordResults(state, round, values);
   delete state.pending;
   save(key, state);
   return true;
+}
+
+function validRound(round: unknown): round is number {
+  return typeof round === "number" && Number.isSafeInteger(round) && round >= 0;
+}
+
+function validOutcomes(values: unknown, lanes: number): values is Outcome[] {
+  return Array.isArray(values) && values.length === lanes &&
+    values.every(value => typeof value === "string" && Object.hasOwn(outcomes, value));
+}
+
+function recordDispatch(state: StreamStatus, round: number, message: string) {
+  for (const [index, lane] of state.lanes.entries()) {
+    lane.seq = round;
+    lane.message = message;
+    event(state, {lane: index + 1, seq: round, kind: "step", message});
+  }
+}
+
+function recordResults(state: StreamStatus, round: number, values: Outcome[]) {
+  for (const [index, lane] of state.lanes.entries()) {
+    const [kind, message] = outcomes[values[index]];
+    if (kind !== "step") lane[kind]++;
+    if (lane.seq === round) lane.message = message;
+    event(state, {lane: index + 1, seq: round, kind, message});
+  }
+  state.reported = round;
+}
+
+// The S50 schedules writes locally. This exchange renews permission and acknowledges logs.
+export function updateBackgroundCadence(job: JobMeta, launched: unknown, batches: unknown) {
+  const found = stream(job);
+  if (!found || job.background?.cadence !== "fixed-rate" || !validRound(launched) ||
+      !Array.isArray(batches) || batches.length > maxUnreportedRounds) return;
+  const {key, state} = found;
+  const previousLaunch = state.lanes[0]?.seq ?? 0;
+  let reported = state.reported ?? 0;
+  if (launched - reported > maxUnreportedRounds) return;
+  const results: { round: number; outcomes: Outcome[] }[] = [];
+  for (const batch of batches) {
+    if (!batch || !validRound(batch.round) || batch.round < 1 || batch.round > launched ||
+        !validOutcomes(batch.outcomes, state.lanes.length)) return;
+    if (batch.round <= (state.reported ?? 0)) continue;
+    if (batch.round !== reported + 1) return;
+    results.push(batch);
+    reported = batch.round;
+  }
+  const phase = state.phase === "ended" || state.phase === "error" ? state.phase : jobPhase(job);
+  if (phase !== state.phase || !state.entries.length || launched > previousLaunch || results.length) {
+    transition(state, phase);
+    for (let round = previousLaunch + 1; round <= launched; round++) {
+      recordDispatch(state, round, "S50 已发起背景请求，等待写出和回包结果");
+    }
+    for (const result of results) recordResults(state, result.round, result.outcomes);
+    save(key, state);
+  }
+  return {active: phase === "running", reported};
 }
 
 export function failBackground(job: JobMeta) {

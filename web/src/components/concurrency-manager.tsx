@@ -78,7 +78,9 @@ function StreamMonitor({initialKey}: {initialKey:string}) {
         {phases[state.phase]}
       </span>
       <Link href={"/runs/" + state.id} className="break-all font-medium hover:text-primary hover:underline">{state.name} ↗</Link>
-      <span className="text-xs text-muted-foreground">{state.agentId} · 第 {state.attempt} 次 · 间隔 {state.interval}s · 超时 {state.timeout}s</span>
+      <span className="text-xs text-muted-foreground">
+        {state.agentId} · 第 {state.attempt} 次 · {state.cadence === "fixed-rate" ? `每 ${state.interval}s 发一轮` : `间隔 ${state.interval}s`} · 回包超时 {state.timeout}s
+      </span>
     </div>}
     <div className="grid grid-cols-3 gap-2 text-sm">
       <div className="rounded-lg bg-muted/60 p-3"><div className="flex items-center gap-1.5 text-xs text-muted-foreground"><Users className="size-4"/>背景线程</div>
@@ -154,12 +156,12 @@ export function ConcurrencyManager({initialKey}: {initialKey:string}) {
             <p className="flex flex-wrap justify-between gap-2"><span>已配置背景流 <b>{config.capacity}</b> / {config.slots.length}</span>
               <span className="font-medium text-primary">总并发上限 {1 + config.capacity}</span></p>
             <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
-              更新现场 Agent 后即可使用仓库自带的签名 APK 和背景样本。
+              现场 Agent 需要固定频率版已签名背景 APK，样本随代码提供。
             </p>
           </div>
           <fieldset disabled={busy} className="min-w-0 space-y-4">
             <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-2"><Label htmlFor="interval">轮间隔（秒）</Label>
+              <div className="space-y-2"><Label htmlFor="interval">发包间隔（秒）</Label>
                 <Input id="interval" type="number" min={1} max={60} value={form.interval || ""} onChange={e => edit({interval:Number(e.target.value)})}/></div>
               <div className="space-y-2"><Label htmlFor="timeout">回包超时（秒）</Label>
                 <Input id="timeout" type="number" min={3} max={90} value={form.timeout || ""} onChange={e => edit({timeout:Number(e.target.value)})}/></div>
@@ -167,7 +169,7 @@ export function ConcurrencyManager({initialKey}: {initialKey:string}) {
             <div className="space-y-2">
               <Label htmlFor="background-text">统一背景语料（可选）</Label>
               <Input id="background-text" maxLength={200} value={form.text} placeholder="留空使用各路原始语料" onChange={e => edit({text:e.target.value})}/>
-              <p className="text-xs leading-relaxed text-muted-foreground">每路使用独立 SDK 会话和对应样本截图，本轮结束后按设定间隔发下一轮。</p>
+              <p className="text-xs leading-relaxed text-muted-foreground">默认每秒每路发起一条请求。各请求使用独立 SDK 会话，回包超时只用于结果统计。</p>
             </div>
             {!!config.slots.length && <div className="space-y-2">
               <div className="flex items-center justify-between text-sm font-medium">

@@ -107,6 +107,7 @@ test("WebSocket authenticates devices, pushes commands and streams both file dir
   const background = [
     {action:"background-begin", id:"job_test", claimId:"test-claim"},
     {action:"background-result", id:"job_test", claimId:"test-claim", round:1, outcomes:["output"]},
+    {action:"background-tick", id:"job_test", claimId:"test-claim", launched:2, batches:[]},
     {action:"background-error", id:"job_test", claimId:"test-claim"},
   ];
   for (const body of background) {

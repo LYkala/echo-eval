@@ -1047,7 +1047,8 @@ def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_i
                        voiceprintBatch=os.name == "nt" and (REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                        agentTask=True, agentTaskCoverage=True, agentTaskOptions=True,
                        wakeCheckControl=True, resumableRun=True, liveExperience=True, assistantUpdateSupported=True,
-                       backgroundS50=background_available(REPO_ROOT))
+                       backgroundS50=background_available(REPO_ROOT),
+                       backgroundS50FixedRate=background_available(REPO_ROOT, fixed_rate=True))
 
 
 def monitor_live_session(client: CloudClient, origin: str, agent_id: str, config: Path, session: dict) -> None:

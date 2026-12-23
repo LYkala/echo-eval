@@ -23,6 +23,7 @@ from echo_eval.device.adb import AdbClient
 PACKAGE = "com.huawei.aisf.voiceassistant"
 TEST_PACKAGE = "com.huawei.aisf.s50batch"
 MODE = "echo_eval_background_v1"
+FIXED_RATE_MODE = "echo_eval_background_fixed_rate_v2"
 APK = "S50Background.apk"
 OUTCOMES = {"output", "completed", "timeout", "rejected", "no_tx", "tool_error", "cancelled"}
 
@@ -54,7 +55,7 @@ def background_apk(root: Path, directory: Path) -> Path:
     return local if local.is_file() else bundled_directory(root) / APK
 
 
-def available(root: Path) -> bool:
+def available(root: Path, *, fixed_rate: bool = False) -> bool:
     directory = tool_directory(root)
     apk = background_apk(root, directory)
     try:
@@ -72,7 +73,8 @@ def available(root: Path) -> bool:
             if v2:
                 package.fp.seek(package.start_dir - 16)
                 v2 = package.fp.read(16) == b"APK Sig Block 42"
-            return MODE.encode() in code and (v1 or v2)
+            mode = FIXED_RATE_MODE if fixed_rate else MODE
+            return mode.encode() in code and (v1 or v2)
     except (BadZipFile, ZipDataError, OSError, RuntimeError, ValueError, KeyError):
         return False
 
@@ -115,7 +117,7 @@ def prepare_payload(directory: Path, plan: dict) -> bytes:
         if not isinstance(packet["UserInputText"], str) or not packet["UserInputText"].strip():
             raise ValueError(f"背景样本 {sample_id} 缺少语料")
         packets.append(packet)
-    return json.dumps({"timeout": timeout, "packets": packets}, ensure_ascii=False).encode("utf-8")
+    return json.dumps({"timeout": timeout, "interval": interval, "packets": packets}, ensure_ascii=False).encode("utf-8")
 
 
 class BackgroundRuntime:
@@ -131,6 +133,8 @@ class BackgroundRuntime:
         self.stop = threading.Event()
         self.process: subprocess.Popen | None = None
         self.thread: threading.Thread | None = None
+        self.fixed_rate = plan.get("cadence") == "fixed-rate"
+        self.acknowledged = 0
         self.installed = False
         self.plays_voice = plays_voice
         self.initial_services: set[str] = set()
@@ -151,6 +155,11 @@ class BackgroundRuntime:
     def control(self, round_number: int) -> None:
         self.put(".ctl", json.dumps({"round": round_number}).encode("ascii"))
 
+    def rate_control(self, active: bool, *, stop: bool = False) -> None:
+        self.put(".ctl", json.dumps({
+            "active": active, "acknowledged": self.acknowledged, "stop": stop,
+        }).encode("ascii"))
+
     def services(self) -> set[str]:
         active = set()
         accessibility = self.command("shell", "dumpsys", "accessibility", timeout=5).stdout
@@ -163,14 +172,14 @@ class BackgroundRuntime:
                 active.add("语音唤醒")
         return active
 
-    def status(self) -> dict:
+    def status(self, *, allow_exit: bool = False) -> dict:
         result = self.command("shell", "run-as", PACKAGE, "cat", self.prefix + ".out", check=False, timeout=5)
         data = {} if result.returncode else json.loads(result.stdout)
         if data.get("state") == "error":
             phase = re.sub(r"[^a-z_]", "", str(data.get("phase", "")))[:40]
             detail = str(data.get("failure", ""))[:350]
             raise RuntimeError(f"S50 背景初始化或运行失败 {phase} {detail}".strip())
-        if self.process is not None and self.process.poll() is not None:
+        if not allow_exit and self.process is not None and self.process.poll() is not None:
             raise RuntimeError("S50 背景测试进程已退出，请查看 background-instrument.log")
         return data
 
@@ -188,9 +197,10 @@ class BackgroundRuntime:
             raise RuntimeError("S50 背景测试 APK 安装失败")
         self.installed = True
         self.put(".in", payload)
-        self.control(0)
+        self.rate_control(False) if self.fixed_rate else self.control(0)
         args = [self.adb.adb_bin, "-s", self.adb.serial, "shell", "am", "instrument", "--no-restart", "-w", "-r",
-                "-e", "run", self.key, "-e", "mode", MODE, TEST_PACKAGE + "/.S50Batch"]
+                "-e", "run", self.key, "-e", "mode", FIXED_RATE_MODE if self.fixed_rate else MODE,
+                TEST_PACKAGE + "/.S50Batch"]
         with (self.work / "background-instrument.log").open("wb") as output:
             self.process = subprocess.Popen(args, stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -204,53 +214,16 @@ class BackgroundRuntime:
                     return
                 if expires - time.monotonic() <= 3:
                     raise RuntimeError("S50 启动背景流后未恢复" + "、".join(sorted(missing)) + "服务，主测尚未开始")
-            self.control(0)
+            self.rate_control(False) if self.fixed_rate else self.control(0)
             time.sleep(1)
         raise RuntimeError("S50 背景运行时初始化超时，主测尚未开始")
 
     def loop(self) -> None:
-        round_number = 0
-        next_batch = 0.0
         try:
-            while not self.stop.is_set():
-                data = self.status()
-                if self.stop.is_set():
-                    return
-                if round_number and data.get("state") == "batch" and data.get("round") == round_number:
-                    outcomes = data.get("outcomes")
-                    if (not isinstance(outcomes, list) or len(outcomes) != len(self.plan["lanes"])
-                            or any(not isinstance(value, str) or value not in OUTCOMES for value in outcomes)):
-                        raise RuntimeError("背景 S50 回包统计格式无效")
-                    try:
-                        response = self.post("background-result", round=round_number, outcomes=outcomes)
-                    except HTTPError as error:
-                        if lost_claim(error):
-                            return
-                        if error.code == 400:
-                            raise RuntimeError("云端拒绝了背景批次结果") from error
-                        response = {}
-                    except (OSError, TimeoutError):
-                        response = {}
-                    if response.get("ok"):
-                        next_batch = time.monotonic() + self.plan["interval"]
-                        round_number = 0
-                if self.stop.is_set():
-                    return
-                try:
-                    permit = self.post("background-begin",
-                                       pollOnly=bool(round_number or time.monotonic() < next_batch))
-                except HTTPError as error:
-                    if lost_claim(error):
-                        return
-                    permit = {}
-                except (OSError, TimeoutError):
-                    permit = {}
-                if self.stop.is_set():
-                    return
-                if not round_number and type(permit.get("round")) is int:
-                    round_number = permit["round"]
-                self.control(round_number if permit.get("active") else 0)
-                self.stop.wait(2)
+            if self.fixed_rate:
+                self.tick_rate()
+            else:
+                self.tick_legacy()
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             self.log(f"S50 背景流停止（{type(error).__name__}），见现场背景日志。")
             (self.work / "background-error.log").write_text(str(error)[:1000], encoding="utf-8")
@@ -261,9 +234,77 @@ class BackgroundRuntime:
         finally:
             if not self.stop.is_set():
                 try:
-                    self.control(0)
+                    self.rate_control(False, stop=True) if self.fixed_rate else self.control(0)
                 except (OSError, subprocess.SubprocessError):
                     pass
+
+    def report_rate(self, data: dict) -> dict:
+        return self.post("background-tick", launched=data.get("launched", 0), batches=data.get("batches", []))
+
+    def tick_rate(self) -> None:
+        while not self.stop.is_set():
+            data = self.status()
+            try:
+                permit = self.report_rate(data)
+            except HTTPError as error:
+                if lost_claim(error):
+                    return
+                if error.code == 400:
+                    raise RuntimeError("云端拒绝了固定频率背景流的批次结果") from error
+            except (OSError, TimeoutError):
+                pass  # Let the last device lease expire if the cloud stays unreachable.
+            else:
+                if self.stop.is_set():
+                    return
+                reported, active = permit.get("reported"), permit.get("active")
+                if type(reported) is not int or reported < self.acknowledged or type(active) is not bool:
+                    raise RuntimeError("云端返回的固定频率背景流状态无效")
+                self.acknowledged = reported
+                self.rate_control(active)
+            self.stop.wait(2)
+
+    def tick_legacy(self) -> None:
+        round_number = 0
+        next_batch = 0.0
+        while not self.stop.is_set():
+            data = self.status()
+            if self.stop.is_set():
+                return
+            if round_number and data.get("state") == "batch" and data.get("round") == round_number:
+                outcomes = data.get("outcomes")
+                if (not isinstance(outcomes, list) or len(outcomes) != len(self.plan["lanes"])
+                        or any(not isinstance(value, str) or value not in OUTCOMES for value in outcomes)):
+                    raise RuntimeError("背景 S50 回包统计格式无效")
+                try:
+                    response = self.post("background-result", round=round_number, outcomes=outcomes)
+                except HTTPError as error:
+                    if lost_claim(error):
+                        return
+                    if error.code == 400:
+                        raise RuntimeError("云端拒绝了背景批次结果") from error
+                    response = {}
+                except (OSError, TimeoutError):
+                    response = {}
+                if response.get("ok"):
+                    next_batch = time.monotonic() + self.plan["interval"]
+                    round_number = 0
+            if self.stop.is_set():
+                return
+            try:
+                permit = self.post("background-begin",
+                                   pollOnly=bool(round_number or time.monotonic() < next_batch))
+            except HTTPError as error:
+                if lost_claim(error):
+                    return
+                permit = {}
+            except (OSError, TimeoutError):
+                permit = {}
+            if self.stop.is_set():
+                return
+            if not round_number and type(permit.get("round")) is int:
+                round_number = permit["round"]
+            self.control(round_number if permit.get("active") else 0)
+            self.stop.wait(2)
 
     def close(self) -> None:
         self.stop.set()
@@ -272,7 +313,7 @@ class BackgroundRuntime:
         if not self.installed:
             return
         try:
-            self.control(-1)
+            self.rate_control(False, stop=True) if self.fixed_rate else self.control(-1)
         except (OSError, subprocess.SubprocessError):
             pass
         if self.process:
@@ -284,6 +325,11 @@ class BackgroundRuntime:
                     self.process.wait(4)
                 except (OSError, subprocess.SubprocessError):
                     self.log("S50 背景测试进程未确认退出，请查看现场日志。")
+            if self.fixed_rate:
+                try:
+                    self.report_rate(self.status(allow_exit=True))
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    self.log("S50 背景流最后一批结果未确认上传。")
         try:
             self.command("shell", "run-as", PACKAGE, "rm", "-f",
                          *(self.prefix + suffix for suffix in (".in", ".out", ".ctl", ".ctl.tmp", ".out.tmp")),
@@ -307,8 +353,10 @@ class BackgroundRuntime:
 
 @contextmanager
 def background_runtime(root: Path, adb: AdbClient, work: Path, plan: dict, post, log, *, plays_voice: bool):
-    if not available(root):
-        raise RuntimeError("本机缺少可用的已签名 S50Background.apk 或配套样本")
+    fixed_rate = plan.get("cadence") == "fixed-rate"
+    if not available(root, fixed_rate=fixed_rate):
+        raise RuntimeError("本机缺少固定频率版已签名 S50Background.apk 或配套样本" if fixed_rate
+                           else "本机缺少可用的已签名 S50Background.apk 或配套样本")
     directory = tool_directory(root)
     runtime = BackgroundRuntime(adb, background_apk(root, directory), work, plan, post, log, plays_voice=plays_voice)
     payload = prepare_payload(sample_directory(root, directory), plan)

@@ -18,7 +18,7 @@ import { parseScheduledStart, startGraceMinutes, startWindow } from "./run-sched
 import { getCloudAgent } from "./cloud-agent-config";
 import { cloudMode, type RemoteRun } from "./cloud-mode";
 import { syncStreams } from "./concurrency";
-import { validateBackgroundPlan, type BackgroundPlan } from "./concurrency-config";
+import { supportsBackgroundPlan, validateBackgroundPlan, type BackgroundPlan } from "./concurrency-config";
 import { getDataset, resolveDownload } from "./datasets";
 import { isEvaluationLabel, type EvaluationLabel } from "./evaluation-label";
 import { currentCaseDirectory, getJobCaseStatus, getManualCaseVerdict, hasJobCaseStarted, type ManualCaseVerdict } from "./job-case-status";
@@ -1289,8 +1289,8 @@ export function createAndStartJob(opts: {
     ? selectReadyCloudAgent(opts.agentId, { voiceprintBatch: params.dialogue_voiceprint === true,
         wakeCheckControl: needsWakeCheckControl({ taskType, backend, params }) })
     : undefined;
-  if (opts.background && (!targetAgentId || !getAgentState(targetAgentId)?.backgroundS50)) {
-    throw Error("所选现场 Agent 未准备已签名的 S50 常驻背景包，请配置后重启 Agent");
+  if (opts.background && !supportsBackgroundPlan(opts.background, targetAgentId ? getAgentState(targetAgentId) : undefined)) {
+    throw Error("所选现场 Agent 未准备固定频率版已签名 S50 背景包，请配置后重启 Agent");
   }
 
   if (ds.kind === "dialogue-voice" && !targetAgentId) throw Error("主对话云端任务需要 Windows Agent");
@@ -1507,8 +1507,8 @@ export function rerunJobOverwrite(
   if (targetAgentId) assertDeviceAvailable(targetAgentId);
   if (job.background) {
     validateBackgroundPlan(job.background);
-    if (!targetAgentId || !getAgentState(targetAgentId)?.backgroundS50) {
-      throw Error("重跑设备的现场 Agent 未准备已签名的 S50 常驻背景包");
+    if (!supportsBackgroundPlan(job.background, targetAgentId ? getAgentState(targetAgentId) : undefined)) {
+      throw Error("重跑设备的现场 Agent 未准备该任务所需的已签名 S50 背景包");
     }
   }
 

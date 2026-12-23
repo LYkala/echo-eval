@@ -17,13 +17,16 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
@@ -31,8 +34,9 @@ import org.json.JSONObject;
 
 /** Shares the existing assistant process. Each job uses only its private SDK session. */
 public final class S50Batch extends Instrumentation {
-    private static final String MODE = "echo_eval_background_v1";
+    private static final String MODE = "echo_eval_background_fixed_rate_v2";
     private static final long LEASE_MS = 25_000;
+    private static final int MAX_UNREPORTED_ROUNDS = 180;
     private final Bundle result = new Bundle();
     private volatile String phase = "setup";
     private Bundle args;
@@ -41,6 +45,7 @@ public final class S50Batch extends Instrumentation {
     private SessionApi sessions;
     private List<JSONObject> templates;
     private int timeout;
+    private long intervalMs;
 
     @Override public void onCreate(Bundle options) {
         super.onCreate(options);
@@ -53,12 +58,12 @@ public final class S50Batch extends Instrumentation {
         try {
             setup();
             connect();
-            publish("ready", 0, null, null);
+            publish(new JSONObject().put("state", "ready"));
             runLoop();
             ok = true;
         } catch (Throwable problem) {
             try {
-                publish("error", 0, null, problem);
+                publish(new JSONObject().put("state", "error").put("failure", failureText(problem)));
             } catch (Exception ignored) {
                 // Instrumentation still returns the safe diagnostic below.
             }
@@ -86,9 +91,11 @@ public final class S50Batch extends Instrumentation {
         }
         JSONObject data = new JSONObject(read(input));
         timeout = data.getInt("timeout");
+        int interval = data.getInt("interval");
+        intervalMs = interval * 1000L;
         JSONArray packets = data.getJSONArray("packets");
-        if (timeout < 3 || timeout > 90 || packets.length() < 1 || packets.length() > 10) {
-            throw new IllegalArgumentException("Invalid background batch size or timeout");
+        if (interval < 1 || interval > 60 || timeout < 3 || timeout > 90 || packets.length() < 1 || packets.length() > 10) {
+            throw new IllegalArgumentException("Invalid background interval, batch size or timeout");
         }
         templates = new ArrayList<>();
         for (int i = 0; i < packets.length(); i++) {
@@ -137,66 +144,91 @@ public final class S50Batch extends Instrumentation {
     }
 
     private void runLoop() throws Exception {
-        int last = 0;
-        ExecutorService pool = Executors.newFixedThreadPool(templates.size());
+        int launched = 0;
+        long nextSend = 0;
+        boolean wasActive = false;
+        List<Batch> inFlight = new ArrayList<>();
+        Map<Integer, JSONArray> completed = new TreeMap<>();
+        Set<String> sessionIds = new HashSet<>();
+        int workers = templates.size();
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                workers, workers, 0L, TimeUnit.MILLISECONDS, new SynchronousQueue<>());
+        pool.prestartAllCoreThreads();
+        phase = "fixed_rate_sending";
         try {
             while (true) {
-                phase = "waiting_for_round";
-                int requested = command();
-                if (requested < 0) return;
-                if (requested > last) {
-                    phase = "background_round";
-                    JSONArray outcomes = runRound(pool, requested);
-                    publish("batch", requested, outcomes, null);
-                    last = requested;
+                JSONObject command = command();
+                boolean stop = command == null || command.getBoolean("stop");
+                boolean active = !stop && command.getBoolean("active");
+                int acknowledged = command == null ? 0 : command.getInt("acknowledged");
+                boolean changed = completed.keySet().removeIf(round -> round <= acknowledged);
+                long now = SystemClock.elapsedRealtime();
+                for (Iterator<Batch> batches = inFlight.iterator(); batches.hasNext();) {
+                    Batch batch = batches.next();
+                    if (!active || now >= batch.deadline || batch.lanes.stream().allMatch(lane -> lane.terminal)) {
+                        completed.put(batch.round, batch.finish(!active, sessionIds));
+                        batches.remove();
+                        changed = true;
+                    }
                 }
-                SystemClock.sleep(150);
+                if (active && (!wasActive || now >= nextSend)) {
+                    if (launched - acknowledged >= MAX_UNREPORTED_ROUNDS) {
+                        throw new IllegalStateException("Background telemetry was not acknowledged");
+                    }
+                    // Advance from the time of this tick, without replaying missed ticks in a burst.
+                    nextSend = now + intervalMs;
+                    Batch batch = new Batch(++launched, now + timeout * 1000L);
+                    inFlight.add(batch);
+                    batch.send(pool, sessionIds);
+                    changed = true;
+                }
+                wasActive = active;
+                if (changed || stop) {
+                    JSONArray batches = new JSONArray();
+                    for (int round = acknowledged + 1; completed.containsKey(round); round++) {
+                        batches.put(new JSONObject().put("round", round).put("outcomes", completed.get(round)));
+                    }
+                    publish(new JSONObject().put("state", stop ? "ended" : "running")
+                            .put("launched", launched).put("batches", batches));
+                }
+                if (stop) return;
+                SystemClock.sleep(active ? Math.max(1, Math.min(50, nextSend - SystemClock.elapsedRealtime())) : 50);
             }
         } finally {
+            for (Batch batch : inFlight) batch.finish(true, sessionIds);
             pool.shutdownNow();
         }
     }
 
-    private JSONArray runRound(ExecutorService pool, int round) throws Exception {
-        List<Lane> lanes = new ArrayList<>();
-        for (JSONObject packet : templates) lanes.add(new Lane(packet));
-        Set<String> sessionIds = new HashSet<>();
-        CountDownLatch ready = new CountDownLatch(lanes.size());
-        CountDownLatch start = new CountDownLatch(1);
-        try {
-            // Match the SDK tool's lifecycle: reserve sessions in sequence, then send in parallel.
+    private final class Batch {
+        final int round;
+        final long deadline;
+        final List<Lane> lanes = new ArrayList<>();
+
+        Batch(int round, long deadline) throws Exception {
+            this.round = round;
+            this.deadline = deadline;
+            for (JSONObject packet : templates) lanes.add(new Lane(packet));
+        }
+
+        void send(ThreadPoolExecutor pool, Set<String> sessionIds) {
+            // The SDK reserves sessions sequentially. Only the writes use parallel workers.
+            for (Lane lane : lanes) lane.reserve(sessionIds);
             for (Lane lane : lanes) {
-                lane.reserve(sessionIds);
-                pool.submit(() -> {
-                    ready.countDown();
-                    try {
-                        start.await();
-                        if (!lane.cancelled && !lane.terminal) lane.send();
-                    } catch (InterruptedException error) {
-                        Thread.currentThread().interrupt();
-                    }
-                });
-            }
-            if (!ready.await(4, TimeUnit.SECONDS)) throw new IllegalStateException("Background workers did not start");
-            if (command() != round) {
-                for (Lane lane : lanes) lane.close();
-            }
-            long deadline = SystemClock.elapsedRealtime() + timeout * 1000L;
-            start.countDown();
-            boolean cancelled = false;
-            while (lanes.stream().anyMatch(lane -> !lane.terminal) && SystemClock.elapsedRealtime() < deadline) {
-                if (command() != round) {
-                    cancelled = true;
-                    break;
+                if (lane.terminal) continue;
+                try {
+                    pool.execute(lane::send);
+                } catch (RejectedExecutionException error) {
+                    // Do not queue writes behind a blocked SDK call and send stale traffic later.
+                    lane.fail("tool_error");
                 }
-                SystemClock.sleep(100);
             }
+        }
+
+        JSONArray finish(boolean cancelled, Set<String> sessionIds) {
             JSONArray result = new JSONArray();
-            for (Lane lane : lanes) result.put(cancelled && !lane.terminal ? "cancelled" : lane.outcome);
+            for (Lane lane : lanes) result.put(lane.close(cancelled, sessionIds));
             return result;
-        } finally {
-            for (Lane lane : lanes) lane.close();
-            start.countDown();
         }
     }
 
@@ -233,16 +265,18 @@ public final class S50Batch extends Instrumentation {
 
         void send() {
             String id = session;
-            if (id == null) return;
+            if (id == null || cancelled || terminal) return;
             try {
-                if (!sessions.sendMessage(id, request)) {
-                    outcome = "no_tx";
-                    terminal = true;
-                }
+                if (!sessions.sendMessage(id, request)) fail("no_tx");
             } catch (RuntimeException error) {
-                outcome = "tool_error";
-                terminal = true;
+                fail("tool_error");
             }
+        }
+
+        synchronized void fail(String value) {
+            if (cancelled || terminal) return;
+            outcome = value;
+            terminal = true;
         }
 
         synchronized void receive(SessionEvent event) {
@@ -266,33 +300,35 @@ public final class S50Batch extends Instrumentation {
             }
         }
 
-        void close() {
+        String close(boolean interrupted, Set<String> sessionIds) {
             String id;
+            String result;
             synchronized (this) {
+                result = interrupted && !terminal && !"output".equals(outcome) ? "cancelled" : outcome;
                 cancelled = true;
                 id = session;
                 session = null;
             }
             if (id != null && !id.isEmpty()) {
                 try { sessions.destroySession(id); } catch (RuntimeException ignored) { }
+                finally { sessionIds.remove(id); }
             }
+            return result;
         }
     }
 
-    private int command() throws Exception {
-        if (!control.isFile() || System.currentTimeMillis() - control.lastModified() > LEASE_MS) return -1;
-        return new JSONObject(read(control)).getInt("round");
+    private JSONObject command() throws Exception {
+        if (!control.isFile() || System.currentTimeMillis() - control.lastModified() > LEASE_MS) return null;
+        return new JSONObject(read(control));
     }
 
     private String read(File file) throws Exception {
         return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
     }
 
-    private void publish(String state, int round, JSONArray outcomes, Throwable problem) throws Exception {
+    private void publish(JSONObject data) throws Exception {
         if (status == null) return;
-        JSONObject data = new JSONObject().put("state", state).put("phase", phase).put("round", round);
-        if (outcomes != null) data.put("outcomes", outcomes);
-        if (problem != null) data.put("failure", failureText(problem));
+        data.put("phase", phase);
         File temp = new File(status.getParentFile(), status.getName() + ".tmp");
         Files.write(temp.toPath(), data.toString().getBytes(StandardCharsets.UTF_8));
         Files.move(temp.toPath(), status.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

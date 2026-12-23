@@ -7,7 +7,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from echo_eval.background_s50 import APK, MODE, available, prepare_payload, sample_directory, tool_directory
+from echo_eval.background_s50 import APK, MODE, FIXED_RATE_MODE, available, prepare_payload, sample_directory, tool_directory
 
 
 def test_checkout_supplies_signed_apk_and_all_samples(tmp_path, monkeypatch):
@@ -23,11 +23,13 @@ def test_checkout_supplies_signed_apk_and_all_samples(tmp_path, monkeypatch):
     shutil.copytree(source / "packets", bundled / "packets")
     directory = tool_directory(tmp_path)
     assert available(tmp_path)
+    assert not available(tmp_path, fixed_rate=True)
     assert sample_directory(tmp_path, directory) == bundled
     plan = {"engine": "s50-batch", "timeout": 8, "interval": 2,
             "lanes": [{"slot": i, "text": ""} for i in range(1, 11)]}
     payload = prepare_payload(sample_directory(tmp_path, directory), plan)
     assert len(json.loads(payload)["packets"]) == 10
+    assert json.loads(payload)["interval"] == 2
 
     # A local APK is an explicit override for a different assistant build.
     directory.mkdir(parents=True)
@@ -84,3 +86,8 @@ def test_capability_requires_test_mode_and_signed_package_container(tmp_path, mo
             if with_signature:
                 apk.writestr("META-INF/TEST.RSA", b"test fixture")
         assert available(tmp_path) is expected
+    with ZipFile(package, "w") as apk:
+        apk.writestr("classes.dex", FIXED_RATE_MODE.encode())
+        apk.writestr("META-INF/TEST.RSA", b"test fixture")
+    assert not available(tmp_path)
+    assert available(tmp_path, fixed_rate=True)

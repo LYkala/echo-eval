@@ -10,7 +10,8 @@ import { endDeviceLive, liveAssignment, liveBusy } from "@/lib/live-session";
 import { isAgentBridgeRequest } from "@/lib/agent-bridge";
 import { claimUpdate, finishUpdate, interruptUpdate, pendingUpdate, startInstall, updateDownload } from "@/lib/assistant-update";
 import { prepareAsrReview } from "@/lib/asr-semantic";
-import { failBackground, grantBackgroundBatch, reportBackgroundBatch, suspendStreams } from "@/lib/concurrency";
+import { failBackground, grantBackgroundBatch, reportBackgroundBatch, suspendStreams, updateBackgroundCadence } from "@/lib/concurrency";
+import { supportsBackgroundPlan } from "@/lib/concurrency-config";
 import { beijingIsoTimestamp } from "@/lib/beijing-time";
 import { startWindow } from "@/lib/run-schedule";
 import { authenticateAgentBearer } from "@/lib/cloud-agent-config";
@@ -43,7 +44,7 @@ function agentFor(req: Request): string | null {
 function queuedForAgent(
   job: JobMeta,
   agentId: string,
-  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50">,
+  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate">,
 ): boolean {
   const { status, remote, taskType, agentTask } = job;
   const due = status === "scheduled" && remote?.targetAgentId === agentId && startWindow(job.scheduledAt) === "due";
@@ -52,7 +53,7 @@ function queuedForAgent(
     (!(agentTask?.options?.goal || agentTask?.options?.useTextInterface === false) || capabilities.agentTaskOptions === true) &&
     (!job.params?.dialogue_voiceprint || capabilities.voiceprintBatch === true) &&
     (!needsWakeCheckControl(job) || capabilities.wakeCheckControl === true) &&
-    (job.background?.engine !== "s50-batch" || capabilities.backgroundS50 === true) &&
+    (job.background?.engine !== "s50-batch" || supportsBackgroundPlan(job.background, capabilities)) &&
     (!remote.targetAgentId || remote.targetAgentId === agentId);
 }
 
@@ -255,6 +256,7 @@ export async function POST(req: Request) {
       agentTaskOptions: body.agentTaskCoverage === true && body.agentTaskOptions === true,
       wakeCheckControl: body.wakeCheckControl === true,
       backgroundS50: body.backgroundS50 === true,
+      backgroundS50FixedRate: body.backgroundS50FixedRate === true,
       liveExperience: body.liveExperience === true,
       assistantUpdateSupported: body.assistantUpdateSupported === true,
     };
@@ -318,14 +320,20 @@ export async function POST(req: Request) {
     } });
   }
 
-  if (body.action === "background-begin" || body.action === "background-result" || body.action === "background-error") {
+  if (body.action === "background-begin" || body.action === "background-result" ||
+      body.action === "background-error" || body.action === "background-tick") {
     const job = getClaim(req, body.id, body.claimId, { includeMetrics: false });
     if (!job || job.background?.engine !== "s50-batch") return claimError(req, agentId);
-    if (body.action === "background-begin") return json(grantBackgroundBatch(job, body.pollOnly === true));
     if (body.action === "background-error") {
       failBackground(job);
       return json({ok:true});
     }
+    if (body.action === "background-tick") {
+      const value = updateBackgroundCadence(job, body.launched, body.batches);
+      return value ? json(value) : json({error:"固定频率背景流结果无效"}, 400);
+    }
+    if (job.background.cadence) return json({error:"当前任务需要固定频率版现场 Agent"}, 400);
+    if (body.action === "background-begin") return json(grantBackgroundBatch(job, body.pollOnly === true));
     return reportBackgroundBatch(job, body.round, body.outcomes) ? json({ok:true}) : json({error:"背景批次结果无效"}, 400);
   }
   const job = getClaim(req, body.id, body.claimId);

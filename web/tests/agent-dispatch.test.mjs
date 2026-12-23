@@ -527,19 +527,24 @@ test("sec-control concurrency above one is dispatched only to capable Agents", a
   }));
   assert.equal((await create()).status, 409);
   await a("heartbeat", { backgroundS50: true });
+  assert.equal((await create()).status, 409);
+  await a("heartbeat", { backgroundS50FixedRate: true });
   const response = await create();
   assert.equal(response.status, 200);
   const { id } = await response.json();
   assert.equal((await a("claim")).job, null);
-  const { job } = await a("claim", { backgroundS50: true });
+  const { job } = await a("claim", { backgroundS50FixedRate: true });
   assert.equal(job.id, id);
   assert.equal(job.background.engine, "s50-batch");
+  assert.equal(job.background.cadence, "fixed-rate");
   assert.equal(job.background.lanes.length, 2);
   const claim = { id, claimId: job.claimId };
-  assert.equal((await a("background-begin", claim)).active, false);
+  await a("background-begin", claim, 400);
+  const tick = (launched, batches = []) => a("background-tick", { ...claim, launched, batches });
+  assert.deepEqual(await tick(0), { active: false, reported: 0 });
   await a("progress", { ...claim, progress: { phase: "device_running", cases: [{ case_id: "one", status: "running" }] } });
-  assert.deepEqual(await a("background-begin", claim), { round: 1, active: true });
-  await a("background-result", { ...claim, round: 1, outcomes: ["output", "timeout"] });
+  assert.deepEqual(await tick(2), { active: true, reported: 0 });
+  assert.deepEqual(await tick(2, [{round:1, outcomes:["output","timeout"]}]), { active: true, reported: 1 });
   assert.deepEqual(readJob(id).results, []);
 });
 

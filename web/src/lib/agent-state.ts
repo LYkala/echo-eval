@@ -18,6 +18,7 @@ export type AgentState = {
   agentTaskOptions?: boolean;
   wakeCheckControl?: boolean;
   backgroundS50?: boolean;
+  backgroundS50FixedRate?: boolean;
   s50Ip?: string | null;
   detail: string;
   connectionId?: string;
@@ -25,7 +26,7 @@ export type AgentState = {
 
 type StoredAgentState = AgentState & { disconnected?: boolean; disconnectedAt?: string };
 type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
-  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "assistantUpdateSupported" | "liveExperience" | "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "s50Ip" | "detail">>;
+  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "assistantUpdateSupported" | "liveExperience" | "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate" | "s50Ip" | "detail">>;
 type DeviceWithCapabilities = CloudAgentDevice & { agentTask: boolean };
 const statePath = () => path.join(webDataRoot(), "agent.json");
 const heartbeatTimeoutMs = 60_000;
@@ -51,6 +52,7 @@ function isState(value: unknown): value is StoredAgentState {
     (state.voiceprintBatch === undefined || typeof state.voiceprintBatch === "boolean") &&
     (state.wakeCheckControl === undefined || typeof state.wakeCheckControl === "boolean") &&
     (state.backgroundS50 === undefined || typeof state.backgroundS50 === "boolean") &&
+    (state.backgroundS50FixedRate === undefined || typeof state.backgroundS50FixedRate === "boolean") &&
     (state.s50Ip === undefined || state.s50Ip === null || validS50Ip(state.s50Ip)) &&
     (state.connectionId === undefined || typeof state.connectionId === "string") &&
     (state.disconnected === undefined || typeof state.disconnected === "boolean");
@@ -103,6 +105,7 @@ export function updateAgentState(state: AgentStateUpdate): boolean {
     agentTaskOptions: state.agentTaskOptions ?? previous?.agentTaskOptions,
     wakeCheckControl: state.wakeCheckControl ?? previous?.wakeCheckControl,
     backgroundS50: state.backgroundS50 ?? previous?.backgroundS50,
+    backgroundS50FixedRate: state.backgroundS50FixedRate ?? previous?.backgroundS50FixedRate,
   });
   writeStates(states);
   return true;

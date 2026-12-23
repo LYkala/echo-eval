@@ -41,7 +41,8 @@ def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
                                 "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt",
                                                            "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                                                            "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
-                                                           "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT)})
+                                                           "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT),
+                                                           "backgroundS50FixedRate": cloud_agent.background_available(cloud_agent.REPO_ROOT, fixed_rate=True)})
                       for action in ("heartbeat", "claim")]
 
 
@@ -123,12 +124,14 @@ def test_startup_adb_failure_recovers_in_same_session(tmp_path, monkeypatch):
          "voiceBatch": cloud_agent.os.name == "nt",
          "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
          "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
-         "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT)},
+         "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT),
+         "backgroundS50FixedRate": cloud_agent.background_available(cloud_agent.REPO_ROOT, fixed_rate=True)},
         {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True,
          "voiceBatch": cloud_agent.os.name == "nt",
          "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
          "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
-         "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT)},
+         "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT),
+         "backgroundS50FixedRate": cloud_agent.background_available(cloud_agent.REPO_ROOT, fixed_rate=True)},
     ]
 
 
@@ -169,7 +172,8 @@ def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkey
                          "voiceBatch": cloud_agent.os.name == "nt",
                          "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                          "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
-                         "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT)}]
+                         "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT),
+                         "backgroundS50FixedRate": cloud_agent.background_available(cloud_agent.REPO_ROOT, fixed_rate=True)}]
 
 
 def test_resumable_worker_waits_past_90_seconds_for_exact_claim_without_relaunch(tmp_path, monkeypatch):
