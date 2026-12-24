@@ -42,6 +42,22 @@ export function requireRelease(id: string) {
   if (item.reason) throw Error(item.reason);
 }
 
+// File names are taken exclusively from the server's pinned catalog.
+export function builtinAsset(name: string) {
+  const id = name.slice("builtin-".length);
+  if (!name.startsWith("builtin-") || !validId(id)) return null;
+  const catalogFile = path.join(repoRoot(), "src", "echo_eval", "s50_local", "pairs.json");
+  try {
+    const pairs = JSON.parse(fs.readFileSync(catalogFile, "utf8"));
+    const pinned = ["CN-B","EG"].flatMap(site => ["app","test"].map(role => pairs[site][role]))
+      .find(item => item.sha256 === id);
+    if (!pinned) return null;
+    const file = path.join(runtimeDir(), "builtin", id + ".apk");
+    const stat = fs.lstatSync(file);
+    return stat.isFile() && stat.size === pinned.size ? file : null;
+  } catch { return null; }
+}
+
 export function asset(id: string, name: string | null) {
   if (!validId(id) || !(name === "app" || name === "test" || name === "manifest")) return null;
   try {

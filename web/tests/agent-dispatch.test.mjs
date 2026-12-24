@@ -56,6 +56,8 @@ async function connect(agentId) {
   await post("heartbeat");
   post.apk = (job, claim) => download(new Request("http://localhost/api/agent?" +
     new URLSearchParams({ kind: "assistant-apk", job, claim }), { headers }));
+  post.fixture = (job, claim, name) => download(new Request("http://localhost/api/agent?" +
+    new URLSearchParams({kind:"s50-release",job,claim,name}),{headers}));
   return post;
 }
 
@@ -705,4 +707,36 @@ test("S50 site preparation is opt-in, release-bound and fenced on old Agents", a
   assert.equal((await send(undefined)).status,200);
   const old=await a("claim");
   assert.equal(old.job.params.dialogue_environment,undefined);
+});
+
+test("only the current environment claim can read pinned CN-B and EG files", async t => {
+  const {a,b} = await devices(t);
+  await dataset("dialogue-voice");
+  const root=process.env.ECHO_EVAL_ROOT;
+  const dir=path.join(root, ".runtime","s50-publisher","builtin");
+  const catalog=path.join(root,"src","echo_eval","s50_local");
+  await mkdir(dir,{recursive:true});
+  await mkdir(catalog,{recursive:true});
+  const id="a".repeat(64);
+  const name="builtin-"+id;
+  const meta={sha256:id,size:3};
+  const entry={app:meta,test:meta};
+  await writeFile(path.join(catalog,"pairs.json"),JSON.stringify({"CN-B":entry,EG:entry}));
+  await writeFile(path.join(dir,id+".apk"),"APK");
+  const caps={s50Environment:true};
+  await a("heartbeat",caps);
+  for(const on of [false,true]){
+    const result=await runs.POST(request({agentId:"s50-a",datasetId:"dialogue-voice",backend:"mock",
+      params:on?{dialogue_environment:"builtin"}:{}}));
+    assert.equal(result.status,200);
+    const {job}=await a("claim",caps);
+    const response=await a.fixture(job.id,job.claimId,name);
+    assert.equal(response.status,on?200:404);
+    if(on) assert.equal(await response.text(),"APK");
+    assert.notEqual((await b.fixture(job.id,job.claimId,name)).status,200);
+    assert.equal((await a.fixture(job.id,job.claimId,"builtin-../publisher.pem")).status,404);
+    assert.equal((await a.fixture(job.id,job.claimId,"builtin-"+"b".repeat(64))).status,404);
+    await a("finish",{id:job.id,claimId:job.claimId,stopped:true});
+    assert.notEqual((await a.fixture(job.id,job.claimId,name)).status,200);
+  }
 });

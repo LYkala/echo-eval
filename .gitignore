@@ -25,3 +25,6 @@ vendor/testApp/configs/model.yaml
 !configs/device.yaml
 !configs/device.yaml.example
 !**/configs/model.yaml.example
+
+# Agent downloads private S50 fixtures into this local cache.
+/apks/

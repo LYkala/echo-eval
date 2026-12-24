@@ -10,7 +10,7 @@ from .__main__ import exclusive
 from .catalog import TARGETS, Stop, compatible, require
 from .device import Bridge, State
 from .environment import Journal, dataset_language, switch
-from .releases import APKS, STATE, version
+from .releases import APKS, STATE, ensure_builtin, version
 from echo_eval.desktop_session import check_stop
 
 
@@ -95,6 +95,7 @@ def prepare(job, dataset: Path, adb, download, ping, log):
             try:
                 # Cache files before changing the device. Version validation and
                 # restore must use the exact same signed manifest.
+                ensure_builtin(download, log)
                 releases = ExitStack()
                 chosen = releases.enter_context(version(params["dialogue_environment"], site, download))
             except Exception as exc:

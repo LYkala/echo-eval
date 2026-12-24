@@ -21,7 +21,7 @@ import { agentHasActiveJob, confirmResumableRun, jobDir, listActiveRemoteJobs, m
 import { repoRoot, webDataRoot } from "@/lib/paths";
 import { runPythonSettings } from "@/lib/python-settings";
 import { needsWakeCheckControl } from "@/lib/run-wake-check";
-import { asset as releaseAsset } from "@/lib/s50-releases";
+import { asset as releaseAsset, builtinAsset } from "@/lib/s50-releases";
 import { scoringSignal } from "@/lib/voice-scoring";
 
 export const runtime = "nodejs";
@@ -489,7 +489,9 @@ export async function GET(req: Request) {
   }
   let file: string;
   if (kind === "s50-release") {
-    const item = job.taskType === "dialogue-voice" && releaseAsset(job.params?.dialogue_environment ?? "",name);
+    const version = job.params?.dialogue_environment;
+    const item = job.taskType === "dialogue-voice" && version && (name?.startsWith("builtin-")
+      ? builtinAsset(name) : releaseAsset(version, name));
     if (!item || !fs.existsSync(item)) return json({error:"任务未绑定此版本"},404);
     file = item;
   } else if (kind === "dataset") file = resolveJobDataset(job);

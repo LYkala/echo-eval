@@ -1,5 +1,11 @@
 # S50 三语任务与版本库
 
+## Windows Agent
+
+[GitHub 稳定版下载](https://github.com/LYkala/echo-eval/releases/latest) · [更新和本机配置迁移](S50_WINDOWS_RELEASE.md)
+
+GitHub 包提供运行环境。服务端在已授权的三语任务中向持有当前领取凭据的 Agent 发送所需的四份 APK。客户端按固定摘要核验并缓存。服务端内置文件路径为 .runtime/s50-publisher/builtin/加上对应文件的 SHA-256 和 .apk 后缀。旧版离线完整包可沿用原来的本机缓存。
+
 ## 使用
 
 1. 124 原站点的「设备管理」页面提供 Windows Agent 下载。核对经可信渠道取得的 SHA-256，完整解压至新目录，先运行 CHECK.cmd。等待旧任务与上传结束，退出旧 Agent 和本地小站的执行端，再用 START.cmd 连接原设备 ID。保留原目录和本地声纹库，令牌只保存在现场。使用受信网络，现有 HTTP 和 WS 不加密。
@@ -18,5 +24,5 @@
 
 - 保持自动切换可选，旧心跳默认无此能力。不能删除领取时和重跑时的能力复检。保持原有普通任务、声纹、评分和恢复分支，勿通过修改 CSV 行顺序插入换包指令。
 - 版本保存在 artifacts/web/s50-releases，按清单摘要去重。当前最多 80 组。不要替换已发布内容或删除历史任务引用。版本库和发布密钥需要分开备份。
-- 服务端 .runtime/s50-publisher 需要 Java 11、apksig.jar、编译的 CheckPair.class 和仅服务账户可读的 Ed25519 私钥 publisher.pem。编译源为 tools/s50-cloud/CheckPair.java。agent/current.json 包含 name 与 sha256，同目录存放对应 ZIP。禁止把私钥带入 Agent。Agent 随包 apks/publisher.pem 仅含公钥，使用 cryptography 验证签名。更换密钥需要同时考虑历史清单和全部现场 Agent。
+- 服务端 .runtime/s50-publisher 需要 Java 11、apksig.jar、编译的 CheckPair.class 和仅服务账户可读的 Ed25519 私钥 publisher.pem。编译源为 tools/s50-cloud/CheckPair.java。agent/current.json 包含 name 与 sha256，同目录存放对应 ZIP。禁止把私钥带入 Agent。Agent 随包 src/echo_eval/s50_local/site-public.pem 仅含公钥，使用 cryptography 验证签名。更换密钥需要同时考虑历史清单和全部现场 Agent。
 - locale.dex 的源码和构建脚本在 tools/s50-local，摘要在 catalog.py。调整受信组合或首次弹窗前，重新验证双向安装、权限、测试入口、语言恢复、混合语种、拒绝未知弹窗、断电和人工停止。单元测试见 tests/test_s50_local.py、tests/test_s50_environment_cloud.py 和 web/tests/agent-dispatch.test.mjs。

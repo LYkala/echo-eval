@@ -1,5 +1,7 @@
 # Echo Eval · S50 秒控与主对话测试平台
 
+[Windows Agent 下载](https://github.com/LYkala/echo-eval/releases/latest) · [便携版升级与配置迁移](docs/S50_WINDOWS_RELEASE.md)
+
 主对话语音任务可以从云端导入带 WAV 的 ZIP，交给 Windows 现场 Agent 执行，在任务详情中收听实测录音、查看逐轮评分。[主对话部署与首次验收](docs/CLOUD_DIALOGUE.md)
 
 在 Linux 云主机的项目目录运行 `./start-cloud.sh --background --https 124.71.69.102`。将示例 IP 替换为服务器公网 IPv4。网页走 HTTPS，现场 Agent 走 WSS，共用公网 TCP `8780`。脚本使用 systemd 托管服务，重复执行会重启同目录的实例，建议在任务空闲时切换。首次使用请按[云端部署说明](docs/CLOUD_DEPLOYMENT.md)核对并信任测试根证书，或在启动前提供受信任的 IP 证书。

@@ -18,6 +18,7 @@ def setup(tmp_path,monkeypatch):
     device.permissions = lambda: (True,True)
     device.guard = lambda: None
     monkeypatch.setattr(cloud,"STATE",tmp_path/"state")
+    monkeypatch.setattr(cloud,"ensure_builtin",lambda *_:None)
     monkeypatch.setattr(cloud,"select",lambda _: device)
     monkeypatch.setattr(environment,"assets",lambda _,site:site)
     folder = tmp_path/"data"
@@ -148,3 +149,42 @@ def test_signed_release(tmp_path,monkeypatch):
     with pytest.raises(Stop,match="签名或版本"):
         with releases.version(sign(),"EG",download):
             pytest.fail()
+
+
+def test_fetch_pinned_pairs_once_and_reject_corrupt_bytes(tmp_path, monkeypatch):
+    import hashlib
+    mock = catalog()
+    data = {}
+    for site in ("CN-B", "EG"):
+        for role, item in mock[site].items():
+            body = (site + "/" + role).encode()
+            item.update(sha256=hashlib.sha256(body).hexdigest(), size=len(body))
+            data["builtin-" + item["sha256"]] = body
+    monkeypatch.setattr(releases, "catalog", lambda: mock)
+    monkeypatch.setattr(releases, "APKS", tmp_path)
+    called = []
+    def fetch(name, path):
+        called.append(name)
+        path.write_bytes(data[name])
+    for _ in range(2):
+        releases.ensure_builtin(fetch, print)
+    assert len(called) == len(data) == 4
+    assert set(called) == set(data)
+    bad = tmp_path / mock["EG"]["app"]["name"]
+    bad.write_bytes(b"bad")
+    with pytest.raises(Stop, match="校验失败"):
+        releases.ensure_builtin(lambda name, path: path.write_bytes(b"bad"), print)
+    assert bad.read_bytes() == b"bad"
+    releases.ensure_builtin(fetch, print)
+    assert len(called) == 5 and bad.read_bytes() == b"EG/app"
+
+
+def test_no_device_action_on_failed_preload(setup, monkeypatch):
+    device, csv, job = setup
+    def fail(*_):
+        raise OSError("missing")
+    monkeypatch.setattr(cloud, "ensure_builtin", fail)
+    with pytest.raises(Stop, match="未更改设备"):
+        with cloud.prepare(job, csv, None, None, None, print):
+            pytest.fail()
+    assert not device.history and not cloud.pending()

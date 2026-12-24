@@ -14,7 +14,7 @@ from .catalog import ROLES, Stop, assets, catalog, release_pair, require, sha
 
 ROOT = Path(__file__).resolve().parents[3]
 APKS = ROOT / "apks"
-PUBLIC = APKS / "publisher.pem"
+PUBLIC = Path(__file__).with_name("site-public.pem")
 STATE = ROOT / "artifacts" / "s50-local" / "state"
 
 
@@ -23,11 +23,32 @@ def available():
         return False
     try:
         from cryptography.hazmat.primitives import serialization
-        serialization.load_pem_public_key(PUBLIC.read_bytes())
-        return all((APKS / data["name"]).is_file() for site in ("CN-B", "EG")
-                   for data in catalog()[site].values())
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        key = serialization.load_pem_public_key(PUBLIC.read_bytes())
+        return isinstance(key, Ed25519PublicKey) and all(k in catalog() for k in ("CN-B", "EG"))
     except Exception:
         return False
+
+
+def ensure_builtin(download, log):
+    """Fetch only pinned files, inside an active opt-in claim, before changing the device."""
+    pairs = catalog()
+    require(not APKS.is_symlink(), "安装包目录不能是符号链接")
+    APKS.mkdir(exist_ok=True)
+    for site in ("CN-B", "EG"):
+        for role in ROLES:
+            item = pairs[site][role]
+            dest = APKS / item["name"]
+            if dest.is_file() and not dest.is_symlink() and dest.stat().st_size == item["size"] and sha(dest) == item["sha256"]:
+                continue
+            require(not dest.is_symlink(), "安装包路径异常")
+            log(f"正在从任务服务器获取已核验的 {site} / {role}")
+            with tempfile.TemporaryDirectory(dir=APKS) as tmp:
+                file = Path(tmp) / "pair.apk"
+                download("builtin-" + item["sha256"], file)
+                require(file.is_file() and not file.is_symlink() and file.stat().st_size == item["size"]
+                        and sha(file) == item["sha256"], "内置安装包校验失败，未操作设备")
+                file.replace(dest)
 
 
 def validate(folder, release_id):
