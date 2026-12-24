@@ -1078,6 +1078,7 @@ function summarizeJobs(jobs: JobMeta[], datasetLabels: Map<string, EvaluationLab
         ? 1 + (job.background?.lanes.length ?? 0)
         : null,
       backend: job.backend,
+      usesTextInterface: job.params?.use_text_interface === true,
       status: job.status,
       completed: job.completed,
       scheduledAt: job.scheduledAt,

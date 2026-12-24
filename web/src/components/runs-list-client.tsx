@@ -27,6 +27,7 @@ const pathMetrics = [
 const successRateFormat = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
 const successRateMethod = "通过用例数 ÷（通过 + 失败 + 错误用例数）";
 const utteranceSuccessMethod = `已获得逐句评判或已记录执行错误的语料中，通过语料的比例。人工标注优先。${utteranceSuccessRule}`;
+const matchedAsrSuccessMethod = "在纳入语料成功率统计且判为转写相同的语料中，执行通过的比例。";
 const pathSuccessMethod = `按语料分类统计。${utteranceSuccessMethod}`;
 type PathLatencyState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobLatency> };
 type PathSuccessState = { status: "loading" | "error" } | { status: "ready"; items: Record<string, JobPathSuccess>; incomplete?: boolean };
@@ -285,6 +286,7 @@ export function RunsListClient({ listing }: { listing: JobSummaryPage }) {
           const jobLatency = pathLatency.status === "ready" ? pathLatency.items[j.id] : undefined;
           const jobSuccess = pathSuccess.status === "ready" ? pathSuccess.items[j.id] : undefined;
           const overallSuccess = jobSuccess?.overall;
+          const matchedAsrSuccess = jobSuccess?.asr_match?.overall;
           const jobMediaBytes = mediaBytes.status === "ready" ? mediaBytes.items[j.id] : undefined;
           return (
             <li
@@ -394,6 +396,19 @@ export function RunsListClient({ listing }: { listing: JobSummaryPage }) {
                     {overallSuccess?.count ? successRateFormat.format(overallSuccess.passed / overallSuccess.count) : emptySuccess}
                     {overallSuccess?.count ? <span className="text-[11px] font-normal text-muted-foreground">{overallSuccess.passed}/{overallSuccess.count} 句</span> : null}
                   </dd>
+                  {!j.usesTextInterface && (
+                    <>
+                      <dt className="mt-2 border-t pt-2 text-xs font-medium text-muted-foreground" title={matchedAsrSuccessMethod}>
+                        转写相同时的成功率
+                      </dt>
+                      <dd className="mt-1 flex flex-wrap items-baseline gap-x-2 font-semibold">
+                        {matchedAsrSuccess?.count ? successRateFormat.format(matchedAsrSuccess.passed / matchedAsrSuccess.count) : emptySuccess}
+                        {matchedAsrSuccess?.count ? (
+                          <span className="text-[11px] font-normal text-muted-foreground">{matchedAsrSuccess.passed}/{matchedAsrSuccess.count} 句</span>
+                        ) : null}
+                      </dd>
+                    </>
+                  )}
                 </dl>
                 {pathMetrics.map(({ key, label, dot }) => {
                   const success = jobSuccess?.[key];
