@@ -113,13 +113,3 @@ export async function addPair(site: Manifest["site"], files: [File,File]) {
     fs.rmSync(tmp, {force:true,recursive:true});
   }
 }
-
-export function agentFile() {
-  const dir = path.join(runtimeDir(),"agent");
-  const {name,sha256} = JSON.parse(fs.readFileSync(path.join(dir,"current.json"),"utf8"));
-  if (typeof name !== "string" || !/^S50-Agent-[a-zA-Z0-9-]+\.zip$/.test(name) || !validId(sha256))
-    throw Error("Agent 版本记录无效");
-  const file = path.join(dir,name);
-  const size = fs.statSync(file).size;
-  return {name,sha256,file,size};
-}

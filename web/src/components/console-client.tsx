@@ -2114,7 +2114,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                       {releases.filter(r=>!r.reason).map(r=><option key={r.id} value={r.id}>{r.site} · {r.app.label} · {r.id.slice(0,10)}</option>)}
                     </select>
                     <p className="text-xs text-muted-foreground">{!selectedAgent?.s50Environment
-                      ? "当前设备未报告三语能力。可在设备管理下载新版 Agent，原任务不受影响。"
+                      ? "当前设备未报告三语能力。请在现场电脑更新并启动 Agent，普通任务可照常运行。"
                       : environment ? "仅限授权测试机和单语集。开测前按需换包、切语言、自动同意已核验的首次提示并试唤醒。任务后尝试恢复原包和语言，保留协议选择。需 ADB 唤醒，暂不与声纹注册同开。"
                       : "默认保留原流程。中文用中国包，英语和埃及阿语共用埃及包。"}</p>
                   </div>

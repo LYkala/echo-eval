@@ -4,7 +4,6 @@ import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 
 type Library = {
-  agent?: {name:string;sha256:string;size:number};
   items: {site:string;id:string;app:{label:string;version:string;signer:string};reason:string}[];
 };
 
@@ -38,13 +37,7 @@ export function S50Releases() {
     finally {setBusy(false);}
   }
   return <section className="space-y-3 rounded-lg border bg-card p-4">
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <h2 className="font-semibold">S50 三语环境</h2>
-      {library?.agent && <a className="text-sm font-medium text-primary underline" href="/api/s50-releases?download=agent">
-        下载 Windows Agent · {library.agent.name}（{Math.ceil(library.agent.size/1048576)} MB）</a>}
-    </div>
-    <p className="text-xs text-muted-foreground">等待原任务和上传结束，退出旧 Agent。解压新版到独立目录，先运行 CHECK.cmd，再运行 START.cmd。原有任务默认不换包。</p>
-    {library?.agent && <p className="break-all font-mono text-xs text-muted-foreground">SHA-256　{library.agent.sha256}</p>}
+    <h2 className="font-semibold">S50 三语环境</h2>
     <details>
       <summary className="cursor-pointer text-sm font-medium">APK 版本库与上传（{library?.items?.length??0}）</summary>
       <p className="my-3 text-xs text-muted-foreground">内置中国和埃及两组版本。新增版本仅入库，按内容锁定。主包、测试包分别与内置版本同签、等版且入口一致才可选。异签或回装风险版本保留待核验，不会卸载设备上的应用。</p>

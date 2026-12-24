@@ -22,6 +22,7 @@ const hooks = registerHooks({
   },
 });
 const { POST, GET: download } = await import("../src/app/api/agent/route.ts");
+const apkLibrary = await import("../src/app/api/s50-releases/route.ts");
 const updates = await import("../src/app/api/assistant-update/route.ts");
 const agentConfig = await import("../src/app/api/config/agent/route.ts");
 const { updateDir, lastUpdate, maxApkBytes } = await import("../src/lib/assistant-update.ts");
@@ -739,4 +740,19 @@ test("only the current environment claim can read pinned CN-B and EG files", asy
     await a("finish",{id:job.id,claimId:job.claimId,stopped:true});
     assert.notEqual((await a.fixture(job.id,job.claimId,name)).status,200);
   }
+});
+
+test("APK catalog excludes Windows packages and retires the old Agent URL", async t => {
+  await devices(t);
+  const user = "test", password = "test-only-local-web";
+  Object.assign(process.env, {ECHO_EVAL_WEB_USER:user,ECHO_EVAL_WEB_PASSWORD:password});
+  const headers = {authorization:"Basic " + Buffer.from(user + ":" + password).toString("base64")};
+  const url = "http://localhost/api/s50-releases";
+  const list = await apkLibrary.GET(new Request(url, {headers}));
+  assert.equal(list.status, 200);
+  assert.deepEqual(await list.json(), {items:[]});
+  const legacy = await apkLibrary.GET(new Request(url+"?download=agent", {headers}));
+  assert.equal(legacy.status, 404);
+  assert.equal(legacy.headers.has("Content-Disposition"), false);
+  assert.equal((await apkLibrary.GET(new Request(url))).status, 401);
 });

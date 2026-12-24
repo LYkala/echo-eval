@@ -1,9 +1,7 @@
-import fs from "node:fs";
-import { Readable } from "node:stream";
 import { NextResponse } from "next/server";
 import { rejectCloudAdmin } from "@/lib/cloud-admin";
 import { cloudMode } from "@/lib/cloud-mode";
-import { addPair, agentFile, versions } from "@/lib/s50-releases";
+import { addPair, versions } from "@/lib/s50-releases";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,20 +13,10 @@ let uploading = false;
 export async function GET(req: Request) {
   const denied = await auth(req);
   if (denied) return denied;
+  if (new URL(req.url).searchParams.has("download")) return error("此接口仅提供 APK 版本列表", 404);
   try {
-    if (new URL(req.url).searchParams.get("download") === "agent") {
-      const {file,name,size} = agentFile();
-      return new NextResponse(Readable.toWeb(fs.createReadStream(file)) as ReadableStream<Uint8Array>,
-        {headers:{...cache,"Content-Type":"application/zip","Content-Length":String(size),
-          "Content-Disposition":'attachment; filename="'+name+'"'}});
-    }
-    let agent = null;
-    try {
-      const {name,sha256,size} = agentFile();
-      agent = {name,sha256,size};
-    } catch { /* Not distributed by every installation. */ }
-    return NextResponse.json({items:versions(),agent},{headers:cache});
-  } catch { return error("未能读取发布文件，请检查版本库",503); }
+    return NextResponse.json({items:versions()},{headers:cache});
+  } catch { return error("未能读取 APK 版本库",503); }
 }
 
 export async function POST(req: Request) {
