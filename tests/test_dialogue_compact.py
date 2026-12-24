@@ -138,10 +138,23 @@ def test_debug_property_restore_even_on_error(monkeypatch, before):
 
     monkeypatch.setattr(dt, "shell_bytes", shell)
     with pytest.raises(RuntimeError):
-        with dt.debug_timing(None):
+        with dt.debug_timing(None) as setup:
             assert levels[-1] in ("DEBUG", "D", "VERBOSE")
+            assert setup == ("already_enabled" if before in ("D", "VERBOSE") else "enabled")
             raise RuntimeError("test cancellation")
     assert levels == ([before] if before in ("D", "VERBOSE") else [before, "DEBUG", before])
+
+
+def test_cold_tcp_device_reconnects_before_setup(monkeypatch):
+    calls = []
+    adb = SimpleNamespace(serial="example:5555", connect=lambda timeout_sec: calls.append(timeout_sec))
+    def shell(*args, **kwargs):
+        if not calls:
+            raise dt.AdbError("offline")
+        return "D"
+    monkeypatch.setattr(dt, "shell_bytes", shell)
+    with dt.debug_timing(adb) as setup:
+        assert setup == "already_enabled" and calls == [5]
 
 
 def test_debug_denied_does_not_block_or_overwrite(monkeypatch, capsys):
@@ -150,7 +163,8 @@ def test_debug_denied_does_not_block_or_overwrite(monkeypatch, capsys):
             raise dt.AdbError("denied")
         return "INFO"
     monkeypatch.setattr(dt, "shell_bytes", shell)
-    with dt.debug_timing(None):
+    with dt.debug_timing(None) as setup:
+        assert setup == "unavailable"
         assert "无法开启" in capsys.readouterr().out
 
 
@@ -168,8 +182,8 @@ def test_agent_window_warns_once_per_job(tmp_path, capsys):
     assert capsys.readouterr().out.count(diag.WARNING) == 1
 
 
-@pytest.mark.parametrize("debug", [False, True])
-def test_agent_scopes_logging_to_worker_lifetime(tmp_path, monkeypatch, debug):
+@pytest.mark.parametrize("legacy", [None, "0", "1"])
+def test_agent_scopes_logging_to_worker_lifetime(tmp_path, monkeypatch, legacy):
     from contextlib import ExitStack
     from echo_eval import cloud_agent as agent
     config = agent.REPO_ROOT / "configs" / "device.yaml.example"
@@ -186,17 +200,28 @@ def test_agent_scopes_logging_to_worker_lifetime(tmp_path, monkeypatch, debug):
 
     def launch(args, **kwargs):
         assert "ECHO_EVAL_DIALOGUE_DEBUG_TIMING" not in kwargs["env"]
-        assert levels[-1] == ("DEBUG" if debug else "INFO")
+        assert levels[-1] == "DEBUG"
+        assert kwargs["env"][diag.TIMING_SETUP_ENV] == "enabled"
         return object()
 
     monkeypatch.setattr(agent.subprocess, "Popen", launch)
     monkeypatch.setattr(dt, "shell_bytes", shell)
     monkeypatch.delenv("ECHO_EVAL_DIALOGUE_DEBUG_TIMING", raising=False)
-    if debug:
-        monkeypatch.setenv("ECHO_EVAL_DIALOGUE_DEBUG_TIMING", "1")
+    if legacy is not None:
+        monkeypatch.setenv("ECHO_EVAL_DIALOGUE_DEBUG_TIMING", legacy)
     with ExitStack() as resources:
         agent.start_worker(None, job, tmp_path, config, tmp_path / "active.json", resources=resources)
-    assert levels == (["INFO", "DEBUG", "INFO"] if debug else ["INFO"])
+        assert levels == ["INFO", "DEBUG"]
+    assert levels == ["INFO", "DEBUG", "INFO"]
+
+
+@pytest.mark.parametrize("status", ["enabled", "already_enabled", "unavailable", "unexpected"])
+def test_setup_result_does_not_substitute_for_actual_text(monkeypatch, status):
+    monkeypatch.setenv(diag.TIMING_SETUP_ENV, status)
+    observation = diag.observe(META, [FINAL, OUTPUT])
+    assert observation["asr_log"] == diag.MISSING
+    assert observation.get("timing_log_setup") == (None if status == "unexpected" else status)
+    assert diag.observe(META, [FINAL, body(), OUTPUT])["asr_log"] == "有正文记录"
 
 
 def test_debug_respects_operator_change(monkeypatch):

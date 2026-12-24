@@ -79,7 +79,7 @@ def joined_parts(rows):
 
 @contextmanager
 def debug_timing(adb):
-    """Optional, non-persistent logcat level for the dialogue tag alone."""
+    """Temporarily enable dialogue payloads. Report setup separately from capture."""
     def read():
         return shell_bytes(adb, "getprop " + TAG, timeout=3).strip()
 
@@ -87,16 +87,26 @@ def debug_timing(adb):
     changed = False
     try:
         try:
-            previous = read()
+            try:
+                previous = read()
+            except errors:
+                # The worker normally reconnects TCP devices later. Do it here
+                # as well so a cold start cannot miss the logging setup.
+                if ":" not in adb.serial:
+                    raise
+                adb.connect(timeout_sec=5)
+                previous = read()
             if previous.upper() not in ("V", "VERBOSE", "D", "DEBUG"):
                 changed = True
                 shell_bytes(adb, "setprop " + TAG + " DEBUG", timeout=3)
                 if read().upper() != "DEBUG":
                     raise AdbError("设备未接受 DEBUG 日志级别")
-            print("已核对 AISF_VOICE_TIMING 调试级别，仍需确认应用实际输出正文。", flush=True)
+            status = "enabled" if changed else "already_enabled"
+            print("已核对 AISF_VOICE_TIMING 调试级别，等待设备返回识别和回复原文。", flush=True)
         except errors as exc:
-            print(f"无法开启语音调试日志，沿用当前采集方式。{exc}", flush=True)
-        yield
+            status = "unavailable"
+            print(f"[WARN] 无法开启语音调试日志，继续采集，部分评分可能缺少原文。{exc}", flush=True)
+        yield status
     finally:
         if changed:
             try:

@@ -149,6 +149,23 @@ class Simulation:
             assert read(self.batch/str(num)/"voice.json")["case_id"] == row["case_id"]
 
 
+@pytest.mark.parametrize("probes,ready", [
+    (["idle", "idle"], True), (["busy", "idle", "idle"], True),
+    (["idle", "race"], False), (["idle", "busy", "idle"], False),
+    (["offline"] * 3, False), (["busy"] * 3, False),
+])
+def test_last_close_needs_stable_idle_without_replay(tmp_path, monkeypatch, probes, ready):
+    sim = Simulation(tmp_path, monkeypatch, [("39", 2)])
+    sim.no_reply = {("39", 2)}
+    sim.probes = probes.copy()
+    sim.run()
+    assert sim.played == [("39", 1), ("39", 2)]
+    assert sim.state["phase_label"] == ("全部完成" if ready else "close 未确认")
+    assert sim.summary["failed"] == 1 and sim.exit_code == 1
+    assert read(sim.batch/"1"/"voice.json")["session_close"]["ok"] is False
+    assert sim.results[-1]["wake_handover"]["preflight_probes"]
+
+
 def test_overnight_63_cases(tmp_path, monkeypatch):
     cases = "14 101 164 238 312 343 418 473 514 603 680 717 811 865 914 44 105".split()
     lengths = [6,4,3,3,3,4,4,4,5,5,4,4,4,2,4,10,12,3,3,3,4,2,5,3,4,4,3,3,4,5,5,4,

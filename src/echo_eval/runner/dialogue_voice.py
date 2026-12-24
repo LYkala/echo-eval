@@ -934,6 +934,39 @@ def admitted_tail(events, wake):
     return None
 
 
+def final_idle_confirmed(monitor, start, result):
+    """Allow a new job to request a fresh wake. Never rewrite the failed close or answer."""
+    wake = result.get("wake_event") or {}
+    receipt = (result.get("session_close") or {}).get("receipt") or {}
+    if (result.get("wake_mode") != "adb" or not (result.get("adb_wake") or {}).get("ok")
+            or receipt.get("error") != "STOP_NOT_CONFIRMED" or start is None
+            or result.get("execution_outcome", result["outcome"]) not in
+            ("reply_unconfirmed", "asr_body_missing", "playback_end_unconfirmed", "reply_output_logged")):
+        return False
+    probes = []
+    result["wake_handover"] = dict(status="未确认空闲", preflight_probes=probes)
+    try:
+        cursor = monitor.mark()
+        if admitted_tail(monitor.items[start:cursor], wake) is None:
+            return False
+        for attempt in range(3):
+            if attempt:
+                time.sleep(1)
+            # Keep the original marker across probes so a wake between them invalidates the check.
+            status, end = probe_idle(monitor, wake, cursor, timeout=3)
+            probes.append(status)
+            if status in ("恢复期间设备或会话已变化", "探测进程不符"):
+                return False
+            if probes[-2:] == ["空闲", "空闲"]:
+                if admitted_tail(monitor.items[start:end], wake) is None:
+                    return False
+                result["wake_handover"].update(status="仅可请求新会话", recovery="idle_probe")
+                return True
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        probes.append(f"监控失败 {type(exc).__name__}")
+    return False
+
+
 def _closed_idle(previous):
     pid = (previous.get("wake_event") or {}).get("device_pid")
     close = previous.get("session_close") or {}
@@ -3205,6 +3238,11 @@ def run(args):
                     stopped = ""
                 if result.get("recovery_exhausted"):
                     stopped = "设备恢复超时，保留已播放轮次和未播清单"
+                elif (recovery and i == len(cases) and stopped == "close 未确认"
+                      and not dialogue_recovery.missing_turns(cases, records)
+                      and final_idle_confirmed(monitor, previous_start, result)):
+                    print("末例关闭未确认，保留失败记录。设备连续两次空闲，下一任务须重新唤醒。", flush=True)
+                    stopped = ""
                 elif recovery and i < len(cases) and result["outcome"] != "interrupted" and (
                         stopped or result["outcome"] in ("boundary_unconfirmed", "pid_changed", "capture_error")):
                     recovery.reason = stopped or result.get("error") or result["outcome"]

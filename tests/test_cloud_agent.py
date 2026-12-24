@@ -336,6 +336,7 @@ def test_resumable_worker_stops_when_claim_is_revoked(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("negotiated", "command"), [(False, "pause"), (True, "pause"), (True, None)])
 def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch, negotiated, command):
+    monkeypatch.setattr(cloud_agent, "AdbClient", lambda *a, **kw: pytest.fail("非主对话任务不应切换语音日志"))
     class Client:
         def download(self, job, kind, dest):
             assert kind == "dataset"

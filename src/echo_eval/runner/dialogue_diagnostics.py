@@ -1,5 +1,6 @@
 """Window-level observations, deliberately independent of formal scoring and playback control."""
 from math import isfinite
+import os
 
 from echo_eval.runner.dialogue_text import compact, text_events
 from echo_eval.runner.voice_clock import device_event_ms
@@ -8,6 +9,7 @@ from echo_eval.runner.voice_clock import device_event_ms
 COLUMNS = ("ASR日志状态", "窗口用户发言数", "疑似拆句", "关联首播的发言数",
            "窗口首次输出相对预计尾字(ms)", "明确关联输出相对预计尾字(ms)", "疑似提前播报")
 MISSING = "仅有ASR摘要，缺少原文"
+TIMING_SETUP_ENV = "ECHO_EVAL_TIMING_SETUP_RESULT"
 WARNING = "仅采到 ASR 摘要，暂时无法计算字准率。请先核对 AISF_VOICE_TIMING 调试输出和 ASR 文件。"
 
 
@@ -65,8 +67,12 @@ def observe(meta, events):
         state = "部分终稿仅有摘要"
     else:
         state = "有正文记录"
-    return dict(asr_log=state, user_turns=len(finals), linked_turns=len({k for _, k in linked}),
-                first_output_delta_ms=relative(outputs), linked_output_delta_ms=relative(linked))
+    result = dict(asr_log=state, user_turns=len(finals), linked_turns=len({k for _, k in linked}),
+                  first_output_delta_ms=relative(outputs), linked_output_delta_ms=relative(linked))
+    setup = os.environ.get(TIMING_SETUP_ENV)
+    if setup in ("enabled", "already_enabled", "unavailable"):
+        result["timing_log_setup"] = setup
+    return result
 
 
 def values(row):

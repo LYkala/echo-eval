@@ -171,6 +171,7 @@ def test_audio_settings_mask_and_preserve_key(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("cloud_audio", [True, False])
 def test_worker_selects_cloud_audio_only_when_configured(tmp_path, monkeypatch, cloud_audio):
+    monkeypatch.setattr(cloud_agent, "AdbClient", Mock(side_effect=cloud_agent.AdbError("offline")))
     client = Mock()
     client.post.return_value = {}
     job = dict(id="job_test", extension=".zip", claimId="test", taskType="dialogue-voice", backend="vl")
@@ -185,6 +186,7 @@ def test_worker_selects_cloud_audio_only_when_configured(tmp_path, monkeypatch, 
                                  tmp_path/"marker.json", ("http://127.0.0.1:18181/v1", "short-lived-token"),
                                  resources=resources)
     env = launch.call_args.kwargs["env"]
+    assert env["ECHO_EVAL_TIMING_SETUP_RESULT"] == "unavailable"
     profiles = json.loads(Path(env["VL_EVAL_CONFIG"]).read_text("utf8"))["models"]
     assert "vl_eval" in profiles
     if cloud_audio:
@@ -320,6 +322,7 @@ def test_offline_worker_stops_after_grace(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("strategy", [None, "auto", "balanced", "three-first"])
 def test_voiceprint_job_reaches_runner_only_when_requested(tmp_path, monkeypatch, strategy):
+    monkeypatch.setattr(cloud_agent, "AdbClient", Mock(side_effect=cloud_agent.AdbError("offline")))
     job = dict(id="job_test", extension=".zip", claimId="test", taskType="dialogue-voice", backend="vl")
     if strategy:
         job["params"] = dict(dialogue_voiceprint=True, voiceprint_grouping=strategy)

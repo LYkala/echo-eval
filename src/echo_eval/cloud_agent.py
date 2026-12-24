@@ -389,14 +389,6 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
     if command == "pause" or supports_resume:
         (folder / "pause").touch()
     check_stop()
-    if voice and env.pop("ECHO_EVAL_DIALOGUE_DEBUG_TIMING", None) == "1":
-        # Keep the undo action in the parent, even when a stop kills the capture worker.
-        from echo_eval.runner.dialogue_text import debug_timing
-        try:
-            adb = AdbClient(cfg.adb.resolved_serial, cfg.adb.adb_path)
-            resources.enter_context(debug_timing(adb))
-        except AdbError:
-            agent_log("未能初始化调试日志，沿用当前采集方式。", level="WARN")
     write_json(marker, {"job": job, "state": "executing", "parentBound": bool(_worker_job_handle)})
     if plan := job.get("background"):
         agent_log(f"任务 {job['id']}：正在同一台 S50 上启动 {len(plan['lanes'])} 路常驻背景流。")
@@ -419,6 +411,19 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
             lambda: notify(client, "progress", job), agent_log))
         if command == "pause":
             (folder / "pause").touch()
+        check_stop()
+    if voice:
+        # Check the target environment after any APK switch. Keep restoration in
+        # the parent so cancellation or a failed worker launch also unwinds it.
+        from echo_eval.runner.dialogue_text import debug_timing
+        from echo_eval.runner.dialogue_diagnostics import TIMING_SETUP_ENV
+        env.pop("ECHO_EVAL_DIALOGUE_DEBUG_TIMING", None)
+        try:
+            adb = AdbClient(cfg.adb.resolved_serial, cfg.adb.adb_path)
+            env[TIMING_SETUP_ENV] = resources.enter_context(debug_timing(adb))
+        except AdbError:
+            env[TIMING_SETUP_ENV] = "unavailable"
+            agent_log("无法初始化主对话日志，部分评分可能缺少原文。", level="WARN")
         check_stop()
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     if os.name == "nt" and os.environ.get(SESSION_ENV):

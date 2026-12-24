@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from echo_eval import cloud_agent
+from echo_eval.runner import dialogue_text, dialogue_diagnostics
 from echo_eval.s50_local import cloud, environment, releases
 from echo_eval.s50_local.catalog import Stop, TARGETS, identify, catalog
 from echo_eval.s50_local.device import State
@@ -15,6 +16,14 @@ from test_s50_local import Sim
 @pytest.fixture
 def setup(tmp_path,monkeypatch):
     device = Sim()
+    device.log_levels = ["INFO"]
+    def log_shell(adb, command, timeout):
+        assert adb is device
+        if command.startswith("getprop"):
+            return device.log_levels[-1]
+        device.log_levels.append(command.split()[-1])
+    monkeypatch.setattr(cloud_agent,"AdbClient",lambda *_:device)
+    monkeypatch.setattr(dialogue_text,"shell_bytes",log_shell)
     device.permissions = lambda: (True,True)
     device.guard = lambda: None
     monkeypatch.setattr(cloud,"STATE",tmp_path/"state")
@@ -47,6 +56,8 @@ def test_keep_scored_worker_and_restore(setup,monkeypatch,tmp_path,code):
     else:
         csv.write_text("language\n"+code+"\n")
     def launch(args,**options):
+        assert device.log_levels == ["INFO", "DEBUG"]
+        assert options["env"][dialogue_diagnostics.TIMING_SETUP_ENV] == "enabled"
         assert "echo_eval.runner.cloud_voice" in args and "--no-quality" not in args
         assert args[-2:]==["--wake-mode","adb"]
         assert device.state()== (State(*TARGETS[code]) if code else original)
@@ -56,6 +67,7 @@ def test_keep_scored_worker_and_restore(setup,monkeypatch,tmp_path,code):
         assert start(tmp_path,job,stack,lambda *a,**kw:dict(command=None))=="launched"
         assert cloud.pending()==bool(code)
     assert not cloud.pending() and device.state()==original
+    assert device.log_levels == ["INFO", "DEBUG", "INFO"]
     if not code:
         assert device.history==[]
 
@@ -94,6 +106,7 @@ def test_failed_or_cancelled_job(setup,monkeypatch,tmp_path,problem):
                 assert problem=="worker"
                 raise RuntimeError("interrupt")
     assert device.state()==original and not cloud.pending()
+    assert device.log_levels == (["INFO", "DEBUG", "INFO"] if problem in ("spawn", "worker") else ["INFO"])
 
 
 def test_crash_recovery_pinned_to_device(setup):

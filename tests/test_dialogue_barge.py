@@ -237,6 +237,7 @@ def test_agent_transfers_plan_without_changing_unattended_mode(tmp_path, monkeyp
     from contextlib import ExitStack
     from echo_eval import cloud_agent
     from echo_eval.runner import cloud_voice
+    monkeypatch.setattr(cloud_agent, "AdbClient", Mock(side_effect=cloud_agent.AdbError("offline")))
     job = dict(id="job_test", extension=".zip", claimId="test", taskType="dialogue-voice",
                backend="vl", params=dict(dialogue_adb_wake=True, dialogue_barge=PLAN))
     client = Mock()
