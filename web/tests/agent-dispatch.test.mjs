@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { symlink } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
@@ -27,6 +29,7 @@ const updates = await import("../src/app/api/assistant-update/route.ts");
 const agentConfig = await import("../src/app/api/config/agent/route.ts");
 const { updateDir, lastUpdate, maxApkBytes } = await import("../src/lib/assistant-update.ts");
 const runs = await import("../src/app/api/runs/route.ts");
+const dialogueDatasets = await import("../src/app/api/datasets/dialogue/route.ts");
 const runControl = await import("../src/app/api/runs/[id]/route.ts");
 const { nextBeijingStart } = await import("../src/lib/run-schedule.ts");
 const reruns = await import("../src/app/api/runs/[id]/rerun/route.ts");
@@ -755,4 +758,133 @@ test("APK catalog excludes Windows packages and retires the old Agent URL", asyn
   assert.equal(legacy.status, 404);
   assert.equal(legacy.headers.has("Content-Disposition"), false);
   assert.equal((await apkLibrary.GET(new Request(url))).status, 401);
+});
+
+const languageCaps = { s50Environment: true, dialogueBarge: true };
+const languageStep = language => ({
+  language, datasetId: "voice_" + language, environment: "builtin", caseId: language + "1",
+});
+const sequenceRequest = (languages, overrides = {}) => runs.POST(request({
+  agentId: "s50-a", datasetId: "voice_" + languages[0], backend: "mock",
+  params: {dialogue_adb_wake: true}, dialogueSequence: languages.map(languageStep), ...overrides,
+}));
+
+async function languageDevices(t) {
+  const connections = await devices(t);
+  await symlink(path.resolve(import.meta.dirname, "../../src"), path.join(process.env.ECHO_EVAL_ROOT, "src"), "junction");
+  await connections.a("heartbeat", languageCaps);
+  await connections.b("heartbeat", languageCaps);
+  const root = datasetsRoot();
+  execFileSync(process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3"), ["-c", `
+from pathlib import Path
+import sys, zipfile
+for lang in ["zh","en","ar","mixed"]:
+    d = Path(sys.argv[1]) / ("voice_"+lang)
+    d.mkdir(parents=True)
+    with zipfile.ZipFile(d/"dataset.zip","w") as z:
+        a,b=("en","ar") if lang=="mixed" else (lang,lang)
+        z.writestr("cases.csv", f"id,turn,language,expected_text\\n{a}1,1,{a},hello\\n{b}2,1,{b},hello\\n{b}2,2,{b},again\\n")
+`, root]);
+  for (const lang of ["zh","en","ar","mixed"]) {
+    const id = "voice_" + lang;
+    const file = path.join(root, id, "dataset.zip");
+    const sha256 = createHash("sha256").update(await readFile(file)).digest("hex");
+    await writeFile(path.join(root, id, "meta.json"), JSON.stringify({
+      id, kind: "dialogue-voice", name: "opaque-" + sha256.slice(0,8), sha256, filename: "dataset.zip",
+    }));
+  }
+  return connections;
+}
+
+async function finishLanguage(a, job, passed = true, extra = {}) {
+  const row = {case_id: job.caseId, status: passed ? "passed" : "failed", device_status: "done"};
+  return a("finish", { id: job.id, claimId: job.claimId, exitCode: passed ? 0 : 1,
+    results: [{case_id: job.caseId, passed}], progress: {phase: "finished", phase_label: "全部完成", cases: [row]}, ...extra });
+}
+
+test("language picker uses the manifest, runs one language normally and rejects bad groups atomically", async t => {
+  const {a} = await languageDevices(t);
+  const {items} = await (await dialogueDatasets.GET()).json();
+  assert.deepEqual(items.map(i => i.language).sort(), ["ar","en","zh"]);
+  for (const row of items) assert.equal(row.firstCase, row.language + "1");
+  for (const wrong of [languageStep("zh"), {...languageStep("en"), datasetId:"voice_ar"},
+      {...languageStep("en"), datasetId:"voice_mixed"}, {...languageStep("ar"), caseId:"bad"}]) {
+    assert.equal((await sequenceRequest(["zh"], {dialogueSequence:[languageStep("zh"),wrong]})).status,409);
+  }
+  assert.equal((await sequenceRequest(["zh","ar"], {params:{dialogue_voiceprint:true}})).status,400);
+  assert.equal((await sequenceRequest(["zh","ar"], {params:{dialogue_barge:{policy:"second",turns:[],delayMs:1000,windowMs:1500}}})).status,409);
+  assert.equal((await a("claim",languageCaps)).job, null);
+  const created = await (await sequenceRequest(["en"])).json();
+  assert.equal(created.sequence, undefined);
+  const {job} = await a("claim",languageCaps);
+  assert.equal(job.caseId,"en1");
+  await finishLanguage(a,job);
+  assert.equal((await a("claim",languageCaps)).job, null);
+});
+
+test("all language pairs and the full group advance once on the same device, including scored failures", async t => {
+  const {a,b} = await languageDevices(t);
+  for (const langs of [["zh","en"],["zh","ar"],["en","ar"],["zh","en","ar"]]) {
+    const response = await sequenceRequest(langs);
+    assert.equal(response.status,200);
+    const first = await response.json();
+    const ids = first.sequence.steps.map(s => s.id);
+    assert.equal(ids.length,langs.length);
+    assert.equal((await active("s50-a",ids[1])).job.id,ids[0]);
+    assert.equal((await b("claim",languageCaps)).job,null);
+    for (const [index,id] of ids.entries()) {
+      assert.equal((await active("s50-a",ids[0])).job.id,id);
+      assert.equal((await a("claim",{s50Environment:false})).job,null);
+      const {job} = await a("claim",languageCaps);
+      assert.equal(job.id,id);
+      assert.equal(job.caseId,langs[index]+"1");
+      assert.equal(job.params.dialogue_environment,"builtin");
+      assert.equal((await a("claim",languageCaps)).job,null);
+      assert.equal((await sequenceRequest(["zh","en"])).status,409);
+      await finishLanguage(a,job,index !== 0);
+      await finishLanguage(a,job,index !== 0);
+    }
+    assert.equal((await a("claim",languageCaps)).job,null);
+  }
+});
+
+test("stop, incomplete results, or restore failure cancel remaining languages without a claim", async t => {
+  const {a} = await languageDevices(t);
+  for (const mode of ["stop","incomplete","restore","queued"]) {
+    const head = await (await sequenceRequest(["zh","en","ar"])).json();
+    const tail = head.sequence.steps.slice(1);
+    if (mode === "queued") cancelJob(head.id);
+    else {
+      const {job} = await a("claim",languageCaps);
+      if (mode === "stop") cancelJob(job.id);
+      await finishLanguage(a,job,false,mode === "incomplete" ? {results:[]} :
+        mode === "restore" ? {exitCode:2,error:"restore failed"} : {});
+    }
+    for (const s of tail) assert.equal(readJob(s.id).status,"cancelled");
+    assert.equal((await a("claim",languageCaps)).job,null);
+  }
+});
+
+test("only the first language has an appointment, later jobs use immutable snapshots", async t => {
+  t.mock.timers.enable({apis:["Date"], now:due - 60_000});
+  const {a} = await languageDevices(t);
+  const schedulePair = async () => (await sequenceRequest(["zh","en"],{scheduledAt:overnight})).json();
+  const cancelled = await schedulePair();
+  assert.equal((await cancelAppointment(cancelled.id)).status,200);
+  assert.equal(readJob(cancelled.sequence.steps[1].id).status,"cancelled");
+  const first = await schedulePair();
+  const second = first.sequence.steps[1];
+  assert.equal((await active("s50-a")).job,null);
+  assert.equal((await a("claim",languageCaps)).job,null);
+  await rm(path.join(datasetsRoot(),"voice_en"),{recursive:true});
+  t.mock.timers.setTime(due);
+  const {job} = await a("claim",languageCaps);
+  assert.equal(job.id,first.id);
+  t.mock.timers.setTime(due+3600000);
+  await a("heartbeat",languageCaps);
+  await finishLanguage(a,job);
+  const follow = (await a("claim",languageCaps)).job;
+  assert.equal(follow.id,second.id);
+  assert.equal(createHash("sha256").update(readFileSync(readJob(second.id).datasetSourcePath)).digest("hex"),follow.datasetSha256);
+  await finishLanguage(a,follow);
 });

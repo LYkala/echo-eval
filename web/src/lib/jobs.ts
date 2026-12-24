@@ -1,3 +1,4 @@
+import type { DialogueSelection } from "./dialogue-sequence";
 import { requireRelease } from "./s50-releases";
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import fs from "fs";
@@ -115,6 +116,11 @@ export type JobProgress = {
 };
 
 export type JobMeta = {
+  sequence?: {
+    index: number;
+    steps: { id: string; language: DialogueSelection["language"]; count: number }[];
+    waiting: boolean;
+  };
   voiceScoringByAttempt?: Record<number, VoiceScoringSignal>;
   taskType?: "sec-control" | "dialogue-voice" | "agent-task";
   evaluationLabel?: EvaluationLabel;
@@ -281,6 +287,9 @@ function expireMissedStart(job: JobMeta) {
 
 export function reconcileOfflineAgentJobs() {
   for (const job of storedRunJobs()) {
+    // A restart between the terminal write and the next release must neither
+    // lose the sequence nor replay a completed language.
+    if (job.sequence?.waiting) reconcileSequenceStep(job);
     expireMissedStart(job);
     if (job.remote && job.status === "running") reconcileStaleRunningJob(job);
   }
@@ -343,8 +352,37 @@ function schedulePendingReviews(job: JobMeta) {
   scheduleAsrReviews(job, { read: readStoredRunJob, save: persistJob });
 }
 
+function reconcileSequenceStep(job: JobMeta) {
+  const seq = job.sequence;
+  if (!seq?.waiting || job.status !== "queued") return;
+  const previous = readStoredRunJob(seq.steps[seq.index - 1].id);
+  const linked = previous?.sequence?.steps[seq.index]?.id === job.id &&
+    previous.remote?.targetAgentId === job.remote?.targetAgentId && previous.remote?.attempt === 1;
+  if (linked && previous.remote?.command !== "stop" &&
+      ["running", "scheduled", "queued"].includes(previous.status)) return;
+  seq.waiting = false;
+  // A failed answer is a valid result. An interrupted capture, failed
+  // environment restore, or stop command must never launch another language.
+  if (linked && ["passed", "failed"].includes(previous.status) && hasCompletedRun(previous) &&
+      previous.progress?.total === seq.steps[seq.index - 1].count &&
+      previous.progress?.phase_label === "全部完成" && previous.remote?.command !== "stop") {
+    job.note = "上一语种已完成，等待同一台设备领取";
+  } else {
+    job.status = "cancelled";
+    job.finishedAt = beijingIsoTimestamp();
+    job.note = "前一语种已停止、异常或未跑完，本语种未执行";
+  }
+  writeJob(job);
+}
+
 export function writeJob(job: JobMeta): void {
   persistJob(job);
+  const seq = job.sequence;
+  if (seq && job.remote?.attempt === 1 && (job.finishedAt || job.remote.command === "stop")) {
+    const next = seq.steps[seq.index + 1];
+    const child = next && readStoredRunJob(next.id);
+    if (child?.sequence?.waiting) reconcileSequenceStep(child);
+  }
   const remote = job.remote;
   if (job.status !== "running" && remote?.agentId && remote.claimId &&
       runConfirmations.get(remote.agentId)?.claimId === remote.claimId) {
@@ -926,6 +964,7 @@ export function jobTargetsAgent(job: JobMeta, agentId: string): boolean {
 
 function* activeRunJobs(agentId?: string, forDispatch = false): Generator<JobMeta> {
   for (const job of storedRunJobs()) {
+    if (job.sequence?.waiting) continue;
     // An appointment never reserves the device. Only the nominated Agent's
     // signal/claim can see it, and only during its start window.
     if (job.status === "scheduled") {
@@ -1026,6 +1065,7 @@ function summarizeJobs(jobs: JobMeta[], datasetLabels: Map<string, EvaluationLab
     return {
       id: job.id,
       datasetName: job.datasetName,
+      sequence: job.sequence,
       evaluationLabel,
       isDialogue,
       dialogue: dialogue && {
@@ -1095,6 +1135,7 @@ export function hasActiveRunJob(): boolean {
 
 export function readActiveRunJob(id?: string, agentId?: string): {job: JobMeta | null; busy?: boolean; reason?: string} {
   let job = id ? readStoredRunJob(id) : findActiveRunJob(agentId);
+  if (job?.sequence?.waiting) job = null;
   if (agentId && id && (!job || !jobTargetsAgent(job, agentId) || !["running", "queued"].includes(job.status))) {
     job = findActiveRunJob(agentId);
   }
@@ -1276,7 +1317,44 @@ export function ensureDemoJob(opts?: { force?: boolean }): JobMeta {
   return job;
 }
 
+// The existing single-process dispatch lock is synchronous. Snapshot every
+// language before publishing the head; the other jobs cannot be claimed yet.
+function queueDialogueSequence(head: JobMeta, selections: DialogueSelection[]) {
+  const steps = selections.map(({language, count}, index) => ({
+    id: index ? newJobId() : head.id, language, count,
+  }));
+  const jobs: JobMeta[] = [];
+  const created: string[] = [];
+  try {
+    for (const [index, choice] of selections.entries()) {
+      const { meta, absolutePath } = resolveDownload(choice.datasetId);
+      if (meta.kind !== "dialogue-voice" || meta.sha256 !== choice.sha256) throw Error("数据集已变化，请重新选择");
+      const id = steps[index].id;
+      const dir = jobDir(id);
+      fs.mkdirSync(dir);
+      created.push(dir);
+      const snapshot = path.join(dir, "dataset.zip");
+      fs.copyFileSync(absolutePath, snapshot);
+      jobs.push({
+        ...head, id, datasetId: meta.id, datasetName: meta.name, datasetSha256: meta.sha256,
+        evaluationLabel: meta.label, datasetSourcePath: snapshot, logPath: path.join(dir, "run.log"),
+        caseId: choice.caseId || null, params: { ...head.params, dialogue_environment: choice.environment },
+        sequence: { steps, index, waiting: index > 0 },
+        status: index ? "queued" : head.status, scheduledAt: index ? undefined : head.scheduledAt,
+        note: index ? "等待上一语种完成" : head.scheduledAt ? head.note : "已提交多语言连续测试，可关闭网页",
+      });
+    }
+    for (let i = jobs.length - 1; i >= 0; i--) persistJob(jobs[i]);
+  } catch (error) {
+    for (const dir of created) fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  notifyAgentGateway("job");
+  return jobs[0];
+}
+
 export function createAndStartJob(opts: {
+  sequence?: DialogueSelection[];
   scheduledAt?: string;
   datasetId: string;
   agentId?: string;
@@ -1345,9 +1423,8 @@ export function createAndStartJob(opts: {
   } else if (targetAgentId) assertDeviceAvailable(targetAgentId);
   const id = newJobId();
   const dir = jobDir(id);
-  ensureDir(dir);
   const datasetSourcePath = path.join(dir, `dataset${path.extname(datasetPath).toLowerCase()}`);
-  fs.copyFileSync(datasetPath, datasetSourcePath);
+  if (opts.sequence && ds.sha256 !== opts.sequence[0].sha256) throw Error("数据集已变化，请重新选择");
   const logPath = path.join(dir, "run.log");
   if (ds.kind === "dialogue-voice") params.dialogue_adb_wake ??= true;
   else if (targetAgentId) {
@@ -1377,6 +1454,14 @@ export function createAndStartJob(opts: {
     job.status = "scheduled";
     job.scheduledAt = scheduledAt;
     job.note = `仅执行一次，预约后可关闭网页。请保持 Agent 在线并连接 S50。设备忙碌或离线时最多等待 ${startGraceMinutes} 分钟。`;
+  }
+  if (opts.sequence && opts.sequence.length > 1) {
+    ensureDir(jobsRoot());
+    return queueDialogueSequence(job, opts.sequence);
+  }
+  ensureDir(dir);
+  fs.copyFileSync(datasetPath, datasetSourcePath);
+  if (job.status === "scheduled") {
     persistJob(job);
     return job;
   }
@@ -1654,6 +1739,7 @@ export function rerunJobOverwrite(
     recountJob(job, results.filter((row) => !rerunIds.has(row.case_id)));
     job.remote = { attempt: (job.remote?.attempt ?? 0) + 1, caseIds, targetAgentId };
     job.status = "queued";
+    delete job.sequence; // An explicit rerun only replaces this language's results.
     delete job.scheduledAt;
     job.completed = false;
     job.startedAt = job.finishedAt = job.error = undefined;
@@ -1999,6 +2085,7 @@ export function cancelJob(id: string, options?: { includeAgentTasks?: boolean; s
   if (options?.scheduleOnly && job.status !== "scheduled") throw new Error("预约状态已变化，请刷新后查看任务");
   if (job.demo || !["scheduled", "queued", "running"].includes(job.status)) return job;
   if (job.remote) {
+    if (job.sequence) job.sequence.waiting = false;
     const alreadyStopping = job.remote.command === "stop";
     if (job.status === "queued" || job.status === "scheduled") {
       job.status = "cancelled";
@@ -2038,7 +2125,7 @@ export function cancelJob(id: string, options?: { includeAgentTasks?: boolean; s
 export function setJobPaused(id: string, paused: boolean): JobMeta | null {
   const job = readJob(id);
   if (!job) return null;
-  if (!job.pauseSupported || job.demo || !["queued", "running"].includes(job.status)) {
+  if (job.sequence?.waiting || !job.pauseSupported || job.demo || !["queued", "running"].includes(job.status)) {
     throw new Error("当前任务无法暂停或继续");
   }
   if (paused && ["judging", "finished"].includes(job.progress?.phase || "")) {

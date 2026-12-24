@@ -43,7 +43,7 @@ export function RunAutoRefresh({ enabled, interval = 1500 }: { enabled: boolean;
 
 export function RunTaskControls({ job, phase, disabled, onUpdate, scheduled }: {
   scheduled?: boolean;
-  job: Pick<JobMeta, "id" | "pauseSupported" | "pauseState" | "recoveryState">;
+  job: Pick<JobMeta, "id" | "sequence" | "pauseSupported" | "pauseState" | "recoveryState">;
   phase?: string;
   disabled?: boolean;
   onUpdate?: (job: JobMeta) => void;
@@ -52,6 +52,7 @@ export function RunTaskControls({ job, phase, disabled, onUpdate, scheduled }: {
   const [pending, setPending] = useState<"pause" | "resume" | "stop" | null>(null);
   const [error, setError] = useState("");
   const wantsResume = job.pauseState === "pausing" || job.pauseState === "paused";
+  const hasNext = job.sequence && job.sequence.index + 1 < job.sequence.steps.length;
   const deviceDone = phase === "judging" || phase === "finished";
   const stopPending = job.recoveryState === "stop_pending";
   const busy = !!pending || disabled || stopPending;
@@ -78,14 +79,14 @@ export function RunTaskControls({ job, phase, disabled, onUpdate, scheduled }: {
     <div className="space-y-1">
       <RunAutoRefresh key={job.id} enabled={!onUpdate} interval={scheduled ? 15000 : undefined} />
       <div className="flex flex-wrap gap-2">
-        {!scheduled && job.pauseSupported && (wantsResume || !deviceDone) && (
+        {!scheduled && !job.sequence?.waiting && job.pauseSupported && (wantsResume || !deviceDone) && (
           <Button type="button" variant="outline" disabled={busy || job.pauseState === "resuming"}
             onClick={() => void send(wantsResume ? "resume" : "pause")}>
             {wantsResume ? "继续测试" : "暂停测试"}
           </Button>
         )}
         <Button type="button" variant={scheduled ? "outline" : "destructive"} disabled={busy} onClick={() => void send("stop")}>
-          {scheduled ? (pending ? "取消中…" : "取消预约") : pending === "stop" || stopPending ? "正在停止…" : "停止测试"}
+          {scheduled ? (pending ? "取消中…" : hasNext ? "取消整组预约" : "取消预约") : pending === "stop" || stopPending ? "正在停止…" : hasNext ? "停止本项及后续语种" : "停止测试"}
         </Button>
       </div>
       {stopPending ? <p role="status" className="text-xs text-muted-foreground">已提交停止指令，等待现场 Agent 确认。</p>

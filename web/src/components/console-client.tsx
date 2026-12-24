@@ -1,5 +1,8 @@
 "use client";
 
+import { DialogueSequencePicker, SequenceLinks, languageNames } from "@/components/dialogue-sequence";
+import type { DialogueStep } from "@/lib/dialogue-sequence";
+
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -97,6 +100,7 @@ type CaseMetrics = {
 };
 
 type Job = {
+  sequence?: JobMeta["sequence"];
   taskType?: string;
   voiceMetrics?: [string, string, string?][];
   voiceScoring?: VoiceScoringStatus;
@@ -335,6 +339,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const [bargeTurns, setBargeTurns] = useState("2");
   const [bargeDelay, setBargeDelay] = useState("3000");
   const [bargeWindow, setBargeWindow] = useState("2000");
+  const [byLanguage, setByLanguage] = useState(false);
+  const [languageSteps, setLanguageSteps] = useState<DialogueStep[]>([]);
   const [environment, setEnvironment] = useState("");
   const [releases, setReleases] = useState<{id:string;site:string;app:{label:string};reason:string}[]>([]);
   const [dialogueAdbWake, setDialogueAdbWake] = useState(true);
@@ -538,7 +544,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const libraryVoices = ttsLibrary?.voices || [];
   const asrActive = params.recording_enabled && params.asr_enabled && !params.use_text_interface;
   const wakeActive = params.wake_enabled && !params.use_text_interface;
-  const voiceSelected = datasets.find(d => d.id === datasetId)?.kind === "dialogue-voice";
+  const voiceSelected = byLanguage || datasets.find(d => d.id === datasetId)?.kind === "dialogue-voice";
   useEffect(() => {
     setEnvironment("");
     if (!cloud || !voiceSelected || !selectedAgent?.s50Environment) return;
@@ -1183,6 +1189,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   }
   const deviceBlock = getDeviceBlock();
   const deviceHelp = deviceBlock?.reason;
+  const missingSelection = byLanguage && (!languageSteps.length || !selectedAgent?.s50Environment);
+  const sequenceSummary = languageSteps.map(s => languageNames[s.language] + " · " +
+    (datasets.find(d => d.id === s.datasetId)?.name || s.datasetId) +
+    (s.caseId ? " · 用例 " + s.caseId : " · 全部用例")).join(" → ");
 
   const datasetPicker = (
     <div className="space-y-2">
@@ -1326,7 +1336,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       setMsg("主对话追问等待秒数必须是正整数");
       return;
     }
-    if (!demo && cloud && voiceSelected && environment && (!selectedAgent?.s50Environment || voiceprint || !dialogueAdbWake)) {
+    if (!demo && cloud && voiceSelected && (environment || byLanguage) && (!selectedAgent?.s50Environment || (!byLanguage && (voiceprint || !dialogueAdbWake)))) {
       setMsg("请确认新版 Agent 已在线，启用 ADB 唤醒并关闭声纹注册，或关闭自动切换。");
       return;
     }
@@ -1374,8 +1384,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
           demo
             ? { demo: true }
             : {
-                datasetId,
-                caseId: caseId || null,
+                ...(byLanguage ? { datasetId: languageSteps[0]?.datasetId, dialogueSequence: languageSteps } :
+                  { datasetId, caseId: caseId || null }),
                 backend: voiceSelected || (params.recording_enabled && modelJudgeEnabled) ? "vl" : "mock",
                 ...(cloud ? { agentId: selectedAgentId, scheduledAt } : {}),
                 ...(cloud && !voiceSelected ? { concurrency: Number(concurrency) } : {}),
@@ -1386,10 +1396,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   ...(showAsrSemantic ? { asr_semantic_enabled: params.recording_enabled && params.asr_semantic_enabled } : {}),
                   ...(!voiceSelected && !params.use_text_interface ? { wake_enabled: params.wake_enabled } : {}),
                   ...(!voiceSelected && wakeActive ? { wake_check_enabled: params.recording_enabled && params.wake_check_enabled } : {}),
-                  ...(cloud && voiceSelected && voiceprint ? {dialogue_voiceprint: true, voiceprint_grouping: voiceprintGrouping} : {}),
+                  ...(cloud && voiceSelected && !byLanguage && voiceprint ? {dialogue_voiceprint: true, voiceprint_grouping: voiceprintGrouping} : {}),
                   ...(barge ? {dialogue_barge: barge} : {}),
-                  ...(cloud && voiceSelected && environment ? {dialogue_environment:environment} : {}),
-                  ...(cloud && voiceSelected ? {dialogue_adb_wake: dialogueAdbWake} : {}),
+                  ...(cloud && voiceSelected && !byLanguage && environment ? {dialogue_environment:environment} : {}),
+                  ...(cloud && voiceSelected ? {dialogue_adb_wake: byLanguage || dialogueAdbWake} : {}),
                   ...(cloud && voiceSelected && voiceVideo !== "agent" ? {dialogue_case_video: voiceVideo === "on"} : {}),
                   ...(cloud && voiceSelected && voiceQuiet ? {dialogue_reply_quiet_sec: Number(voiceQuiet)} : {}),
                   mos_enabled: params.mos_enabled,
@@ -1462,19 +1472,19 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               )}
               <Button
                 type="button"
-                disabled={busy || scheduling || runRunning || calibrateRunning || needsAudioLibrary || !!deviceBlock}
+                disabled={busy || scheduling || runRunning || calibrateRunning || needsAudioLibrary || !!deviceBlock || missingSelection}
                 title={deviceHelp ?? (needsAudioLibrary ? "请先预合成语音库音色" : calibrateRunning ? "请先停止预置校准" : undefined)}
                 onClick={() => void startRun(false)}
               >
-                <Play aria-hidden="true" className="size-4" />{busy ? "处理中…" : "开始测试"}
+                <Play aria-hidden="true" className="size-4" />{busy ? "处理中…" : byLanguage && languageSteps.length > 1 ? "开始连续测试" : "开始测试"}
               </Button>
             </>
           ) : undefined}
         />
         {section === "run" && cloud && scheduling && (
           <RunSchedule busy={busy}
-            disabled={!datasetId || needsAudioLibrary || calibrateRunning || !!getDeviceBlock(true)}
-            summary={[selectedAgentId || "请选择现场设备", datasets.find(d => d.id === datasetId)?.name || "请选择测试集",
+            disabled={(byLanguage ? missingSelection : !datasetId) || needsAudioLibrary || calibrateRunning || !!getDeviceBlock(true)}
+            summary={byLanguage ? [selectedAgentId, sequenceSummary].join(" · ") : [selectedAgentId || "请选择现场设备", datasets.find(d => d.id === datasetId)?.name || "请选择测试集",
               caseId ? `用例 ${caseId}` : "全部用例"].join(" · ")}
             onSchedule={time => void startRun(false, time)}
           />
@@ -2060,7 +2070,17 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               <CardDescription>扬声器请朝向设备麦克风。参数只影响本次任务。</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              {datasetPicker}
+              {cloud && <div role="group" aria-label="开测方式" className="flex flex-wrap gap-2">
+                <Button type="button" size="sm" variant={byLanguage ? "outline" : "default"} disabled={busy}
+                  aria-pressed={!byLanguage} onClick={() => { setByLanguage(false); setMsg(""); }}>单个数据集</Button>
+                <Button type="button" size="sm" variant={byLanguage ? "default" : "outline"} disabled={busy}
+                  aria-pressed={byLanguage} onClick={() => {
+                    if (!byLanguage) { setLanguageSteps([]); setByLanguage(true); setMsg(""); }
+                  }}>多语言连续测试</Button>
+              </div>}
+              {byLanguage
+                ? <DialogueSequencePicker steps={languageSteps} onChange={setLanguageSteps} releases={releases} disabled={busy} />
+                : datasetPicker}
               {cloud ? (
                 <CloudDeviceSelect
                   id="run-agent"
@@ -2085,7 +2105,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               ) : null}
               {cloud && !voiceSelected && <ConcurrencyInput value={concurrency} onChange={setConcurrency} disabled={busy} />}
             <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
+              {!byLanguage && <div className="space-y-2">
                 <Label htmlFor="case">用例编号（默认空=跑全部）</Label>
                 <Input
                   id="case"
@@ -2093,19 +2113,23 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   onChange={(e) => setCaseId(e.target.value)}
                   placeholder="留空跑全部；也可填单个编号"
                 />
-              </div>
-              {voiceSelected ? <div className="space-y-2">
+              </div>}
+              {voiceSelected ? <div className={byLanguage ? "space-y-2 sm:col-span-2" : "space-y-2"}>
                 <p className="text-sm">主对话语音批测使用数据集原声。现场 Agent 录音并评分，数据按轮回传。</p>
                 {cloud && <>
                   <label className="flex items-center gap-2 text-sm font-medium">
-                    <input type="checkbox" role="switch" checked={dialogueAdbWake}
+                    <input type="checkbox" role="switch" checked={byLanguage || dialogueAdbWake} disabled={byLanguage}
                       onChange={e => setDialogueAdbWake(e.target.checked)} aria-describedby="dialogue-wake-help"/>
                     ADB 唤醒
                   </label>
                   <p id="dialogue-wake-help" className="text-xs text-muted-foreground">
-                    {dialogueAdbWake ? "每个用例开始时调用一次 ADB，跳过唤醒词播放。" : "每个用例开始时只播放语音唤醒词。"}
+                    {byLanguage || dialogueAdbWake ? "每个用例开始时调用一次 ADB，跳过唤醒词播放。" : "每个用例开始时只播放语音唤醒词。"}
                   </p>
-                  <div className="space-y-2 rounded-lg border bg-muted/30 p-3">
+                  {byLanguage ? <div className="rounded-lg border bg-muted/30 p-3 text-sm">
+                    <p className="font-medium">自动切换 APK 和系统语言</p>
+                    <p className="mt-1 text-xs leading-5 text-muted-foreground">中文使用中国包，英语和埃及阿语使用埃及包。每个任务开始前按需换包、自动确认已核验的首次提示并试唤醒，结束后尝试恢复原环境。</p>
+                    {!selectedAgent?.s50Environment && <p role="status" className="mt-1 text-sm text-destructive">请选择支持三语环境的新版 Agent。</p>}
+                  </div> : <div className="space-y-2 rounded-lg border bg-muted/30 p-3">
                     <Label htmlFor="s50-environment">三语环境与 APK</Label>
                     <select id="s50-environment" className="w-full rounded border bg-background p-2"
                       value={environment} onChange={e=>setEnvironment(e.target.value)} disabled={busy || !selectedAgent?.s50Environment}>
@@ -2117,7 +2141,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                       ? "当前设备未报告三语能力。请在现场电脑更新并启动 Agent，普通任务可照常运行。"
                       : environment ? "仅限授权测试机和单语集。开测前按需换包、切语言、自动同意已核验的首次提示并试唤醒。任务后尝试恢复原包和语言，保留协议选择。需 ADB 唤醒，暂不与声纹注册同开。"
                       : "默认保留原流程。中文用中国包，英语和埃及阿语共用埃及包。"}</p>
-                  </div>
+                  </div>}
                   <fieldset className="space-y-2 rounded-lg border bg-muted/30 p-3">
                     <Label htmlFor="barge-policy">端侧打断测试</Label>
                     <select id="barge-policy" className="w-full rounded border bg-background p-2" value={bargePolicy}
@@ -2148,16 +2172,16 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                     </>}
                   </fieldset>
                   <label className="flex items-center gap-2 text-sm font-medium">
-                    <input type="checkbox" role="switch" checked={voiceprint}
+                    <input type="checkbox" role="switch" checked={!byLanguage && voiceprint} disabled={byLanguage}
                       onChange={e => setVoiceprint(e.target.checked)} aria-describedby="voiceprint-help" />
                     测试前注册并启用声纹
                   </label>
                   <p id="voiceprint-help" className="text-xs text-muted-foreground">
-                    {selectedAgent?.voiceprintBatch
+                    {byLanguage ? "按语言切换环境时关闭声纹注册。" : selectedAgent?.voiceprintBatch
                       ? "使用现场专用录音，复用已注册的测试声纹。切组时重启语音助手。埃及版按批次切换英语或阿语，结束后恢复原语言、成员和开关。"
                       : "需更新现场 Agent 并准备专用声纹音频。"}
                   </p>
-                  {voiceprint && <>
+                  {!byLanguage && voiceprint && <>
                     <Label htmlFor="voiceprint-grouping">声纹注册方式</Label>
                     <select id="voiceprint-grouping" className="w-full rounded border p-2"
                       value={voiceprintGrouping} onChange={e => setVoiceprintGrouping(e.target.value)}>
@@ -2621,6 +2645,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
               </div>
             ) : (
               <>
+                {active.sequence && <SequenceLinks sequence={active.sequence} />}
                 {runRunning && !active.demo ? (
                   <RunTaskControls key={active.id} job={active} phase={active.progress?.phase} disabled={busy} onUpdate={(job) => {
                     setActivity((current) => current?.job?.id === job.id && current.agentId === selectedAgentId

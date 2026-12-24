@@ -298,7 +298,8 @@ export function RunsListClient({ listing }: { listing: JobSummaryPage }) {
                     <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   </Link>
                   <Badge variant="secondary">{evaluationLabels[j.evaluationLabel]}</Badge>
-                  <RunStatusBadge status={j.status} completed={j.completed} pauseState={j.pauseState} recoveryState={j.recoveryState} />
+                  {j.sequence && <Badge variant="outline">连续测试 {j.sequence.index + 1}/{j.sequence.steps.length}</Badge>}
+                  {j.sequence?.waiting ? <Badge variant="secondary">等待上一语种</Badge> : <RunStatusBadge status={j.status} completed={j.completed} pauseState={j.pauseState} recoveryState={j.recoveryState} />}
                   {j.totalConcurrency != null && (
                     <Badge variant="outline" className="gap-1.5 tabular-nums" title="开测时配置的总并发数，包含 1 台 S50">
                       总并发 {j.totalConcurrency}

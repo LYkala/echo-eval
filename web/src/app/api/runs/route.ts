@@ -1,3 +1,4 @@
+import { validateDialogueSequence } from "@/lib/dialogue-sequence";
 import { NextResponse } from "next/server";
 import { validAgentId } from "@/lib/cloud-agent-config";
 import { BUILTIN_DATASET_ID, BUILTIN_V012_ID, getDataset } from "@/lib/datasets";
@@ -78,6 +79,7 @@ export async function GET(req: Request) {
 export async function POST(req: Request) {
   const body = (await req.json().catch(() => null)) as {
     datasetId?: string;
+    dialogueSequence?: unknown;
     scheduledAt?: string;
     agentId?: unknown;
     concurrency?: number;
@@ -92,6 +94,12 @@ export async function POST(req: Request) {
 
   if (body.scheduledAt !== undefined && (typeof body.scheduledAt !== "string" || !body.agentId || body.demo || !cloudMode())) {
     return NextResponse.json({ error: "请指定云端设备与有效的预约时间" }, { status: 400 });
+  }
+  if (body.dialogueSequence !== undefined && (!cloudMode() || !body.agentId || body.demo ||
+      process.env.ECHO_EVAL_DEMO === "1" || body.caseId || body.concurrency !== undefined ||
+      body.params?.dialogue_environment !== undefined || body.params?.dialogue_voiceprint ||
+      body.params?.dialogue_adb_wake === false)) {
+    return NextResponse.json({error: "按语言开测需要指定现场设备、ADB 唤醒并关闭声纹和背景流"}, {status: 400});
   }
   if (body.demo) {
     // Always re-copy fixtures so「打开演示任务」不会卡在旧的单用例缓存上。
@@ -170,12 +178,18 @@ export async function POST(req: Request) {
 
   try {
     const background = makeBackgroundPlan(body.concurrency);
+    const sequence = body.dialogueSequence === undefined ? undefined
+      : await validateDialogueSequence(body.dialogueSequence, params.dialogue_barge);
+    if (sequence) {
+      if (sequence[0].datasetId !== datasetId) throw Error("首个用例集与执行顺序不一致");
+      params.dialogue_environment = sequence[0].environment;
+    }
     const job = createAndStartJob({
-      datasetId,
+      datasetId, sequence,
       scheduledAt: body.scheduledAt,
       agentId,
       background,
-      caseId: body.caseId || null,
+      caseId: sequence?.[0].caseId || body.caseId || null,
       backend,
       params,
     });

@@ -1,3 +1,4 @@
+import { SequenceLinks } from "@/components/dialogue-sequence";
 import { CloudVoiceResults } from "@/components/cloud-voice-results";
 import Form from "next/form";
 import Link from "next/link";
@@ -299,6 +300,7 @@ export default async function RunDetailPage({ params, searchParams }: {
 
       <Card className="flex flex-wrap items-start justify-between gap-4 px-4 py-4 sm:px-5">
         <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
+          {job.sequence && <SequenceLinks sequence={job.sequence} />}
           <p className="text-sm font-semibold">{job.datasetName}</p>
           {job.params?.dialogue_environment && <p className="text-xs text-muted-foreground break-all">三语环境 · {job.params.dialogue_environment === "builtin" ? "内置中埃版本" : job.params.dialogue_environment}</p>}
           <p className="text-xs text-muted-foreground">
@@ -322,7 +324,7 @@ export default async function RunDetailPage({ params, searchParams }: {
         {running && !job.demo ? (
           <RunTaskControls
             scheduled={scheduled}
-            job={{ id: job.id, pauseState: job.pauseState, pauseSupported: job.pauseSupported, recoveryState: job.recoveryState }}
+            job={{ id: job.id, sequence: job.sequence, pauseState: job.pauseState, pauseSupported: job.pauseSupported, recoveryState: job.recoveryState }}
             phase={job.progress?.phase}
           />
         ) : null}

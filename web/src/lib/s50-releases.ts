@@ -40,6 +40,7 @@ export function requireRelease(id: string) {
   let item: Release;
   try { item = release(id); } catch { throw Error("请重新选择已入库的 S50 版本"); }
   if (item.reason) throw Error(item.reason);
+  return item.site;
 }
 
 // File names are taken exclusively from the server's pinned catalog.
