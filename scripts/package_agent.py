@@ -27,7 +27,7 @@ def build(version, runtime, out):
     ref = git("rev-parse", "HEAD").decode().strip()
     files = {}
     digest = hashlib.sha256()
-    for f in sorted(runtime.rglob("*")):
+    for f in sorted(runtime.rglob("*"), key=lambda x:x.parts):
         if f.is_symlink():
             raise ValueError("runtime symlink")
         if f.is_file():
@@ -37,7 +37,7 @@ def build(version, runtime, out):
             files["runtime/" + rel] = data
     if digest.hexdigest() != RUNTIME:
         raise ValueError("unrecognized Windows runtime")
-    for path in git("ls-tree", "-r", "--name-only", ref, "--", *FILES).decode().splitlines():
+    for path in git("ls-tree", "-rz", "--name-only", ref, "--", *FILES).decode().rstrip("\0").split("\0"):
         data = git("show", ref + ":" + path)
         if path.startswith("scripts/windows-agent/"):
             path = Path(path).name
