@@ -888,3 +888,19 @@ test("only the first language has an appointment, later jobs use immutable snaps
   assert.equal(createHash("sha256").update(readFileSync(readJob(second.id).datasetSourcePath)).digest("hex"),follow.datasetSha256);
   await finishLanguage(a,follow);
 });
+test("English closing receipt controls Arabic handover even with all results present",async t=>{
+  const {a}=await languageDevices(t);
+  for(const label of ["close 未确认","全部完成"]){
+    const first=await (await sequenceRequest(["zh","en","ar"])).json();
+    const zh=(await a("claim", languageCaps)).job;
+    await finishLanguage(a,zh,false);
+    const en=(await a("claim", languageCaps)).job;
+    assert.equal(en.caseId,"en1");
+    await finishLanguage(a,en,false,{progress:{phase:"finished",phase_label:label,cases:[{case_id:en.caseId,status:"failed",device_status:"done"}]}});
+    const ar=readJob(first.sequence.steps[2].id);
+    if (label === "close 未确认") assert.match(ar.note, /关闭未确认/);
+    const next=(await a("claim", languageCaps)).job;
+    if(label==="close 未确认"){assert.equal(ar.status,"cancelled");assert.equal(next,null)}
+    else {assert.equal(next.caseId,"ar1");await finishLanguage(a,next)}
+  }
+})

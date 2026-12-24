@@ -101,8 +101,17 @@ export function keyLog(events: unknown[], meta: LogMeta, turn: number, owners: M
     if (session && utterance !== undefined && code.startsWith("ASR_") && !owner) owners.set(scope, turn);
     const info: string[] = [];
     const content = typeof e.text === "string" && safeTimingFields(e) ? e.text : "";
+    if (e.text == null && isInteger(e.text_length) && e.text_length >= 0)
+      info.push("摘要长度 " + e.text_length + "（UTF-16）");
     let text = code.startsWith("ASR_") ? content : "";
     const duration = typeof e.latency_ms === "number" && e.status === "measured" ? Math.round(e.latency_ms) : null;
+    if (duration !== null && Number.isFinite(duration) && duration >= 0 && !e.gap && !e.suppressed && !e.interrupted) {
+      if (code === "ASR_FIRST_TEXT" && e.basis === "first_audio_sent_to_first_asr_text")
+        info.push("设备上报 · 会话上行首包至识别首字 " + duration + " ms");
+      if (code === "TTS_FIRST_OUTPUT" && e.basis === "asr_final_to_first_output" &&
+          session && id(e.request_turn) && finals.has(session + "/" + id(e.request_turn)))
+        info.push("设备上报 · 首次终稿至首播 " + duration + " ms");
+    }
     if (code === "WAKE_ACCEPTED" && duration !== null) info.push("唤醒耗时 " + duration + " ms");
     if ((code === "AUDIO_FIRST_SENT" || code === "TTS_FIRST_AUDIO") && isInteger(e.payload_bytes)) info.push(e.payload_bytes + " 字节");
     if (code === "ASR_FIRST_TEXT" || code === "ASR_TEXT") {

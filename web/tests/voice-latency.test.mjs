@@ -11,8 +11,8 @@ const hook = registerHooks({
       ? specifier + ".ts" : specifier, context);
   },
 });
-const { readDialogueDashboardMetrics, readDisplayMetrics } = await import("../src/lib/cloud-voice-reports.ts");
-const { readVoiceCase } = await import("../src/lib/cloud-voice-turns.ts");
+const { readDialogueDashboardMetrics, readDisplayMetrics, voiceCaseDir } = await import("../src/lib/cloud-voice-reports.ts");
+const { readVoiceCase, readCaptureSummary } = await import("../src/lib/cloud-voice-turns.ts");
 const { readDialogueMetrics } = await import("../src/lib/dialogue-metrics.ts");
 hook.deregister();
 
@@ -143,4 +143,58 @@ test("review-only interrupted captions never become scored replies",async t=>{
   assert.equal(inferred.reply,"回放内容");
   assert.equal(inferred.interruptedCaption,undefined);
   assert.equal(inferred.inferredCaption,true);
+});
+
+test("a full rerun after an unclaimed language can supply the first report", async t => {
+  const {dir} = await report(t);
+  const second = path.join(dir, "attempts", "2");
+  const quality = path.join(second, "batch", "quality");
+  await mkdir(quality, {recursive:true});
+  const cases = [{case_id:"ar1"}, {case_id:"ar2"}];
+  const job = {taskType:"dialogue-voice", remote:{attempt:2,caseIds:["ar1","ar2"]},
+    results:cases, progress:{total:2,done:2,cases}, voiceScoringByAttempt:{2:{}}};
+  const save = changes => writeFile(path.join(dir, "job.json"), JSON.stringify({...job,...changes}));
+  const summary = {qa:{planned:2,success:1,played:2},state:"completed",processed_rounds:2};
+  await writeFile(path.join(quality, "summary.json"),JSON.stringify(summary));
+  const file = path.join(quality, "turns.csv");
+  const partial = "用例 ID,轮次,问答结果\nar1,1,成功\n";
+  await save({});
+  await writeFile(file,partial);
+  assert.equal(readDialogueMetrics(second),undefined);
+  await writeFile(file,partial + "ar2,1,失败\n");
+  assert.equal(readDialogueMetrics(second).played,2);
+  assert.equal(readDialogueDashboardMetrics(second).qaSuccess.value,50);
+  await save({remote:{attempt:2,caseIds:["ar1"]}});
+  assert.equal(readDialogueMetrics(second),undefined);
+  await save({voiceScoringByAttempt:{1:{},2:{}}});
+  assert.equal(readDialogueMetrics(second),undefined);
+  await save({});
+  await mkdir(path.join(dir,"attempts","1"));
+  assert.equal(readDialogueMetrics(second),undefined);
+});
+
+test("capture diagnostics and recording links stay independent of scored answers", async t => {
+  const {dir,csv} = await report(t);
+  const target = voiceCaseDir(dir,"a");
+  const turn = path.join(target,"turn-2");
+  await mkdir(turn,{recursive:true});
+  await writeFile(path.join(dir,"batch","turn_results.csv"),
+    "用例ID,轮次,正文已播放,ASR日志状态,窗口用户发言数,关联首播的发言数,明确关联输出相对预计尾字(ms)\n"+
+    "a,1,True,仅有ASR摘要，缺少原文,2,1,1300\na,2,True,仅有ASR摘要，缺少原文,1,1,0\n"+
+    "a,3,True,未见有效终稿,0,0,\na,4,False,未见有效终稿,0,0,\n");
+  await writeFile(csv,"用例 ID,轮次,已归属回复原文,中断时字幕（仅复核）\na,2,,\n");
+  await writeFile(path.join(target,"capture-status.json"),JSON.stringify({
+    tracks:[{file:"turn-2/steps/microphone.wav",offset_ms:21000,duration_ms:18000}]}));
+  await writeFile(path.join(turn,"voice.json"),JSON.stringify({
+    question_playback_completed:true,question_device_start_ms:2000,speech_offset_ms:"3100",
+    mic_start_device_bounds_ms:[1000,1200],window_diagnostics:{timing_log_setup:"enabled"},
+    match_status:"matched",reply_text:"仅供复核"}));
+  assert.deepEqual(readCaptureSummary(dir),{observed:3,compact:2,missing:1,delay:{count:1,mean:0,p50:0,p90:0}});
+  const [a,b] = readVoiceCase(dir,"a").turns;
+  assert.equal(a.diagnostics.delay,undefined);
+  assert.equal(b.diagnostics.delay,0);
+  assert.equal(b.setup,"enabled");
+  assert.equal(b.videoOffset,24);
+  assert.equal(b.reply,"");
+  assert.equal(b.reviewReply,"仅供复核");
 });

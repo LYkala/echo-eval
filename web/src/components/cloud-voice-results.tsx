@@ -16,7 +16,7 @@ import {
   voiceCaseDir,
   voiceReports,
 } from "@/lib/cloud-voice-reports";
-import { readVoiceCase, turnMetricNames } from "@/lib/cloud-voice-turns";
+import { readCaptureSummary, readVoiceCase, turnMetricNames } from "@/lib/cloud-voice-turns";
 import type { JobMeta } from "@/lib/jobs";
 
 function attemptsFor(job: JobMeta) {
@@ -83,6 +83,24 @@ function InterruptionSummary({ dir, job }: { dir: string; job: JobMeta }) {
   </section>;
 }
 
+function CaptureSummary({ dir }: { dir: string }) {
+  const data = readCaptureSummary(dir);
+  if (!data || (!data.compact && !data.missing)) return null;
+  const delay = data.delay;
+  return (
+    <div className="space-y-2 rounded-lg border bg-muted/30 p-3 text-sm">
+      <p><strong>本次采集了 {data.observed} 轮</strong> · {data.compact} 轮仅有 ASR 摘要 · {data.missing} 轮未见有效终稿</p>
+      {data.compact > 0 && <p>设备日志只含文本长度，缺少原文的轮次无法计算字准率。可打开用例回看录屏字幕，后续请使用最新版 Agent 的 START.cmd。</p>}
+      {delay.mean !== null && (
+        <p className="tabular-nums">
+          预计问句尾音至关联首播 · 平均 {delay.mean.toFixed(1)} ms · P50 {delay.p50?.toFixed(1)} ms · P90 {delay.p90?.toFixed(1)} ms
+          <span className="ml-2 text-xs text-muted-foreground">仅统计单次发言且关联明确的 {delay.count} 轮，供排查，不计入正式首音时延。</span>
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function CloudVoiceResults({ job }: { job: JobMeta }) {
   const attempts = attemptsFor(job);
   const latest = attempts[0];
@@ -101,9 +119,11 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
           </span>
         )}
       </div>
+      {latest?.dir && <CaptureSummary dir={latest.dir} />}
       {overview && <DialogueOverview metrics={overview} />}
       {attempts.map(({ attempt, dir, base }) => {
         if (!dir) return null;
+        if (attempt !== latest.attempt && !fs.existsSync(dir) && !job.voiceScoringByAttempt?.[attempt]) return null;
         const files = Object.entries(voiceReports).filter(
           ([, file]) => file.startsWith("quality/") && fs.existsSync(path.join(dir, "batch", file)),
         );
@@ -116,6 +136,7 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
               <h3 className="text-sm font-semibold">第 {attempt} 次执行</h3>
               <VoiceScoringProgress status={scoring} />
             </div>
+            {attempt !== latest.attempt && <CaptureSummary dir={dir} />}
             <InterruptionSummary dir={dir} job={job} />
             {!overview &&
               (metrics.length > 0 ? (
@@ -168,6 +189,9 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
                 </a>
               ))}
             </nav>
+            {fs.existsSync(path.join(dir, "batch", "turn_results.csv")) && (
+              <a className="text-sm text-primary hover:underline" href={base + "turn_results.csv"}>下载逐轮采集与时延明细</a>
+            )}
           </Card>
         );
       })}
@@ -244,6 +268,15 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                   {turn.score?.["疑似截断"] === "是" && <Badge variant="running">疑似截断</Badge>}
                 </header>
                 {turn.barge && <Interruption row={turn.barge} />}
+                {turn.asrState && (
+                  <p className="text-sm text-muted-foreground">
+                    识别日志 · {turn.asrState}
+                    {turn.setup === "unavailable" && " · 未能开启原文日志"}
+                    {turn.setup === "enabled" && " · 开测前已开启原文日志"}
+                    {turn.setup === "already_enabled" && " · 开测前已确认日志级别"}
+                    {turn.diagnostics?.delay !== undefined && " · 预计尾音至关联首播 " + ms(turn.diagnostics.delay) + "（仅供排查）"}
+                  </p>
+                )}
                 <dl className="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-[auto_1fr]">
                   <dt>参考问句</dt>
                   <dd className="whitespace-pre-wrap break-words">{turn.question || "暂无问句"}</dd>
@@ -273,7 +306,8 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                         中断时字幕 · 仅复核
                       </Badge>
                     )}
-                    {turn.reply || turn.interruptedCaption || "未取得可归属的回复文本"}
+                    {turn.reviewReply && <Badge variant="secondary" className="mr-2">采集原文 · 仅复核</Badge>}
+                    {turn.reply || turn.interruptedCaption || turn.reviewReply || "未取得可归属的回复文本"}
                   </dd>
                   {turn.captions && (
                     <>
@@ -282,6 +316,14 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                     </>
                   )}
                 </dl>
+                {hasVideo && turn.videoOffset !== undefined && ((!turn.capturedAsr && !turn.scoredAsr) || !turn.reply) && (
+                  <details>
+                    <summary className="cursor-pointer text-sm font-medium text-primary">回看本轮识别和回复字幕 · 约第 {turn.videoOffset} 秒</summary>
+                    <video controls preload="none" className="mt-2 w-full max-w-3xl rounded-lg"
+                      aria-label={`第 ${turn.n} 轮录屏`}
+                      src={base + "capture.mp4?" + new URLSearchParams({ case: caseId }) + "#t=" + turn.videoOffset} />
+                  </details>
+                )}
                 <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border/70 text-sm sm:grid-cols-6">
                   {turnMetricNames.map((key, i) => i === 2 ? (
                     <div key={key} className="col-span-2 bg-card px-3 py-2.5">

@@ -370,7 +370,9 @@ function reconcileSequenceStep(job: JobMeta) {
   } else {
     job.status = "cancelled";
     job.finishedAt = beijingIsoTimestamp();
-    job.note = "前一语种已停止、异常或未跑完，本语种未执行";
+    job.note = linked && previous.progress?.phase_label === "close 未确认"
+      ? "前一语种末例关闭未确认，设备未确认空闲，本语种未执行"
+      : "前一语种已停止、异常或未跑完，本语种未执行";
   }
   writeJob(job);
 }

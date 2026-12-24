@@ -170,6 +170,35 @@ function version(file: string) {
   const s = fs.statSync(file, { throwIfNoEntry: false });
   return s ? [s.ino, s.size, s.mtimeMs] : null;
 }
+
+// A queued language can be cancelled before an Agent ever claims it. There is
+// then no attempt directory. Only a proven full replacement can stand alone.
+function fullReplacement(attemptDir: string, n: number) {
+  const job = JSON.parse(fs.readFileSync(path.join(attemptDir, "..", "..", "job.json"), "utf8"));
+  const selected: unknown = job.remote?.caseIds;
+  const p = job.progress;
+  if (job.taskType !== "dialogue-voice" || job.remote?.attempt !== n || !Array.isArray(selected) ||
+      !selected.length || selected.length !== p?.total || p.done !== p.total ||
+      !job.voiceScoringByAttempt?.[n] || Object.keys(job.voiceScoringByAttempt).some(k => k !== String(n))) return false;
+  const ids = new Set(selected);
+  if (ids.size !== selected.length || selected.some(id => typeof id !== "string" || !id)) return false;
+  for (const group of [job.results, p.cases]) {
+    if (!Array.isArray(group) || group.length !== ids.size || group.some(r => !ids.has(r?.case_id)) ||
+        new Set(group.map(r => r.case_id)).size !== ids.size) return false;
+  }
+  const dir = path.join(attemptDir, "batch", "quality");
+  const report = JSON.parse(fs.readFileSync(path.join(dir, "summary.json"), "utf8"));
+  if (report.state !== "completed" || report.processed_rounds !== report.qa?.planned + count(report.qa?.planned_interruptions)) return false;
+  const turns = new Set<string>(), seen = new Set<string>();
+  for (const {headers, row} of voiceReportRows(path.join(dir, "turns.csv"))) {
+    const key = JSON.stringify([row[0], Number(row[1])]);
+    if (row.length !== headers.length || !ids.has(row[0]) || turns.has(key)) return false;
+    turns.add(key);
+    seen.add(row[0]);
+  }
+  return seen.size === ids.size && turns.size === report.processed_rounds;
+}
+
 export function readDialogueMetrics(attemptDir: string): DialogueMetrics | undefined {
   try {
     const n = Number(path.basename(attemptDir));
@@ -180,10 +209,14 @@ export function readDialogueMetrics(attemptDir: string): DialogueMetrics | undef
       const attempt = retries ? path.join(path.dirname(attemptDir), String(i)) : attemptDir;
       const dir = path.join(attempt, "batch", "quality");
       const summary = version(path.join(dir, "summary.json"));
-      if (!summary) return;
+      if (!summary) {
+        if (retries && i < n && !dirs.length && !fs.existsSync(attempt)) continue;
+        return;
+      }
       dirs.push(dir);
       stamps.push([summary, retries && version(path.join(dir, "turns.csv"))]);
     }
+    if (retries && dirs.length !== n && (dirs.length !== 1 || !fullReplacement(attemptDir, n))) return;
     const stamp = JSON.stringify(stamps);
     const saved = cache.get(attemptDir);
     if (saved?.stamp === stamp) return saved.result;
