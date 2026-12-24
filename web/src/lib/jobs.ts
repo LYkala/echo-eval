@@ -1,3 +1,4 @@
+import { requireRelease } from "./s50-releases";
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import fs from "fs";
 import path from "path";
@@ -1276,6 +1277,11 @@ export function createAndStartJob(opts: {
   }
   const backend = opts.backend || "auto";
   const params = sanitizeOverrides(opts.params);
+  if (params.dialogue_environment) {
+    if (!cloudMode() || taskType !== "dialogue-voice" || params.dialogue_adb_wake === false ||
+        params.dialogue_voiceprint || opts.background) throw Error("环境切换仅支持无声纹注册的云端 ADB 主对话");
+    requireRelease(params.dialogue_environment);
+  }
   if (cloudMode() && taskType === "sec-control" && !params.use_text_interface) {
     params.asr_semantic_enabled = params.recording_enabled !== false && params.asr_semantic_enabled !== false;
   } else {
@@ -1287,7 +1293,7 @@ export function createAndStartJob(opts: {
     delete params.voiceprint_grouping;
   }
   const targetAgentId = cloudMode()
-    ? selectReadyCloudAgent(opts.agentId, { dialogueBarge: !!params.dialogue_barge, voiceprintBatch: params.dialogue_voiceprint === true,
+    ? selectReadyCloudAgent(opts.agentId, { s50Environment: !!params.dialogue_environment, dialogueBarge: !!params.dialogue_barge, voiceprintBatch: params.dialogue_voiceprint === true,
         wakeCheckControl: needsWakeCheckControl({ taskType, backend, params }) })
     : undefined;
   if (opts.background && !supportsBackgroundPlan(opts.background, targetAgentId ? getAgentState(targetAgentId) : undefined)) {
@@ -1471,6 +1477,10 @@ function rerunTargetAgent(job: JobMeta): string {
   const wakeCheckControl = needsWakeCheckControl(job);
   const voiceprintBatch = job.params?.dialogue_voiceprint === true;
   const dialogueBarge = !!job.params?.dialogue_barge;
+  if (job.params?.dialogue_environment) {
+    requireRelease(job.params.dialogue_environment);
+    return selectReadyCloudAgent(agentId,{s50Environment:true, wakeCheckControl, voiceprintBatch, dialogueBarge});
+  }
   if (!agentId) return selectReadyCloudAgent(undefined, { wakeCheckControl, voiceprintBatch, dialogueBarge });
   const state = wakeCheckControl || voiceprintBatch || dialogueBarge ? getAgentState(agentId) : null;
   if (dialogueBarge && !state?.dialogueBarge) throw new Error("重跑端侧打断前请连接支持此功能的新版 Agent");

@@ -335,6 +335,8 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const [bargeTurns, setBargeTurns] = useState("2");
   const [bargeDelay, setBargeDelay] = useState("3000");
   const [bargeWindow, setBargeWindow] = useState("2000");
+  const [environment, setEnvironment] = useState("");
+  const [releases, setReleases] = useState<{id:string;site:string;app:{label:string};reason:string}[]>([]);
   const [dialogueAdbWake, setDialogueAdbWake] = useState(true);
   const [voiceQuiet, setVoiceQuiet] = useState("");
   const [modelJudgeEnabled, setModelJudgeEnabled] = useState(true);
@@ -537,6 +539,15 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const asrActive = params.recording_enabled && params.asr_enabled && !params.use_text_interface;
   const wakeActive = params.wake_enabled && !params.use_text_interface;
   const voiceSelected = datasets.find(d => d.id === datasetId)?.kind === "dialogue-voice";
+  useEffect(() => {
+    setEnvironment("");
+    if (!cloud || !voiceSelected || !selectedAgent?.s50Environment) return;
+    const controller = new AbortController();
+    fetch("/api/s50-releases", {cache:"no-store", signal:controller.signal})
+      .then(r=>r.json()).then(d=>{if(!controller.signal.aborted) setReleases(d.items || []);})
+      .catch(()=>{ if(!controller.signal.aborted) setReleases([]); });
+    return () => controller.abort();
+  }, [cloud, voiceSelected, datasetId, selectedAgentId, selectedAgent?.s50Environment]);
   const showAsrSemantic = cloud && !voiceSelected && !params.use_text_interface;
   const needsAudioLibrary = !voiceSelected && !params.use_text_interface && !libraryVoices.length;
 
@@ -1315,6 +1326,10 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       setMsg("主对话追问等待秒数必须是正整数");
       return;
     }
+    if (!demo && cloud && voiceSelected && environment && (!selectedAgent?.s50Environment || voiceprint || !dialogueAdbWake)) {
+      setMsg("请确认新版 Agent 已在线，启用 ADB 唤醒并关闭声纹注册，或关闭自动切换。");
+      return;
+    }
     const barge = !demo && cloud && voiceSelected && bargePolicy !== "off" ? {
       policy: bargePolicy, delayMs: Number(bargeDelay), windowMs: Number(bargeWindow),
       turns: bargePolicy === "specified" ? bargeTurns.trim().split(/[，,\s]+/).map(Number) : [],
@@ -1373,6 +1388,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   ...(!voiceSelected && wakeActive ? { wake_check_enabled: params.recording_enabled && params.wake_check_enabled } : {}),
                   ...(cloud && voiceSelected && voiceprint ? {dialogue_voiceprint: true, voiceprint_grouping: voiceprintGrouping} : {}),
                   ...(barge ? {dialogue_barge: barge} : {}),
+                  ...(cloud && voiceSelected && environment ? {dialogue_environment:environment} : {}),
                   ...(cloud && voiceSelected ? {dialogue_adb_wake: dialogueAdbWake} : {}),
                   ...(cloud && voiceSelected && voiceVideo !== "agent" ? {dialogue_case_video: voiceVideo === "on"} : {}),
                   ...(cloud && voiceSelected && voiceQuiet ? {dialogue_reply_quiet_sec: Number(voiceQuiet)} : {}),
@@ -2089,6 +2105,19 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   <p id="dialogue-wake-help" className="text-xs text-muted-foreground">
                     {dialogueAdbWake ? "每个用例开始时调用一次 ADB，跳过唤醒词播放。" : "每个用例开始时只播放语音唤醒词。"}
                   </p>
+                  <div className="space-y-2 rounded-lg border bg-muted/30 p-3">
+                    <Label htmlFor="s50-environment">三语环境与 APK</Label>
+                    <select id="s50-environment" className="w-full rounded border bg-background p-2"
+                      value={environment} onChange={e=>setEnvironment(e.target.value)} disabled={busy || !selectedAgent?.s50Environment}>
+                      <option value="">关闭 · 沿用当前环境</option>
+                      <option value="builtin">按数据集语言自动切换 · 内置中埃版本</option>
+                      {releases.filter(r=>!r.reason).map(r=><option key={r.id} value={r.id}>{r.site} · {r.app.label} · {r.id.slice(0,10)}</option>)}
+                    </select>
+                    <p className="text-xs text-muted-foreground">{!selectedAgent?.s50Environment
+                      ? "当前设备未报告三语能力。可在设备管理下载新版 Agent，原任务不受影响。"
+                      : environment ? "仅限授权测试机和单语集。开测前按需换包、切语言、自动同意已核验的首次提示并试唤醒。任务后尝试恢复原包和语言，保留协议选择。需 ADB 唤醒，暂不与声纹注册同开。"
+                      : "默认保留原流程。中文用中国包，英语和埃及阿语共用埃及包。"}</p>
+                  </div>
                   <fieldset className="space-y-2 rounded-lg border bg-muted/30 p-3">
                     <Label htmlFor="barge-policy">端侧打断测试</Label>
                     <select id="barge-policy" className="w-full rounded border bg-background p-2" value={bargePolicy}

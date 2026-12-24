@@ -625,3 +625,33 @@ test("endpoint interruption requires a capable desktop at submit, signal, claim 
   const result = await rerun(job.id);
   assert.match((await result.json()).error, /端侧打断/);
 });
+
+test("S50 site preparation is opt-in, release-bound and fenced on old Agents", async t => {
+  const {a} = await devices(t);
+  await dataset("dialogue-voice");
+  await dataset("sec-control");
+  const send = (value,extra={},datasetId="dialogue-voice") => runs.POST(request({
+    agentId:"s50-a",datasetId,backend:"mock",params:{dialogue_environment:value,...extra},
+  }));
+  for(const invalid of [null,true,"","latest","../test",{}]) assert.equal((await send(invalid)).status,400);
+  assert.equal((await send("builtin")).status,409);
+  const caps={s50Environment:true};
+  await a("heartbeat",caps);
+  assert.equal((await send("builtin",{},"sec-control")).status,409);
+  assert.equal((await send("builtin",{dialogue_voiceprint:true})).status,409);
+  assert.equal((await send("builtin",{dialogue_adb_wake:false})).status,409);
+  assert.equal((await send("f".repeat(64))).status,409);
+  assert.equal((await send("builtin")).status,200);
+  assert.equal((await a("signal")).ready,true);
+  assert.equal((await a("claim")).job,null);
+  assert.equal((await a("signal")).ready,false);
+  const {job}=await a("claim",caps);
+  assert.equal(job.params.dialogue_environment,"builtin");
+  assert.equal(job.params.dialogue_adb_wake,true);
+  await a("finish",{id:job.id,claimId:job.claimId,stopped:true});
+  await a("heartbeat");
+  assert.match((await (await rerun(job.id)).json()).error,/自动切换/);
+  assert.equal((await send(undefined)).status,200);
+  const old=await a("claim");
+  assert.equal(old.job.params.dialogue_environment,undefined);
+});

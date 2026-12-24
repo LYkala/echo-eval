@@ -25,6 +25,7 @@ export type CaptureBackend = "scrcpy" | "screenrecord";
 /** Flat overrides the console can pass for a single job (not written to device.yaml). */
 export type RunParamOverrides = {
   dialogue_barge?: BargePlan;
+  dialogue_environment?: string;
   dialogue_voiceprint?: boolean;
   voiceprint_grouping?: "auto" | "balanced" | "three-first";
   dialogue_adb_wake?: boolean;
@@ -214,6 +215,8 @@ export function sanitizeOverrides(input: RunParamOverrides | null | undefined): 
   if (!input) return {};
   const out: RunParamOverrides = {};
   if (typeof input.dialogue_case_video === "boolean") out.dialogue_case_video = input.dialogue_case_video;
+  if (typeof input.dialogue_environment === "string" && /^(?:builtin|[0-9a-f]{64})$/.test(input.dialogue_environment))
+    out.dialogue_environment = input.dialogue_environment;
   if (validBargePlan(input.dialogue_barge)) {
     const {policy, turns, delayMs, windowMs} = input.dialogue_barge;
     out.dialogue_barge = {policy, turns, delayMs, windowMs};
