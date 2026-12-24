@@ -289,15 +289,27 @@ fi
 cd web
 deployment_id=${ECHO_EVAL_CLOUD_DEPLOYMENT_ID:-}
 build_stamp="$project_root/.runtime/cloud-build-id"
+next_fallback=node_modules/next/dist/client/components/builtin/global-not-found.js
+web_dependencies_ready() {
+    [ -x node_modules/.bin/next ] && [ -s "$next_fallback" ] &&
+        cmp -s package-lock.json node_modules/.echo-eval-lock.json
+}
 if [ -n "$deployment_id" ] && [ -s .next/BUILD_ID ] &&
-   [ -f "$build_stamp" ] && [ "$(cat "$build_stamp")" = "$deployment_id" ]; then
+   [ -f "$build_stamp" ] && [ "$(cat "$build_stamp")" = "$deployment_id" ] &&
+   web_dependencies_ready; then
     printf '%s\n' 'Reusing the existing Echo Eval production build.'
 else
     rm -f -- "$build_stamp"
-    if [ ! -x node_modules/.bin/next ] || ! cmp -s package-lock.json node_modules/.echo-eval-lock.json; then
+    if ! web_dependencies_ready; then
         npm ci --include=dev --no-fund --no-audit 9>&-
+        if [ ! -s "$next_fallback" ]; then
+            printf 'Next.js is missing its built-in 404 module after npm ci: %s\n' "$next_fallback" >&2
+            exit 1
+        fi
         cp package-lock.json node_modules/.echo-eval-lock.json
     fi
+    # Webpack can retain resolved module paths from a previous deployment.
+    rm -rf -- .next/cache/webpack
     npm run build 9>&-
     if [ -n "$deployment_id" ]; then
         printf '%s\n' "$deployment_id" > "$build_stamp"
