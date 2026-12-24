@@ -1,0 +1,143 @@
+{
+  "CN-A": {
+    "app": {
+      "name": "app-device_tv-site_china-debug(2).apk",
+      "size": 14018070,
+      "sha256": "d51de548a1dda6808f886322a1836ae7c9325885ba551da6b70db2870b9b5ed7",
+      "pkg": "com.huawei.aisf.voiceassistant",
+      "versionCode": "84",
+      "versionName": "2.0.0-20261210-independent-close",
+      "shared": null,
+      "debug": "true",
+      "testOnly": null,
+      "min": "31",
+      "target": "37",
+      "signs": [
+        2
+      ],
+      "certs": [
+        "8419994545a504ab0d1befd741d187c9b8d9382769cddc72e32ea3dd61767bb3"
+      ],
+      "instr": []
+    },
+    "test": {
+      "name": "app-device_tv-site_china-debug-androidTest(1).apk",
+      "size": 465113,
+      "sha256": "3be8bc9ab6e06804f557cc5ab77530f8d3355387a613ffb53f9353f448e4c494",
+      "pkg": "com.huawei.aisf.voiceassistant.test",
+      "versionCode": null,
+      "versionName": null,
+      "shared": null,
+      "debug": "true",
+      "testOnly": null,
+      "min": "31",
+      "target": "37",
+      "signs": [
+        2
+      ],
+      "certs": [
+        "8419994545a504ab0d1befd741d187c9b8d9382769cddc72e32ea3dd61767bb3"
+      ],
+      "instr": [
+        [
+          "com.huawei.aisf.voiceassistant.instrumentation.ExampleInstrumentedTest",
+          "com.huawei.aisf.voiceassistant"
+        ]
+      ]
+    }
+  },
+  "CN-B": {
+    "app": {
+      "name": "app-device_tv-site_china-debug(3).apk",
+      "size": 10010139,
+      "sha256": "72a1f730a29c4df5d2adc16f30f30dab77ae72259d87be747f13876e48662318",
+      "pkg": "com.huawei.aisf.voiceassistant",
+      "versionCode": "84",
+      "versionName": "2.0.0-20261210-independent-close",
+      "shared": null,
+      "debug": "true",
+      "testOnly": null,
+      "min": "31",
+      "target": "37",
+      "signs": [
+        2
+      ],
+      "certs": [
+        "126f071432d06dcaf851eaee868cbaa1ed291d84e3efe920c8a9c0623d237a03"
+      ],
+      "instr": []
+    },
+    "test": {
+      "name": "app-device_tv-site_china-debug-androidTest(2).apk",
+      "size": 913929,
+      "sha256": "2ba70c42140af7e488c27110c44a5ad766a1e92ca0ebdf4d154b323c5ce91999",
+      "pkg": "com.huawei.aisf.voiceassistant.test",
+      "versionCode": null,
+      "versionName": null,
+      "shared": null,
+      "debug": "true",
+      "testOnly": null,
+      "min": "31",
+      "target": "37",
+      "signs": [
+        2
+      ],
+      "certs": [
+        "126f071432d06dcaf851eaee868cbaa1ed291d84e3efe920c8a9c0623d237a03"
+      ],
+      "instr": [
+        [
+          "com.huawei.aisf.voiceassistant.instrumentation.ExampleInstrumentedTest",
+          "com.huawei.aisf.voiceassistant"
+        ]
+      ]
+    }
+  },
+  "EG": {
+    "app": {
+      "name": "app-device_tv-site_egypt-debug.apk",
+      "size": 15563563,
+      "sha256": "6b8cdadc4b911b85a5ebcccd50bf2030968461f668718bd74cc13c4ecc682ed0",
+      "pkg": "com.huawei.aisf.voiceassistant",
+      "versionCode": "84",
+      "versionName": "2.0.0-20261210-independent-close-egypt",
+      "shared": null,
+      "debug": "true",
+      "testOnly": null,
+      "min": "31",
+      "target": "37",
+      "signs": [
+        2
+      ],
+      "certs": [
+        "126f071432d06dcaf851eaee868cbaa1ed291d84e3efe920c8a9c0623d237a03"
+      ],
+      "instr": []
+    },
+    "test": {
+      "name": "app-device_tv-site_egypt-debug-androidTest.apk",
+      "size": 1068133,
+      "sha256": "48bbb43f316f62381d04204b769c7970cf7d3bc8d7ea27fb53f8a88066e8807e",
+      "pkg": "com.huawei.aisf.voiceassistant.test",
+      "versionCode": null,
+      "versionName": null,
+      "shared": null,
+      "debug": "true",
+      "testOnly": null,
+      "min": "31",
+      "target": "37",
+      "signs": [
+        2
+      ],
+      "certs": [
+        "126f071432d06dcaf851eaee868cbaa1ed291d84e3efe920c8a9c0623d237a03"
+      ],
+      "instr": [
+        [
+          "com.huawei.aisf.voiceassistant.instrumentation.EgyptUiInstrumentation",
+          "com.huawei.aisf.voiceassistant"
+        ]
+      ]
+    }
+  }
+}

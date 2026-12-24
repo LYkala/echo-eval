@@ -21,6 +21,7 @@ import { agentHasActiveJob, confirmResumableRun, jobDir, listActiveRemoteJobs, m
 import { repoRoot, webDataRoot } from "@/lib/paths";
 import { runPythonSettings } from "@/lib/python-settings";
 import { needsWakeCheckControl } from "@/lib/run-wake-check";
+import { asset as releaseAsset } from "@/lib/s50-releases";
 import { scoringSignal } from "@/lib/voice-scoring";
 
 export const runtime = "nodejs";
@@ -44,13 +45,14 @@ function agentFor(req: Request): string | null {
 function queuedForAgent(
   job: JobMeta,
   agentId: string,
-  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate">,
+  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "s50Environment" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate">,
 ): boolean {
   const { status, remote, taskType, agentTask } = job;
   const due = status === "scheduled" && remote?.targetAgentId === agentId && startWindow(job.scheduledAt) === "due";
   return (status === "queued" || due) && !!remote && !remote.command &&
     (taskType !== "agent-task" || (capabilities.agentTask === true && (!agentTask?.selection || capabilities.agentTaskCoverage === true))) &&
     (!(agentTask?.options?.goal || agentTask?.options?.useTextInterface === false) || capabilities.agentTaskOptions === true) &&
+    (!job.params?.dialogue_environment || capabilities.s50Environment === true) &&
     (!job.params?.dialogue_barge || capabilities.dialogueBarge === true) &&
     (!job.params?.dialogue_voiceprint || capabilities.voiceprintBatch === true) &&
     (!needsWakeCheckControl(job) || capabilities.wakeCheckControl === true) &&
@@ -251,6 +253,7 @@ export async function POST(req: Request) {
   if (body.action === "heartbeat" || body.action === "claim") {
     const deviceOk = body.deviceOk === true;
     const capabilities = {
+      s50Environment: body.voiceBatch === true && body.s50Environment === true,
       dialogueBarge: body.voiceBatch === true && body.dialogueBarge === true,
       voiceprintBatch: body.voiceBatch === true && body.voiceprintBatch === true,
       agentTask: body.agentTask === true,
@@ -485,7 +488,11 @@ export async function GET(req: Request) {
     return json({ error: "任务式评测没有该资源" }, 404);
   }
   let file: string;
-  if (kind === "dataset") file = resolveJobDataset(job);
+  if (kind === "s50-release") {
+    const item = job.taskType === "dialogue-voice" && releaseAsset(job.params?.dialogue_environment ?? "",name);
+    if (!item || !fs.existsSync(item)) return json({error:"任务未绑定此版本"},404);
+    file = item;
+  } else if (kind === "dataset") file = resolveJobDataset(job);
   else if (Object.hasOwn(assetRoots, kind)) {
     const root = kind === "wake" ? path.join(webDataRoot(), assetRoots[kind]) : path.join(repoRoot(), assetRoots[kind]);
     if (!name) return json({ files: listFiles(root) });

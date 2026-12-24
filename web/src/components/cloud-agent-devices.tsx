@@ -3,6 +3,7 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { Network } from "lucide-react";
 import { PageHeading } from "@/components/page-heading";
+import { S50Releases } from "@/components/s50-releases";
 import { AssistantUpdater } from "@/components/assistant-updater";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -167,6 +168,7 @@ export function CloudAgentDevices() {
         </section>
       )}
 
+      <S50Releases />
       <section aria-labelledby="registered-agents" className="space-y-3">
         <h2 id="registered-agents" className="text-lg font-semibold">已注册设备</h2>
         {!items && !listError && <p role="status" className="text-sm text-muted-foreground">正在读取设备…</p>}
@@ -206,6 +208,7 @@ export function CloudAgentDevices() {
                 ) : "从未连接"}</dd>
               </div>
             </dl>
+            <p className="text-xs text-muted-foreground">三语自动切换 · {device.online ? (device.s50Environment ? "支持" : "需新版 Agent") : "离线"}</p>
             <AssistantUpdater device={device} onQueued={update => {
               mutationVersion.current += 1;
               setItems(current => current?.map(item => item.agentId === device.agentId

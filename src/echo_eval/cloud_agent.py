@@ -119,7 +119,7 @@ class CloudClient:
         tmp = dest.with_suffix(dest.suffix + ".part")
         try:
             with tmp.open("wb") as target:
-                self.transport.request("GET", path, target=target, timeout=240 if kind == "assistant-apk" else 30)
+                self.transport.request("GET", path, target=target, timeout=240 if kind in ("assistant-apk","s50-release") else 30)
             tmp.replace(dest)
         finally:
             tmp.unlink(missing_ok=True)
@@ -408,6 +408,15 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
         command = confirm_run(client, job) if supports_resume else notify(client, "progress", job).get("command")
         if command == "stop":
             raise InterruptedError("背景运行时就绪前已请求停止")
+        if command == "pause":
+            (folder / "pause").touch()
+        check_stop()
+    if voice and "dialogue_environment" in (job.get("params") or {}):
+        from echo_eval.s50_local.cloud import prepare
+        command = resources.enter_context(prepare(
+            job, dataset, cfg.adb,
+            lambda name, path: client.download(job, "s50-release", path, name),
+            lambda: notify(client, "progress", job), agent_log))
         if command == "pause":
             (folder / "pause").touch()
         check_stop()
@@ -946,7 +955,7 @@ def run_claim(client: CloudClient, assignment: dict, marker: Path, config: Path,
                 try:
                     stopped = monitor_worker(client, job, folder, worker, uploaded, logged_errors)
                 except BaseException:
-                    if job.get("background") and worker.poll() is None:
+                    if (job.get("background") or (job.get("params") or {}).get("dialogue_environment")) and worker.poll() is None:
                         stopped_process(worker)
                         cleanup_case_apps(folder)
                     raise
@@ -1045,7 +1054,9 @@ def check_device(config: Path) -> tuple[bool, str]:
 
 
 def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_ip: str | None) -> dict:
+    from echo_eval.s50_local.releases import available
     return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None,
+                       **({"s50Environment": True} if available() else {}),
                        envCheckSupported=True, voiceBatch=os.name == "nt", dialogueBarge=os.name == "nt",
                        voiceprintBatch=os.name == "nt" and (REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                        agentTask=True, agentTaskCoverage=True, agentTaskOptions=True,
@@ -1190,6 +1201,15 @@ def main() -> None:
                     recover_remote = False
                 assignment = read_json(marker)
                 if not assignment:
+                    from echo_eval.s50_local.cloud import pending, recover as recover_environment
+                    if pending():
+                        try:
+                            recover_environment(load_config(args.config).adb, agent_log)
+                        except Exception as exc:
+                            detail = "设备待恢复，暂停领取任务。请连接原设备并重启本目录 Agent。" + str(exc)
+                            agent_log(detail, level="WARN")
+                            publish_status("error", detail, device_ok=False)
+                            raise SystemExit(detail) from exc
                     revision, state = client.state()
                     session = state.get("liveSession")
                     if valid_session(session):
