@@ -350,3 +350,98 @@ def test_followup_silence_ignores_only_one_weak_isolated_frame(tmp_path):
         assert measure(frames)[1] == ("待确认", "播完未确认")
     assert measure(tick, playback="PLAYING")[1] == ("待确认", "播完未确认")
     assert measure(tick, responseHash="other")[1] == ("待确认", "播完未确认")
+
+
+def player_followup():
+    from echo_eval.judge.dialogue_links import device_hash
+    final = dict(event(1, "天气"), time="1970-01-01 00:00:02.000 +0000")
+    output = dict(event(2, "", "TTS_FIRST_OUTPUT"), request_turn="u", output_epoch=8,
+                  time="1970-01-01 00:00:03.000 +0000")
+    link = dict(source_turn=1, asr_turn="u", record_seq=2, session_id="s", output_epoch=8,
+                asr_record_seq=1, output_ms=3000)
+    proof = dict(basis="request_turn", asr_turn="u", session_id="s", output_epoch=8,
+                 output_record_seq=2, response_hash=device_hash("player"))
+    state = dict(playback_estimated=True, playback="IDLE", reply_quiet_seconds=5, playedFrames="40000",
+                 acceptedMedia="48", observedMedia="48", generation="3", responseHash=proof["response_hash"],
+                 epoch="8", device_ms=7000, cloudBotVoice="false", lifecycle="ACTIVE", admitted="true",
+                 responsePending="false", mediaWait="NOT_WAITING")
+    meta = dict(row(), match_status="matched", asr_turn="u", outcome="reply_output_logged",
+                question_device_start_ms=1200, tts_first_output=True, recording_end_reason="follow_up_ready",
+                followup_device_state=state, tts_output_association=proof, mic_start_device_bounds_ms=[490, 510],
+                attribution=dict(status="window", asr_turns=["u"], outputs=[link]))
+    return meta, [final, output]
+
+
+def test_player_drain_never_supplies_a_caption_identity_or_grading_pass(tmp_path):
+    from echo_eval.judge import dialogue_qa as qa
+    from echo_eval.judge.dialogue_links import verified_response
+    from echo_eval.judge.dialogue_table import note_for
+    from echo_eval.judge.dialogue_evidence import drained_caption
+
+    meta, events = player_followup()
+    events.append(dict(event(3, "不能补进评分。", "TTS_TEXT", "other"), complete=False))
+    original = json.dumps(meta)
+    asr = dict(status="scored", text="天气", errors=0, reference_units=2)
+    audio(tmp_path, tail=[0]*32000)
+    timing = turn_timing(tmp_path, meta, events)
+    assert timing["player_drain_quiet_ms"] == 2000
+    assert "local_drain_quiet_ms" not in timing and not qa.playback_confirmed(meta, timing)
+    assert qa.decide(meta, asr, timing) == ("待确认", "播完未确认")
+    assert qa.interaction(meta, asr, timing) == ("待确认", "推定播完，播放器与字幕标识未匹配")
+    assert not verified_response(meta, events) and not drained_caption(meta, events, timing)
+    assert json.dumps(meta) == original
+    assert "录音尾部静音 2000 ms" in note_for(dict(asr=asr, timing=timing, mos={}, text={}))
+    audio(tmp_path, tail=[0]*31840)
+    short = turn_timing(tmp_path, meta, events)
+    assert short["player_drained"] and "player_drain_quiet_ms" not in short
+    assert qa.interaction(meta, asr, short) == ("待确认", "本轮播放器已排空，录音尾段证据不足")
+    audio(tmp_path, voiced=False, tail=[0]*64000)
+    assert not turn_timing(tmp_path, meta, events).get("player_drained")
+
+
+def test_player_drain_rejects_conflicts_interruptions_and_missing_evidence():
+    from echo_eval.judge.dialogue_timing import _player_review
+    meta, events = player_followup()
+    assert _player_review(meta, events)
+    final, output = events
+    assert not _player_review(meta, [output])
+    for key, changes in (
+        ("tts_output_association", dict(basis="continuation", output_record_seq=3, session_id="s2", asr_turn="other",
+                                        output_epoch=7, response_hash="other")),
+        ("followup_device_state", dict(playback="PLAYING", playback_estimated=False, playedFrames="0",
+                                       responsePending="true", mediaWait="WAITING", epoch="7", generation="2",
+                                       device_ms=2900, responseHash="other", observedMedia="47", reply_quiet_seconds=4.9)),
+        ("wake_event", dict(session_id="other", request_id="other", generation=4, run="old")),
+        ("attribution", dict(asr_turns=["u","v"], mixed_finals=[1], reply_reassigned=True, reply_source_turns=[2])),
+    ):
+        for field, value in changes.items():
+            assert not _player_review({**meta, key: {**meta[key], field: value}}, events), (key, field)
+    for change in (dict(planned_interruption=2), dict(context_reset_at=1), dict(asr_ownership={"inferred": True}),
+                   dict(outcome="capture_error"), dict(question_event_index=1), dict(asr_turn="other"),
+                   dict(turn=2), dict(window_result={"outcome":"reply_unconfirmed"})):
+        assert not _player_review({**meta, **change}, events)
+    for other in (dict(output, request_turn="other"), dict(output, record_seq=8), dict(output, output_epoch=1),
+                  dict(output, session_id="old"), dict(output, gap=True), dict(output, request_turn=None)):
+        assert not _player_review(meta, [final, other])
+    for extra in (dict(final, turn="other"), dict(final, record_seq=4), output,
+                  dict(event="INTERRUPT_REQUESTED", record_seq=1), dict(event="INTERRUPT_STOPPED", record_seq=3)):
+        assert not _player_review(meta, events+[extra])
+    meta["attribution"]["outputs"][0]["response_hash"] = "different"
+    assert not _player_review(meta, events)
+
+
+def test_stop_before_first_output_is_evidence_only(tmp_path):
+    from echo_eval.judge.dialogue_qa import interaction
+    from echo_eval.judge.dialogue_timing import _player_review
+    meta, (final, output) = player_followup()
+    output["record_seq"] = meta["tts_output_association"]["output_record_seq"] = 3
+    meta["attribution"]["outputs"][0]["record_seq"] = 3
+    stop = dict(event(2, "", "INTERRUPT_STOPPED"), confirmed=True, time="1970-01-01 00:00:02.960 +0000")
+    audio(tmp_path, tail=[0]*64000)
+    timing = turn_timing(tmp_path, meta, [final, stop, output])
+    assert timing["pre_output_stop_ms"] == 40 and not timing.get("player_drained")
+    assert not timing.get("player_drain_quiet_ms") and not timing.get("local_drain_quiet_ms")
+    assert interaction(meta, dict(status="scored", text="天气"), timing) == ("待确认", "首播前已有停播确认，本轮播完未确认")
+    for other in (dict(stop, run="other"), dict(stop, record_seq=4), dict(stop, confirmed=False),
+                  dict(stop, time="1970-01-01 00:00:03.500 +0000")):
+        assert not _player_review(meta, [final, other, output])

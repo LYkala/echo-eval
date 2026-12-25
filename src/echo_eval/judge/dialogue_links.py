@@ -184,15 +184,15 @@ class OutputLinks:
         return result
 
 
-def verified_response(meta, events):
-    """Require all playback epochs to agree on one ASR owner and one player/subtitle hash."""
+def _owned_outputs(meta, events):
+    """Match each reviewed output to its original event under a single ASR owner."""
     review = meta.get("attribution") or {}
     links = review.get("outputs") or []
     owners = review.get("asr_turns")
     if (not links or review.get("status") != "window" or not owners or len(owners) != 1
             or not owners[0] or meta.get("asr_turn") not in (None, owners[0])
             or review.get("mixed_finals") or review.get("reply_reassigned") or review.get("reply_source_turns")
-            or meta.get("match_status") != "matched" or not links[0].get("response_hash")):
+            or meta.get("match_status") != "matched"):
         return []
     rows = [e for e in events if e.get("event") == "TTS_FIRST_OUTPUT"]
     if (len(rows) != len(links) or None in scope(rows[0])
@@ -201,9 +201,63 @@ def verified_response(meta, events):
     rows.sort(key=lambda e:e["record_seq"])
     for e, link in zip(rows, links):
         if (scope(e) != scope(rows[0]) or link.get("source_turn") != meta.get("turn")
-                or link.get("response_hash") != links[0]["response_hash"] or link.get("asr_turn") != owners[0]
+                or link.get("asr_turn") != owners[0]
                 or e.get("request_turn") not in (None, "", owners[0]) or device_ms(e) is None
                 or link.get("output_ms") != device_ms(e) or e.get("output_epoch") is None
                 or any(e.get(k) != link.get(k) for k in ("record_seq","session_id","output_epoch"))):
             return []
     return rows
+
+
+def verified_response(meta, events):
+    """Require all playback epochs to agree on one ASR owner and one player/subtitle hash."""
+    links = (meta.get("attribution") or {}).get("outputs") or []
+    if not links or not links[0].get("response_hash") or any(
+            link.get("response_hash") != links[0]["response_hash"] for link in links):
+        return []
+    return _owned_outputs(meta, events)
+
+
+def direct_player_output(meta, events):
+    """Verify one request-labelled player independently of caption identity.
+
+    The live association and the final player snapshot can come from the same
+    observation. Require the original ASR final and output on the timeline too.
+    Never copy a player ID into the subtitle links used for grading.
+    """
+    proof = meta.get("tts_output_association") or {}
+    links = (meta.get("attribution") or {}).get("outputs") or []
+    if (len(links) != 1 or links[0].get("response_hash") or proof.get("basis") != "request_turn"
+            or not isinstance(proof.get("response_hash"), str) or not proof["response_hash"].strip()
+            or not meta.get("tts_first_output")
+            or not meta.get("question_playback_completed") or meta.get("outcome") != "reply_output_logged"
+            or (meta.get("window_result") or {}).get("outcome", "reply_output_logged") != "reply_output_logged"
+            or meta.get("context_reset_at") or meta.get("planned_interruption") or meta.get("reply_interrupted")
+            or meta.get("match_exclusion") or meta.get("asr_ownership")):
+        return None
+    rows = _owned_outputs(meta, events)
+    if not rows:
+        return None
+    output, link = rows[0], links[0]
+    turn = output.get("request_turn")
+    wake = meta.get("wake_event") or {}
+    if (not turn or turn != meta.get("asr_turn") or turn != proof.get("asr_turn")
+            or output.get("gap") or output.get("suppressed") or not output.get("session_id")
+            or type(meta.get("turn")) is not int or type(output.get("output_epoch")) is not int
+            or type(proof.get("output_record_seq")) is not int or proof["output_record_seq"] != output["record_seq"]
+            or any(proof.get(k) != output[k] for k in ("session_id", "output_epoch"))
+            or any(wake.get(k) != output[k] for k in ("request_id", "generation", "run"))
+            or wake.get("session_id") not in (None, output["session_id"])):
+        return None
+    finals = [e for e in events if e.get("event") == "ASR_FINAL"]
+    if any(scope(e) != scope(output) or e.get("turn") != turn for e in finals):
+        return None
+    start = meta.get("question_device_start_ms")
+    seq = link.get("asr_record_seq")
+    if type(start) is not int or type(seq) is not int or seq >= output["record_seq"]:
+        return None
+    if not any(e.get("complete") is True and e.get("text") and not e.get("gap") and not e.get("suppressed")
+               and e.get("record_seq") == seq and (stamp := device_ms(e)) is not None
+               and start <= stamp <= link["output_ms"] for e in finals):
+        return None
+    return output

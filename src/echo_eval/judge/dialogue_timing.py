@@ -401,11 +401,9 @@ def _measure_first_text(meta, events, result):
                           asr_range_ms=[round(low),round(high)])
 
 
-def _followup_drain(meta, events, quiet_ms):
-    """Corroborate the local end of playback independently of permission to ask again."""
-    from echo_eval.judge.dialogue_links import verified_response
+def _settled_followup(meta, window, rows, response_hash):
     state = meta.get("followup_device_state") or {}
-    if (meta.get("recording_end_reason") != "follow_up_ready" or quiet_ms < 2000
+    if (meta.get("recording_end_reason") != "follow_up_ready"
             or not state.get("playback_estimated") or state.get("playback") != "IDLE"
             or not numeric(state.get("reply_quiet_seconds")) or state["reply_quiet_seconds"] < 5
             or state.get("cloudBotVoice") != "false"):
@@ -415,18 +413,49 @@ def _followup_drain(meta, events, quiet_ms):
         return int(value) if isinstance(value, str) and value.isdecimal() else 0
     if count("playedFrames") <= 0 or not count("observedMedia") >= count("acceptedMedia") > 0:
         return False
-    window = events[meta.get("question_event_index") or 0:]
-    rows = verified_response(meta, window)
-    if not rows:
-        return False
     link = meta["attribution"]["outputs"][-1]
-    if (state.get("epoch") != str(link["output_epoch"]) or state.get("responseHash") != link["response_hash"]
+    if (state.get("epoch") != str(link["output_epoch"]) or state.get("responseHash") != response_hash
             or state.get("generation") != str(rows[-1]["generation"])
             or not numeric(state.get("device_ms")) or state["device_ms"] < link["output_ms"]):
         return False
     return not any(e.get("event") in ("INTERRUPT_REQUESTED", "INTERRUPT_STOPPED", "ASR_FINAL")
                    and (type(e.get("record_seq")) is not int or e["record_seq"] > rows[0]["record_seq"])
                    for e in window)
+
+
+def _followup_drain(meta, events, quiet_ms):
+    """Keep the existing subtitle-verified path for QA and MOS."""
+    from echo_eval.judge.dialogue_links import verified_response
+    if quiet_ms < 2000 or meta.get("recording_end_reason") != "follow_up_ready":
+        return False
+    window = events[meta.get("question_event_index") or 0:]
+    rows = verified_response(meta, window)
+    return bool(rows) and _settled_followup(meta, window, rows, meta["attribution"]["outputs"][-1]["response_hash"])
+
+
+def _player_review(meta, events):
+    """A player-only match is diagnostic. It cannot authorize subtitle recovery or grading."""
+    from echo_eval.judge.dialogue_links import device_ms, direct_player_output, scope
+    state = meta.get("followup_device_state") or {}
+    start = meta.get("question_event_index")
+    if (meta.get("recording_end_reason") != "follow_up_ready" or type(start) is not int or start < 0
+            or state.get("lifecycle") != "ACTIVE" or state.get("admitted") != "true"
+            or state.get("responsePending") != "false" or state.get("mediaWait") != "NOT_WAITING"):
+        return {}
+    window = events[start:]
+    output = direct_player_output(meta, window)
+    if not output or not _settled_followup(meta, window, [output], meta["tts_output_association"]["response_hash"]):
+        return {}
+    # A stop that predates this output cannot demonstrate that it was interrupted.
+    # Keep it for review and withhold the playback estimate for this mixed window.
+    stops = [e for e in window if e.get("event") in ("INTERRUPT_REQUESTED", "INTERRUPT_STOPPED")]
+    if stops or any(e.get("interrupted") for e in window):
+        first = device_ms(output)
+        before = [ms for e in stops if e["event"] == "INTERRUPT_STOPPED" and e.get("confirmed") is True
+                  and scope(e) == scope(output) and e["record_seq"] < output["record_seq"]
+                  and (ms := device_ms(e)) is not None and meta["question_device_start_ms"] <= ms < first]
+        return {"pre_output_stop_ms": first - max(before)} if before else {}
+    return {"player_drained": True}
 
 
 def independent_audio(directory, meta, events, result, *, high_pass=False):
@@ -491,6 +520,8 @@ def independent_audio(directory, meta, events, result, *, high_pass=False):
     gate = max(18.,quantile(mic,.15)*4)
     result.update(first_audio_ms=onset-tail, audio_source=source)
     result.update(acoustic_onset_ms=onset,question_tail_ms=tail,alignment=confidence)
+    if onset >= tail:
+        result.update(_player_review(meta, events))
     active = [i for i in range(onset//10,len(mic)) if mic[i]>=gate]
     if (len(active)>=25 and len(mic)-active[-1]>=50
             and all(b-a<=150 for a,b in zip(active,active[1:]))):
@@ -516,6 +547,8 @@ def independent_audio(directory, meta, events, result, *, high_pass=False):
                     quiet_ms = len(mic)*10-end
                 if _followup_drain(meta, events, quiet_ms):
                     result["local_drain_quiet_ms"] = quiet_ms
+                elif quiet_ms >= 2000 and result.get("player_drained"):
+                    result["player_drain_quiet_ms"] = quiet_ms
 
 
 def device_intervals(meta, events):

@@ -185,6 +185,12 @@ def interaction(meta, asr, timing):
         if not audible(timing):
             return "待确认", "缺少可听回复证据"
         if not playback_confirmed(meta, timing):
+            if timing.get("pre_output_stop_ms"):
+                return "待确认", "首播前已有停播确认，本轮播完未确认"
+            if timing.get("player_drain_quiet_ms", 0) >= 2000:
+                return "待确认", "推定播完，播放器与字幕标识未匹配"
+            if timing.get("player_drained"):
+                return "待确认", "本轮播放器已排空，录音尾段证据不足"
             return "待确认", "已检测到回复首音，播完未确认"
         if meta.get("outcome") != "reply_output_logged":
             return "待确认", "已检测到回复首音，本轮播报结果未确认"

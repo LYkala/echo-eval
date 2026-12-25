@@ -49,6 +49,11 @@ def note_for(record):
         notes.append(f'首音搜索排除问句标注后余音 {timing["question_suffix_ms"]} ms，计时起点不变')
     if timing.get("local_drain_quiet_ms"):
         notes.append(f'本轮播放器已排空，录音尾部静音 {timing["local_drain_quiet_ms"]} ms，推定本地播完')
+    if timing.get("pre_output_stop_ms"):
+        notes.append(f'同会话最近一次停播确认早于本轮首播 {timing["pre_output_stop_ms"]} ms，不计为本轮打断')
+    if timing.get("player_drain_quiet_ms"):
+        notes.append(f'本轮首播与播放器已关联，播放器已排空，录音尾部静音 {timing["player_drain_quiet_ms"]} ms，'
+                     '推定播完，播放器与字幕标识未匹配，未计入成功')
     if timing.get("audio_source"):
         notes.append("首音依据 " + timing["audio_source"])
     if mos.get("end_basis"):
@@ -202,12 +207,15 @@ def write_table(out, records, summary):
     if verdicts:
         completed, planned = execution["completed"], summary["planned_rounds"]
         ordinary = completed - interaction["planned_interruptions"]
+        estimated = sum("player_drain_quiet_ms" in r["timing"] for r in records)
         rate = f'{completed/planned:.2%}' if planned else "—"
         success = f'{interaction["success"]/ordinary:.2%}' if ordinary else "—"
         sdk = (f'<p>执行完成率 {rate}（{completed}/{planned} 计划轮）。'
                f'设备交互成功率 {success}（{interaction["success"]}/{ordinary} 已完成普通轮，'
                f'含待确认 {interaction["pending"]} 轮，排除计划打断 {interaction["planned_interruptions"]} 轮）。'
                '交互成功需有识别、关联回复、可听首音和播完证据。识别准确率单独计分。</p>') + sdk
+        if estimated:
+            sdk += f"<p>有 {estimated} 轮根据播放器排空和录音尾部静音推定播完，播放器与字幕标识未匹配，保留为待确认。</p>"
         for row, record in zip(rows, records):
             v = record["verdict"]
             row[9] = " · ".join(filter(None, ("执行" + v["execution"], v["execution_reason"],
