@@ -133,9 +133,10 @@ class Simulation:
                       question_playback_started=True, question_playback_completed=True, wake_event=wake,
                       adb_wake=dict(ok=True))
 
-    def run(self):
+    def run(self, *, barge=None):
         self.exit_code = voice.run(SimpleNamespace(output=self.path/"captures", excel=self.dataset,
-                                                   wake_mode="adb", recover_ready_timeout=True, unattended=True))
+                                                   wake_mode="adb", recover_ready_timeout=True, unattended=True,
+                                                   barge=barge))
         self.batch, = (self.path/"captures").glob("voice-*")
         self.state = read(self.file)
         self.summary = read(self.batch/"summary.json")
@@ -297,6 +298,83 @@ def enable_recovery(sim, patch, *, connected=True, visible=False):
                           f"INSTRUMENTATION_RESULT: windowVisible={str(visible).lower()}\n" + output)
         return receipt
     sim.adb.shell.side_effect = probe
+
+
+SECOND_TURN = dict(policy="second", turns=[], delayMs=3000, windowMs=2000)
+
+
+def pending_wake(sim, patch, *, conflict=None):
+    enable_recovery(sim, patch, connected=False, visible=conflict == "visible")
+    probe = sim.adb.shell.side_effect
+    count = 0
+
+    def disconnected(cmd, **kw):
+        nonlocal count
+        count += 1
+        if conflict == "busy":
+            sim.probes = ["busy"]
+        if conflict == "race" and count == 6:
+            sim.probes = ["race"]
+        receipt = probe(cmd, **kw)
+        if count <= 2:
+            receipt.stdout = receipt.stdout.replace("listening=true", "listening=false")
+        return receipt
+
+    sim.failures["180", 1] = 1
+
+    def capture(*args, **kw):
+        r = sim.capture(*args, **kw)
+        if r["case_id"] == "120":
+            r.update(outcome="reply_unconfirmed", session_close=dict(ok=True, status="会话已自然结束"))
+        if r["case_id"] == "180" and not r["question_playback_completed"]:
+            r.update(error="异常恢复后未确认新会话，未播放正文：OPEN_PENDING",
+                     adb_wake=dict(ok=False, receipt=dict(command="wake", pid="77", outcome="OPEN_PENDING")))
+            sim.adb.shell.side_effect = disconnected
+            if conflict == "admission":
+                sim.stream.items.append(dict(event="WAKE_ACCEPTED", request_id="other", device_pid=77))
+        elif r["case_id"] == "180":
+            r.update(health_signal="response", asr_text="已恢复", tts_first_output=True)
+            sim.adb.shell.side_effect = sim.shell
+        return r
+
+    patch.setattr(voice, "capture_case", capture)
+
+
+@pytest.mark.parametrize("conflict", [None, "visible", "busy", "race", "admission"])
+def test_mixed_batch_recovers_only_at_idle_boundary(tmp_path, monkeypatch, conflict):
+    sim = Simulation(tmp_path, monkeypatch, [("120", 1), ("180", 1), ("555", 2)])
+    pending_wake(sim, monkeypatch, conflict=conflict)
+    sim.run(barge=SECOND_TURN)
+    events = sim.summary["recovery_events"]
+    assert sim.summary["barge"]["planned"] == 1
+    assert not sim.results[0]["passed"]
+    voice.dialogue_health.restart.assert_not_called()
+    actions = [e["action"] for e in events if e["kind"] == "health_action"]
+    if conflict:
+        assert not actions and sim.played == [("120", 1)]
+        assert sim.summary["remaining_turns"] == {"180": [1], "555": [1, 2]}
+        return
+    assert [e["status"] for e in events if e["kind"] == "idle_probe"] == (
+        ["未满足 listening, connected"] * 2 + ["未满足 connected"] * 3)
+    assert actions == ["重新建会"]
+    assert [e["signal"] for e in events if e["kind"] == "health_check"] == ["response"]
+    assert sim.wakes[2] == (("180", 1), True)
+    assert sim.played == [("120", 1), ("180", 1), ("555", 1), ("555", 2)]
+    assert not sim.summary["remaining_turns"]
+
+
+def test_recovered_followup_cannot_count_as_interruption(tmp_path, monkeypatch):
+    sim = Simulation(tmp_path, monkeypatch, [("555", 2), ("180", 1)])
+    enable_recovery(sim, monkeypatch)
+    sim.failures["555", 2] = 1
+    sim.run(barge=SECOND_TURN)
+    assert sim.played == [("555", 1), ("555", 2), ("180", 1)]
+    assert (("555", 2), True) in sim.wakes
+    assert not sim.results[0]["passed"]
+    assert sim.summary["barge"]["skipped"] == 1
+    assert sim.summary["barge"]["success_rate"] is None
+    assert read(sim.batch/"1"/"turn-2"/"voice.json")["context_reset_at"] == 2
+    voice.dialogue_health.restart.assert_not_called()
 
 
 @pytest.mark.parametrize("visible", [False, True])

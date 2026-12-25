@@ -2,7 +2,7 @@
 from collections import Counter
 from math import isfinite
 
-from echo_eval.judge import dialogue_asr_tail
+from echo_eval.judge import dialogue_asr_tail, dialogue_stop
 from echo_eval.judge.dialogue_links import device_ms, scope, verified_response
 from echo_eval.runner.dialogue_diagnostics import MISSING, PARTIAL
 
@@ -64,19 +64,7 @@ def segments(meta, events, timing):
 
 
 def confirmed_interrupt(meta, events):
-    """Ignore cleanup captions and interruptions before the latest owned output."""
-    owner = meta.get("attribution") or {}
-    outputs = [o for o in owner.get("outputs", []) if o.get("source_turn") == meta.get("turn")
-               and type(o.get("record_seq")) is int]
-    if not outputs:
-        return False
-    last = max(outputs, key=lambda o: o["record_seq"])
-    found = [e for e in events if e.get("event") == "TTS_FIRST_OUTPUT" and None not in scope(e)
-             and e.get("session_id") == last.get("session_id") and e.get("record_seq") == last["record_seq"]
-             and e.get("output_epoch") == last.get("output_epoch")]
-    return len(found) == 1 and any(
-        e.get("event") == "INTERRUPT_STOPPED" and e.get("confirmed") is True and scope(e) == scope(found[0])
-        and type(e.get("record_seq")) is int and e["record_seq"] > last["record_seq"] for e in events)
+    return dialogue_stop.stop_kind(meta, events) == "interrupted"
 
 
 def playback_confirmed(meta, timing):
@@ -151,6 +139,8 @@ def reply_verdict(meta, timing):
         return "失败", "等待回复超时"
     if meta.get("match_status") != "matched" or not meta.get("tts_first_output"):
         return "待确认", "未关联本轮播报"
+    if meta.get("session_end_stop") and not playback_confirmed(meta, timing):
+        return "待确认", dialogue_stop.REVIEW
     if meta.get("outcome") != "reply_output_logged" or not playback_confirmed(meta, timing):
         return "待确认", "播完未确认"
     if not audible(timing):
@@ -182,6 +172,10 @@ def interaction(meta, asr, timing):
     elif (not (meta.get("asr_text") or "").strip() or meta.get("asr_ownership")
           or owner.get("status") == "empty_in_window"):
         return "待确认", "缺少可归属的 ASR 终稿"
+    if meta.get("session_end_stop") and reply[0] == "待确认" and not playback_confirmed(meta, timing):
+        if audible(timing):
+            return "待确认", "已检测到本轮回复声音，停播发生在会话收尾时，播完待复核"
+        return reply
     if reply[0] == "待确认" and meta.get("match_status") == "matched" and meta.get("tts_first_output"):
         if not audible(timing):
             return "待确认", "缺少可听回复证据"

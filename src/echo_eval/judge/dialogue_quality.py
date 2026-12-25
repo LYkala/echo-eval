@@ -27,7 +27,7 @@ from echo_eval.judge.dialogue_mos_gateway import environment_profile, submit_aud
 from echo_eval.judge.dialogue_timing import turn_timing
 from echo_eval.judge import dialogue_session_mos as session_mos
 from echo_eval.judge.dialogue_reply_tail import mos_input
-from echo_eval.judge import dialogue_qa, dialogue_mos_result as speech_mos
+from echo_eval.judge import dialogue_qa, dialogue_stop, dialogue_mos_result as speech_mos
 from echo_eval.judge.dialogue_table import open_report, write_table, character_counts
 from echo_eval.judge.dialogue_evidence import late_captions, drained_caption, interrupted_caption, recovered_reply
 from echo_eval.judge.dialogue_wer import late_asr_note
@@ -492,8 +492,11 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     if meta.get("barge"):
                         r["barge"] = meta["barge"]
                     if with_qa:
-                        if dialogue_qa.confirmed_interrupt(meta, events):
+                        stop = dialogue_stop.stop_kind(meta, events)
+                        if stop == "interrupted":
                             meta["reply_interrupted"] = True
+                        elif stop == "session_end":
+                            meta["session_end_stop"] = True
                         dialogue_qa.annotate(r,meta,events)
                     # Read-only case review after the playback and QA verdicts are final.
                     original_reply = reply

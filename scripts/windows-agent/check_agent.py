@@ -96,10 +96,24 @@ def verify():
     live = dict(wake_event=dict(scope, event="WAKE_ACCEPTED", device_pid=10), asr_text="问题",
                 question_playback_completed=True, recording_end_reason="no_progress_timeout",
                 window_diagnostics=dict(user_turns=1, timing_log_setup="enabled"))
-    if (health.signal(live, [final]) != health.STALLED or
+    if (not health.enabled(SimpleNamespace(unattended=True, wake_mode="adb", barge=cfg)) or
+            health.signal(live, [final], barge=True) is not None or
+            health.signal(live, [final]) != health.STALLED or
             health.signal(live, [final, dict(scope, event="TTS_TEXT")]) != health.CAPTION):
-        raise RuntimeError("无回复和有字幕无首播的区分失败")
-    print("长测恢复检查通过，已区分无回复与有字幕无首播。")
+        raise RuntimeError("混合批次恢复及无回复识别检查失败")
+    from echo_eval.judge import dialogue_stop
+    close = dict(meta, wake_event=live["wake_event"], question_playback_completed=True,
+                 question_event_index=0, tts_first_output=True, recording_end_reason="session_finished",
+                 idle_at_decision_seconds=8, session_close=dict(ok=True, status="会话已自然结束"))
+    stop = dict(scope, device_pid=10, origin="cloud_playback_stop", interrupt_sequence=4)
+    events = [dict(final, record_seq=2), output,
+              dict(stop, event="INTERRUPT_REQUESTED", record_seq=4, time="2026-01-01 00:00:11.000 +0000"),
+              dict(stop, event="INTERRUPT_STOPPED", record_seq=5, time="2026-01-01 00:00:11.018 +0000", confirmed=True),
+              dict(event="round_finished", device_pid=10, log_time="01-01 00:00:11.024")]
+    if (dialogue_stop.stop_kind(close, events) != "session_end" or
+            dialogue_stop.stop_kind(close, events[:-1]) != "interrupted"):
+        raise RuntimeError("会话收尾与中途打断的区分失败")
+    print("混合批次恢复与自然收尾检查通过，已核对插话保护和中途打断。")
     from echo_eval.s50_local.__main__ import check as check_environment
     from echo_eval.s50_local.releases import available
     from echo_eval.s50_local.cloud import pending

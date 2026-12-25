@@ -19,11 +19,25 @@ def events(row, *names):
     return [dict(row["wake_event"], event=name) for name in names]
 
 
-def test_guarded_recovery_is_only_for_ordinary_unattended_adb_tasks():
-    base = dict(unattended=True, wake_mode="adb")
+@pytest.mark.parametrize("plan", [None, dict(policy="second", turns=[], delayMs=3000, windowMs=2000)])
+def test_guarded_recovery_is_only_for_unattended_adb_tasks(plan):
+    base = dict(unattended=True, wake_mode="adb", barge=plan)
     assert health.enabled(SimpleNamespace(**base))
-    for override in (dict(unattended=False), dict(wake_mode="voice"), dict(barge=True), dict(voiceprint_dir="v")):
+    for override in (dict(unattended=False), dict(wake_mode="voice"), dict(voiceprint_dir="v")):
         assert not health.enabled(SimpleNamespace(**(base | override)))
+
+
+def test_barge_case_can_verify_recovery_but_cannot_trigger_escalation():
+    r = sample(1)
+    assert health.signal(r, events(r, "AUDIO_FIRST_SENT"), barge=True) is None
+    r.update(asr_text="识别", recording_end_reason="no_progress_timeout")
+    r["window_diagnostics"]["user_turns"] = 1
+    assert health.signal(r, events(r, "ASR_FINAL"), barge=True) is None
+    assert health.signal(r, events(r, "ASR_FINAL", "TTS_TEXT"), barge=True) is None
+    r["tts_first_output"] = True
+    output = events(r, "ASR_FINAL", "TTS_FIRST_OUTPUT")
+    assert health.signal(r, output, barge=True) == health.HEALTHY
+    assert health.signal(dict(r, barge_output=output[-1]), output, barge=True) is None
 
 
 def test_silence_requires_owned_audio_and_working_logs():

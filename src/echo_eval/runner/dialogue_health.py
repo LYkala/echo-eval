@@ -21,11 +21,13 @@ class RecoveryConflict(RuntimeError):
 
 
 def enabled(args):
+    # A batch may mix ordinary cases with a few planned interruptions. Recovery
+    # runs only at a case/segment boundary, after capture has released its mic.
     return (getattr(args, "unattended", False) and getattr(args, "wake_mode", None) == "adb"
-            and not getattr(args, "barge", None) and not getattr(args, "voiceprint_dir", None))
+            and not getattr(args, "voiceprint_dir", None))
 
 
-def signal(row, events):
+def signal(row, events, *, barge=False):
     """Only use positive capture evidence. Missing text is not proof of silence."""
     wake = row.get("wake_event") or {}
     diagnostic = row.get("window_diagnostics") or {}
@@ -40,6 +42,10 @@ def signal(row, events):
     kinds = {e.get("event") for e in events}
     if "TTS_FIRST_OUTPUT" in owned and "ASR_FINAL" in owned and row.get("asr_text"):
         return HEALTHY
+    # Overlap intentionally changes the ASR/TTS window. Never escalate on
+    # silence, missing audio or a stalled response in an interruption case.
+    if barge:
+        return None
     if "TTS_FIRST_OUTPUT" in kinds or row.get("tts_first_output") or row.get("audio_in_window"):
         return None
     if row.get("reply_text") or kinds.intersection({"TTS_TEXT", "TTS_TEXT_PROGRESS", "TTS_FIRST_AUDIO"}):

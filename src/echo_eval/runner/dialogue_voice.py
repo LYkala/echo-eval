@@ -31,6 +31,7 @@ from echo_eval.device.adb import AdbClient, AdbError, AdbTimeoutError
 from echo_eval.device.logs import COMPONENT, changed_log_lines, log_cursor, receipt_fields, shell_bytes, write_json
 from echo_eval.judge.dialogue_wer import normalized, word_error
 from echo_eval.judge.dialogue_qa import case_execution
+from echo_eval.judge.dialogue_stop import MIN_IDLE_SECONDS, TRACK_PROGRESS, review_session_end
 from echo_eval.judge.voice_first_sound import analyze as analyze_first_sound
 from echo_eval.runner.voice_capture import WindowsMicrophone, assistant_players, timing_event, wake_identity
 from echo_eval.runner.voice_state import CaseTimingStream, WakeMonitor, finished_wake_attempt, readiness
@@ -678,6 +679,47 @@ def mic_capture_active(adb, pid):
     return bool(capture.strip())
 
 
+class TerminalDrain:
+    """Observe existing AudioFlinger samples. Never end a capture or start a new one."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.key = self.sample = self.since = self.at = None
+        self.advanced = False
+
+    def observe(self, dump, pid, tracks, rows, now):
+        outputs = [e for e in rows if e.get("event") == "TTS_FIRST_OUTPUT"]
+        if not outputs or not tracks or len(tracks) != 1:
+            self.reset()
+            return
+        (track, session), frame = next(iter(tracks.items()))
+        epoch = outputs[-1].get("output_epoch")
+        seq = outputs[-1].get("record_seq")
+        latest = max((e["record_seq"] for e in rows if type(e.get("record_seq")) is int), default=None)
+        key = (track, session, epoch, seq, latest)
+        if self.key != key or now - self.at > 6:
+            self.advanced = False
+            self.since = None
+        elif frame != self.sample:
+            self.advanced = int(frame, 16) > int(self.sample, 16)
+            self.since = None
+        self.key, self.sample, self.at = key, frame, now
+        if not self.advanced or not drained_tracks(dump, pid):
+            self.since = None
+        elif self.since is None:
+            self.since = now
+
+    def proof(self, now):
+        if self.since is None or self.at - self.since < MIN_IDLE_SECONDS or now - self.at > 5:
+            return None
+        track, session, epoch, seq, latest = self.key
+        if type(seq) is int and type(epoch) is int:
+            return dict(output_seq=seq, epoch=epoch, last_seq=latest,
+                        stable_ms=int((self.at - self.since)*1000), positions=[[track, session, self.sample]])
+
+
 def wait_for_reply(stream, index, expected, wake, adb, pid, baseline, first_wait, playback_limit, action,
                    levels=None, require_identity=False, excluded=(), next_phase=None, idle=None, close_at_end=False):
     first_deadline = time.monotonic() + first_wait
@@ -687,6 +729,7 @@ def wait_for_reply(stream, index, expected, wake, adb, pid, baseline, first_wait
     max_wait = (idle or {}).get("playback_hard_limit", playback_limit)
     absolute_end = first_deadline + max_wait
     track_frames = {}
+    terminal = TerminalDrain()
     next_track_check = 0
     tracked = set()
     last_count = -1
@@ -746,6 +789,9 @@ def wait_for_reply(stream, index, expected, wake, adb, pid, baseline, first_wait
                 continue
         if idle is not None:
             if any(e["event"] == "round_finished" and e.get("device_pid") == pid for e in rows):
+                proof = terminal.proof(time.monotonic())
+                if proof:
+                    idle["terminal_drain"] = proof
                 return "session_finished", sorted(tracked)
         if idle and idle.get("barge_target"):
             output = dialogue_barge.anchor(rows, info, wake, idle["question_ms"])
@@ -850,12 +896,15 @@ def wait_for_reply(stream, index, expected, wake, adb, pid, baseline, first_wait
             # Sample real positions only when the regular progress signals fall silent.
             if (idle is not None and players and now >= next_track_check and now - idle["last"] >= 4
                     and any(players.get(p, ("", None))[0] == "started" for p in tracked)):
-                frames = output_tracks(audio_track_dump(adb, pid), pid) or {}
+                dump = audio_track_dump(adb, pid)
+                frames = output_tracks(dump, pid) or {}
+                if next_phase is None and not idle.get("barge_target"):
+                    terminal.observe(dump, pid, frames, rows, time.monotonic())
                 next_track_check = time.monotonic() + 3
                 for key, value in frames.items():
                     frame = int(value, 16)
                     if key in track_frames and frame > track_frames[key]:
-                        idle.update(last=time.monotonic(), source="S50 音轨播放位置前进")
+                        idle.update(last=time.monotonic(), source=TRACK_PROGRESS)
                         idle["frame_progress"] = idle["last"]
                     track_frames[key] = max(frame, track_frames.get(key, 0))
             if idle is None and heard and silence >= MIC_SILENCE_LIMIT_SECONDS:
@@ -1420,6 +1469,8 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                     result["playback_extensions"] = idle.get("playback_extensions", 0)
                     result["playback_hard_limit_seconds"] = idle["playback_hard_limit"]
                     result["last_progress_source"] = idle["source"]
+                    if reason == "session_finished" and idle.get("terminal_drain"):
+                        result["terminal_drain"] = idle["terminal_drain"]
                     if "mic_quiet_at_timeout_seconds" in idle:
                         result["mic_quiet_at_timeout_seconds"] = idle["mic_quiet_at_timeout_seconds"]
                         result["last_seq_at_timeout"] = idle.get("last_seq_at_timeout")
@@ -1572,8 +1623,8 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
         if result["question_playback_completed"] and scoring_index is not None:
             diagnostic = dialogue_diagnostics.observe(result, scoring_events[scoring_index:])
             result["window_diagnostics"] = diagnostic
-            if dialogue_health.enabled(args) and not barge:
-                signal = dialogue_health.signal(result, events)
+            if dialogue_health.enabled(args):
+                signal = dialogue_health.signal(result, events, barge=bool(barge))
                 if signal:
                     result["health_signal"] = signal
             if diagnostic["asr_log"] == dialogue_diagnostics.PARTIAL and not result.get("asr_text"):
@@ -2148,19 +2199,22 @@ def review_case_scores(directory, rounds, adb, monitor_events=(), single=False):
     ownership = case_reviews(rounds,timelines)
     attach_word_scores(rounds,ownership)
     from echo_eval.judge.dialogue_timing import measure_owned_audio
-    for path,r in zip(paths,rounds):
+    for path, r, events in zip(paths, rounds, timelines):
         if r.get("attribution"):
             r["voice_metrics"] = measure_owned_audio(path, r)
             decision = ownership.get(r.get("turn"))
             if decision:
                 r["asr_ownership"] = decision
+            if single:
+                review_session_end(r, events)
             write_json(path / "voice.json", r)
             write_json(path / "evaluation.json", dict(passed=r["outcome"]=="reply_output_logged",mode="dialogue_voice",**r))
 
 
 def capture_multi(args, case, index, directory, seen, monitor, before_wake, on_checkpoint=None, *, start_at=0):
     plan = getattr(args, "barge", None)
-    barge = dialogue_barge.Capture(plan, dialogue_barge.targets(case, plan)) if plan else None
+    targets = dialogue_barge.targets(case, plan)
+    barge = dialogue_barge.Capture(plan, targets) if targets else None
     try:
         return _capture_multi(args, case, index, directory, seen, monitor, before_wake, on_checkpoint, start_at, barge)
     finally:
