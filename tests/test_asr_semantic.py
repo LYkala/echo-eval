@@ -33,8 +33,6 @@ def test_only_numeric_expression_and_punctuation_match_locally(text, actual):
 @pytest.mark.parametrize("text,actual", [
     ("打开芒果TV", "开芒果TV。"),
     ("打开网易云音乐", "开网易云音乐"),
-    ("把音量调到50%", "音量调到百分之五十"),
-    ("帮我静音", "静音"),
     ("大点儿声", "点声"),
     ("把声儿往上拨一格", "把声往下拨一格"),
     ("把声儿往上拨一格", "把声往上拨两格"),
@@ -44,6 +42,12 @@ def test_only_numeric_expression_and_punctuation_match_locally(text, actual):
     ("点电视剧", "点击电视剧"),
     ("切歌，换下一首", "下一首。"),
     ("取消静音", "静音"),
+    ("保持声音开着", "把声音关着。"),
+    ("声太轻了，给它响一点儿", "声音太轻了，给他轻一点。"),
+    ("把音量往下拨一格", "音量往上拨一格。"),
+    ("在当前音量上再加两成", "当前音量上再减两成。"),
+    ("有点刺眼，再暗一些", "刺眼，再亮一些。"),
+    ("有点刺眼，再暗一些", "刺眼。"),
     ("往左滑一下", "往右滑一下"),
     ("点击首排", "点击收牌"),
     ("音量调到20%", "音量调高百分之二十"),
@@ -51,6 +55,9 @@ def test_only_numeric_expression_and_punctuation_match_locally(text, actual):
     ("音量调到-20%", "音量调到百分之二十"),
     ("音量调到50%", "音量调到五成"),
     ("音量调到50%", "音量调到百分之十五"),
+    ("音量设成50%", "音量设成百分之十五，音量。"),
+    ("音量设成50%", "音量设成百分之五十，亮度。"),
+    ("音量设成50%", "音量设成百分之五十，关闭声音。"),
     ("音量调到50%再亮度调到30%", "音量调到百分之三十，再亮度调到百分之五十"),
     ("倍速播放设为2倍", "倍速播放设为两"),
     ("点第一个", "点第二个"),
@@ -70,6 +77,35 @@ def test_a_model_cannot_override_an_out_of_scope_difference(text, actual):
     )
     assert result["same"] is False
     assert result["source"] == "rule"
+
+
+@pytest.mark.parametrize("text,actual", [
+    ("声太轻了，给它响一点儿", "声音太轻了，给他响一点。"),
+    ("稍微轻一点，现在太响啦", "稍微轻一点，现在太响了。"),
+    ("把音量往下拨一格", "音量往下拨一格。"),
+    ("把音量关掉", "音量关掉。"),
+    ("打开声音", "开声音。"),
+    ("帮我取消静音 ", "取消静音。"),
+    ("请取消静音一下", "取消静音一下。"),
+    ("保持声音开着", "把声音开着。"),
+    ("把音量调到八成", "音量调到八成。"),
+    ("音量设成50%", "音量设成百分之五十，音量。"),
+    ("在当前音量上再加两成", "当前音量上再加两成。"),
+    ("有点刺眼，再暗一些", "刺眼，再暗一些。"),
+])
+def test_allowed_wording_examples_reach_model_with_original_text(text, actual):
+    pair = dict(index=1, text=text, asr_text=actual)
+
+    def review(messages):
+        prompt = messages[0]["content"]
+        assert f"“{text.strip()}”与“{actual}”" in prompt
+        assert json.loads(messages[1]["content"]) == {"items": [pair]}
+        return '{"items":[{"index":1,"same":true,"reason":"操作信息一致"}]}'
+
+    assert semantic.classify_pair(actual, text) is None
+    assert semantic.judge_pairs([pair], chat=review) == [
+        dict(index=1, same=True, reason="操作信息一致", source="model")
+    ]
 
 
 @pytest.mark.parametrize("text,actual", [
@@ -122,7 +158,7 @@ def test_missing_optional_pinyin_does_not_extend_the_allowlist(monkeypatch):
 def test_one_text_only_call_for_candidates_only_with_original_indices(monkeypatch):
     pairs = [
         dict(index=1, text="点收藏", asr_text="点收藏"),
-        dict(index=3, text="帮我静音", asr_text="静音"),
+        dict(index=3, text="关闭声音", asr_text="声音"),
         dict(index=4, text="点击发献", asr_text="点击发现。", context="网易云音乐", passed=True),
         dict(index=5, text="点第一个", asr_text="点第1个"),
         dict(index=8, text="原速", asr_text="元素"),
