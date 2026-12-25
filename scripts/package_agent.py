@@ -9,10 +9,14 @@ import zipfile
 
 RUNTIME = "ea1cdf94359382315f5055cdf2d838bf9a905c5166d7a595b20e09f56b18132e"
 ASSET = "S50-Agent-Windows-x64.zip"
+BACKGROUND_APKS = (
+    "tools/s50-background/S50Background.apk",
+    "tools/s50-background/S50Background-fixed-rate-signed.apk",
+)
 FILES = ["src", "scripts/agent_desktop_entry.py", "scripts/update_agent.py", "UPDATE-AGENT.cmd",
          "scripts/requirements-agent-win64.txt", "scripts/windows-agent", "docs/S50_CLOUD.md",
          "docs/CLOUD_DIALOGUE.md", "configs/device.yaml.example", "configs/packages.yaml",
-         "assets/audio/beep_1s.wav", "assets/wake.wav", "tools/s50-background/S50Background.apk",
+         "assets/audio/beep_1s.wav", "assets/wake.wav", *BACKGROUND_APKS,
          "tools/s50-background/manifest.json", "tools/s50-background/packets"]
 
 
@@ -44,7 +48,7 @@ def build(version, runtime, out):
             data = data.replace(b"@VERSION@", version.encode())
         if path.endswith(".cmd"):
             data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-        if path.endswith(".apk") and path != "tools/s50-background/S50Background.apk":
+        if path.endswith(".apk") and path not in BACKGROUND_APKS:
             raise ValueError("private application")
         if path.endswith((".key", ".pfx", ".log", ".env")) or b"-----BEGIN PRIVATE KEY-----" in data:
             raise ValueError("private file")

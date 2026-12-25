@@ -4,8 +4,8 @@
 
 ## 现场准备
 
-1. 新建并发任务需要开发签名的固定频率版 `S50Background.apk`。将它放到 Agent 工程的 `.runtime/s50-background/` 下并重启 Agent。S50 仍须安装匹配的开发调试版助手。[10 路背景样本](../tools/s50-background/manifest.json) 随代码提供。
-2. 更换样本时，将配套的 `manifest.json` 和 `packets/` 放入现场 Agent 工程根目录的 `.runtime/s50-background/`，或通过 `ECHO_EVAL_S50_BACKGROUND_DIR` 指定目录。开发团队签好的同名 APK 可放在同一目录，用于覆盖仓库自带的包。
+1. Agent 随代码提供开发签名的 [固定频率版 APK](../tools/s50-background/S50Background-fixed-rate-signed.apk) 和 [10 路背景样本](../tools/s50-background/manifest.json)。更新并重启 Agent 后，新建并发任务即可使用内置包。S50 须安装匹配的开发调试版助手。
+2. 更换样本时，将配套的 `manifest.json` 和 `packets/` 放入现场 Agent 工程根目录的 `.runtime/s50-background/`，或通过 `ECHO_EVAL_S50_BACKGROUND_DIR` 指定目录。固定频率任务优先使用同一目录下支持固定频率模式的 `S50Background.apk`，其次使用内置固定频率包。旧模式任务继续使用旧版 APK。
 3. 更新云端和现场 Agent。进入「秒控并发管理」，勾选样本、设置发包间隔及回包超时后保存。首次配置的发包间隔为 1 秒。已保存的间隔继续生效。
 4. 在「开始测试」选择该 S50。总并发数 5 表示同一台 S50 执行 1 路主测，默认每秒并行发起 4 条背景请求。总并发数默认 1，上限为 11。
 

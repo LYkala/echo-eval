@@ -25,6 +25,7 @@ TEST_PACKAGE = "com.huawei.aisf.s50batch"
 MODE = "echo_eval_background_v1"
 FIXED_RATE_MODE = "echo_eval_background_fixed_rate_v2"
 APK = "S50Background.apk"
+FIXED_RATE_APK = "S50Background-fixed-rate-signed.apk"
 OUTCOMES = {"output", "completed", "timeout", "rejected", "no_tx", "tool_error", "cancelled"}
 
 
@@ -50,18 +51,17 @@ def sample_directory(root: Path, directory: Path) -> Path:
     return bundled_directory(root)
 
 
-def background_apk(root: Path, directory: Path) -> Path:
+def background_apk(root: Path, directory: Path, *, fixed_rate: bool = False) -> Path:
     local = directory / APK
+    if fixed_rate:
+        if _apk_supports_mode(local, FIXED_RATE_MODE):
+            return local
+        return bundled_directory(root) / FIXED_RATE_APK
     return local if local.is_file() else bundled_directory(root) / APK
 
 
-def available(root: Path, *, fixed_rate: bool = False) -> bool:
-    directory = tool_directory(root)
-    apk = background_apk(root, directory)
+def _apk_supports_mode(apk: Path, mode: str) -> bool:
     try:
-        samples = sample_directory(root, directory)
-        if not (samples / "manifest.json").is_file() or not (samples / "packets").is_dir():
-            return False
         if not apk.is_file() or apk.stat().st_size > 8_000_000:
             return False
         with ZipFile(apk) as package:
@@ -73,10 +73,21 @@ def available(root: Path, *, fixed_rate: bool = False) -> bool:
             if v2:
                 package.fp.seek(package.start_dir - 16)
                 v2 = package.fp.read(16) == b"APK Sig Block 42"
-            mode = FIXED_RATE_MODE if fixed_rate else MODE
             return mode.encode() in code and (v1 or v2)
     except (BadZipFile, ZipDataError, OSError, RuntimeError, ValueError, KeyError):
         return False
+
+
+def available(root: Path, *, fixed_rate: bool = False) -> bool:
+    directory = tool_directory(root)
+    samples = sample_directory(root, directory)
+    try:
+        if not (samples / "manifest.json").is_file() or not (samples / "packets").is_dir():
+            return False
+    except OSError:
+        return False
+    mode = FIXED_RATE_MODE if fixed_rate else MODE
+    return _apk_supports_mode(background_apk(root, directory, fixed_rate=fixed_rate), mode)
 
 
 def prepare_payload(directory: Path, plan: dict) -> bytes:
@@ -355,10 +366,11 @@ class BackgroundRuntime:
 def background_runtime(root: Path, adb: AdbClient, work: Path, plan: dict, post, log, *, plays_voice: bool):
     fixed_rate = plan.get("cadence") == "fixed-rate"
     if not available(root, fixed_rate=fixed_rate):
-        raise RuntimeError("本机缺少固定频率版已签名 S50Background.apk 或配套样本" if fixed_rate
+        raise RuntimeError("本机缺少已签名的固定频率版 S50 背景 APK 或配套样本" if fixed_rate
                            else "本机缺少可用的已签名 S50Background.apk 或配套样本")
     directory = tool_directory(root)
-    runtime = BackgroundRuntime(adb, background_apk(root, directory), work, plan, post, log, plays_voice=plays_voice)
+    apk = background_apk(root, directory, fixed_rate=fixed_rate)
+    runtime = BackgroundRuntime(adb, apk, work, plan, post, log, plays_voice=plays_voice)
     payload = prepare_payload(sample_directory(root, directory), plan)
     try:
         runtime.open(payload)

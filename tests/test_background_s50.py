@@ -7,7 +7,17 @@ from zipfile import ZipFile
 
 import pytest
 
-from echo_eval.background_s50 import APK, MODE, FIXED_RATE_MODE, available, prepare_payload, sample_directory, tool_directory
+from echo_eval.background_s50 import (
+    APK,
+    FIXED_RATE_APK,
+    FIXED_RATE_MODE,
+    MODE,
+    available,
+    background_apk,
+    prepare_payload,
+    sample_directory,
+    tool_directory,
+)
 
 
 def test_checkout_supplies_signed_apk_and_all_samples(tmp_path, monkeypatch):
@@ -17,13 +27,16 @@ def test_checkout_supplies_signed_apk_and_all_samples(tmp_path, monkeypatch):
     bundled = tmp_path / relative_dir
     bundled.mkdir(parents=True)
     shutil.copyfile(source / APK, bundled / APK)
+    shutil.copyfile(source / FIXED_RATE_APK, bundled / FIXED_RATE_APK)
 
     assert not available(tmp_path)
+    assert not available(tmp_path, fixed_rate=True)
     shutil.copyfile(source / "manifest.json", bundled / "manifest.json")
     shutil.copytree(source / "packets", bundled / "packets")
     directory = tool_directory(tmp_path)
     assert available(tmp_path)
-    assert not available(tmp_path, fixed_rate=True)
+    assert available(tmp_path, fixed_rate=True)
+    assert background_apk(tmp_path, directory, fixed_rate=True) == bundled / FIXED_RATE_APK
     assert sample_directory(tmp_path, directory) == bundled
     plan = {"engine": "s50-batch", "timeout": 8, "interval": 2,
             "lanes": [{"slot": i, "text": ""} for i in range(1, 11)]}
@@ -31,10 +44,18 @@ def test_checkout_supplies_signed_apk_and_all_samples(tmp_path, monkeypatch):
     assert len(json.loads(payload)["packets"]) == 10
     assert json.loads(payload)["interval"] == 2
 
-    # A local APK is an explicit override for a different assistant build.
     directory.mkdir(parents=True)
+    shutil.copyfile(bundled / APK, directory / APK)
+    assert background_apk(tmp_path, directory) == directory / APK
+    assert background_apk(tmp_path, directory, fixed_rate=True) == bundled / FIXED_RATE_APK
+
     (directory / APK).write_bytes(b"invalid local APK")
     assert not available(tmp_path)
+    assert available(tmp_path, fixed_rate=True)
+
+    shutil.copyfile(bundled / FIXED_RATE_APK, directory / APK)
+    assert background_apk(tmp_path, directory, fixed_rate=True) == directory / APK
+    assert available(tmp_path, fixed_rate=True)
 
 
 def test_local_sample_directory_takes_precedence(tmp_path, monkeypatch):
