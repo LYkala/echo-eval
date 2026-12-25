@@ -410,7 +410,8 @@ export default async function RunDetailPage({ params, searchParams }: {
             )}
           </Form>
           <div className="space-y-2 border-t pt-3">
-            <CaseFilterRow label="执行结果">
+            {dialogue && <p className="text-xs text-muted-foreground">用例结果沿用原判定和手工标记，供筛选和重跑。逐轮执行、设备交互和质量评分见主对话指标。</p>}
+            <CaseFilterRow label={dialogue ? "用例结果" : "执行结果"}>
               {Array.from(resultLabels, ([result, label]) => (
                 <Link
                   key={result}

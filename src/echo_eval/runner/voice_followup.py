@@ -123,9 +123,11 @@ def output_tracks(dump, pid, *, require_empty=False):
 
 def write_turns(batch, cases, records):
     from echo_eval.judge.dialogue_links import METRIC_COLUMNS, metric_values
+    from echo_eval.judge.dialogue_qa import execution
     with (batch / "turn_results.csv").open("w", encoding="utf-8-sig", newline="") as f:
         out = csv.writer(f)
-        out.writerow(["用例ID", "轮次", "参考问句", "正文已播放", "结果", "关联正文播报", "证据目录", "执行状态", "说明", "ASR原文", "整句匹配", "WER", "上行首包至ASR首文本(ms)", "ASR终稿至TTS首输出(ms)", "问句播完至回复判定(s)", "问句播完至追问判定(s)", "录音结束原因", "判定时连续无进展(s)", "末次进展", "ASR归属", "原窗口结果", "问句-ASR-TTS匹配", "首播匹配依据", *METRIC_COLUMNS, *dialogue_diagnostics.COLUMNS])
+        out.writerow(["用例ID", "轮次", "参考问句", "正文已播放", "结果", "关联正文播报", "证据目录", "执行状态", "说明", "ASR原文", "整句匹配", "WER", "上行首包至ASR首文本(ms)", "ASR终稿至TTS首输出(ms)", "问句播完至回复判定(s)", "问句播完至追问判定(s)", "录音结束原因", "判定时连续无进展(s)", "末次进展", "ASR归属", "原窗口结果", "问句-ASR-TTS匹配", "首播匹配依据", *METRIC_COLUMNS, *dialogue_diagnostics.COLUMNS,
+                      "测试执行", "执行说明"])
         for i, case in enumerate(cases, 1):
             record = records[i-1] if i <= len(records) else {}
             results = record.get("rounds", [record] if record else [])
@@ -155,4 +157,4 @@ def write_turns(batch, cases, records):
                               r.get("recording_end_reason"), r.get("idle_at_decision_seconds"), r.get("last_progress_source"),
                               (r.get("attribution") or {}).get("status",""), (r.get("window_result") or {}).get("outcome",""), r.get("match_status"),
                               ((r.get("attribution") or {}).get("outputs") or [{}])[0].get("basis"), *metric_values(r),
-                              *dialogue_diagnostics.values(r)])
+                              *dialogue_diagnostics.values(r), *execution(r)])

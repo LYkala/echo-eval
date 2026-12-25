@@ -492,12 +492,17 @@ function DialogueSummary({job}:{job:JobSummary}) {
   if (!data) return <p className="text-xs text-muted-foreground xl:col-span-2">
     {job.status==="running"||job.status==="queued"?"等待主对话评分":"暂无按轮汇总的问答指标，进入任务查看原始报告。"}
   </p>;
-  return <dl aria-label="主对话指标" className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border/70 text-sm tabular-nums sm:grid-cols-4 xl:col-span-2">
+  const v = data.verdicts;
+  return <dl aria-label="主对话指标" className={"grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border/70 text-sm tabular-nums xl:col-span-2 " + (v ? "sm:grid-cols-3" : "sm:grid-cols-4")}>
     {[
+      ...(v ? [
+        ["执行完成率",percent(v.completed / v.total),v.completed+"/"+v.total+" 轮"],
+        ["设备交互成功率",v.ordinary ? percent(v.success / v.ordinary) : "—",v.success+"/"+v.ordinary+" 轮 · 待确认 "+v.unconfirmed],
+      ] : []),
       ["问答成功率",percent(data.success / data.planned),data.success+"/"+data.planned+" 轮"],
       ["ASR 准确率 · 全量",data.asr==null?"—":percent(data.asr)],
       ["端到端首音时延 (ms)","设备首播 "+(data.firstOutput?.toFixed(1) ?? "—"),"录音首音 "+(data.firstAudio?.toFixed(1) ?? "—")],
-      ["完整播放",data.played+" / "+data.planned+" 轮"],
+      ["完整播放",data.played+" / "+(v?.total ?? data.planned)+" 轮"],
     ].map(([name,value,hint],i)=><div key={name} className={"min-w-0 px-3 py-2.5 "+(i?"bg-card":"bg-accent/60")}>
       <dt className="text-xs font-medium text-muted-foreground">{name}</dt>
       <dd className={"mt-1 flex flex-wrap items-baseline gap-x-2 font-semibold "+(i?"":"text-primary")}>{value}

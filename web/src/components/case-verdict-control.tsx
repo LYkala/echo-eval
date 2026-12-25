@@ -40,7 +40,7 @@ export function CaseVerdictControl({ jobId, caseId, verdict, voice }: {
     <div className="space-y-1">
       <select
         aria-label={`${caseId} 手工标记`}
-        title={voice ? "手工标记仅调整用例执行状态，逐轮问答指标仍按原始证据计算" : "手工标记将覆盖本例全部语料，并重新统计成功率和时延"}
+        title={voice ? "手工标记仅调整用例结果，逐轮执行、设备交互和问答指标仍按原始证据计算" : "手工标记将覆盖本例全部语料，并重新统计成功率和时延"}
         aria-busy={saving || refreshing}
         className="h-9 max-w-full cursor-pointer rounded-md border border-input bg-card px-2 text-sm font-medium hover:border-primary/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
         value={verdict ?? ""}

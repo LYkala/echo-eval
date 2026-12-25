@@ -85,6 +85,7 @@ function Delays({ metrics: m }: { metrics: DialogueMetrics }) {
 }
 
 export function DialogueOverview({ metrics: m }: { metrics: DialogueMetrics }) {
+  const v = m.verdicts;
   const cards = [
     {
       label: "问答成功率",
@@ -118,6 +119,43 @@ export function DialogueOverview({ metrics: m }: { metrics: DialogueMetrics }) {
   ];
   return (
     <div className="space-y-3">
+      {v && (
+        <div className="grid gap-3 md:grid-cols-2">
+          <Card className="p-4">
+            <h3 className="text-sm font-semibold">测试执行完成率</h3>
+            <div className="mt-2 flex flex-wrap items-baseline gap-2 tabular-nums">
+              <strong className="text-2xl">{percent(v.completed / v.total)}</strong>
+              <span className="text-xs text-muted-foreground">{v.completed} / {v.total} 计划轮</span>
+            </div>
+            <p className="mt-2 text-xs">未完成 {v.incomplete} · 待确认 {v.pending} · 未执行 {v.notRun}
+              {v.total > v.completed + v.incomplete + v.pending + v.notRun &&
+                <> · 等待结果 {v.total - v.completed - v.incomplete - v.pending - v.notRun}</>}
+            </p>
+            <p className="mt-2 text-xs text-muted-foreground">问句播完且采集正常结束即计完成，设备未回复也保留本次测试。</p>
+          </Card>
+          <Card className="p-4">
+            <h3 className="text-sm font-semibold">设备交互成功率</h3>
+            <div className="mt-2 flex flex-wrap items-baseline gap-2 tabular-nums">
+              <strong className="text-2xl">{percent(v.ordinary ? v.success / v.ordinary : null)}</strong>
+              <span className="text-xs text-muted-foreground">{v.success} / {v.ordinary} 已完成普通轮</span>
+            </div>
+            <p className="mt-2 text-xs">失败 {v.failed} · 待确认 {v.unconfirmed} · 排除计划打断 {v.interruptions}</p>
+            <p className="mt-2 text-xs text-muted-foreground">需有非空识别、关联回复、录音首音和播完证据。待确认计入分母，ASR 准确率单独评分。</p>
+            {Object.keys(v.reasons).length > 0 && (
+              <details className="mt-2 text-xs">
+                <summary className="cursor-pointer font-medium text-primary">查看失败和待确认原因</summary>
+                <dl className="mt-2 space-y-1">
+                  {Object.entries(v.reasons).sort((a, b) => b[1] - a[1]).map(([reason, n]) => (
+                    <div key={reason} className="flex justify-between gap-2">
+                      <dt>{reason}</dt><dd className="shrink-0 tabular-nums">{n} 轮</dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
+            )}
+          </Card>
+        </div>
+      )}
       <div className="grid gap-2 sm:grid-cols-2 sm:gap-3 xl:grid-cols-4">
         {cards.map(({ label, text, sub, extra, Icon, color }) => (
           <Card key={label} className="p-4">

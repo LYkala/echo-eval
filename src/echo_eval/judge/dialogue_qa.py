@@ -6,6 +6,9 @@ from echo_eval.judge.dialogue_links import device_ms, scope, verified_response
 from echo_eval.runner.dialogue_diagnostics import MISSING, PARTIAL
 
 THRESHOLD = 80
+VERDICT_COLUMNS = ("测试执行", "执行说明", "设备交互", "交互说明")
+CAPTURE_ERRORS = {"capture_error": "采集异常", "interrupted": "采集中止", "boundary_unconfirmed": "会话边界未确认",
+                  "pid_changed": "助手进程发生变化", "pid_timeout": "查询助手进程超时", "wake_unconfirmed": "唤醒未确认"}
 COLUMNS = ("问答结果", "问答原因", "尾音至末次终稿(ms)", "末次终稿至首播(ms)", "首播至首音(ms)",
            "尾音至首播(ms)", "ASR文本事件", "问句标注来源", "参考字符数", "字符错误数", "正文已播放", "疑似截断", "中断时字幕（仅复核）")
 
@@ -81,6 +84,27 @@ def playback_confirmed(meta, timing):
                 or timing.get("local_drain_quiet_ms", 0) >= 2000)
 
 
+def execution(meta):
+    """Did the test finish applying the stimulus and observing the device?"""
+    outcome = meta.get("outcome")
+    original = (meta.get("window_result") or {}).get("outcome") or outcome
+    for code in (original, outcome):
+        if code in CAPTURE_ERRORS:
+            return "未完成", CAPTURE_ERRORS[code]
+    if not meta.get("question_playback_completed"):
+        return ("未完成", "问句未播完") if meta.get("question_playback_started") else ("未执行", "未播放")
+    if not meta.get("recording_end_reason") or original not in (
+            "reply_output_logged", "asr_body_missing", "reply_unconfirmed", "playback_end_unconfirmed", "device_session_ended"):
+        return "待确认", "缺少采集结束记录"
+    return "已完成", ""
+
+
+def case_execution(result, planned):
+    turns = result.get("rounds", [result])
+    completed = sum(execution(t)[0] == "已完成" for t in turns)
+    return f"测试执行 {completed}/{planned} 轮"
+
+
 def decide(meta, asr, timing):
     if not meta.get("question_playback_completed"):
         if meta.get("outcome") == "wake_unconfirmed":
@@ -108,6 +132,15 @@ def decide(meta, asr, timing):
         return "失败", "空识别"
     if 100 * asr["errors"] >= (100 - THRESHOLD) * asr["reference_units"]:
         return "失败", "ASR 准确率未超过 80%"
+    return reply_verdict(meta, timing)
+
+
+def audible(timing):
+    audio = timing.get("first_audio_ms")
+    return type(audio) in (float, int) and isfinite(audio) and audio >= 0
+
+
+def reply_verdict(meta, timing):
     reason = meta.get("recording_end_reason")
     if reason == "interrupted_reply_ready" or meta.get("reply_interrupted"):
         return "失败", "回复被打断"
@@ -119,9 +152,43 @@ def decide(meta, asr, timing):
         return "待确认", "未关联本轮播报"
     if meta.get("outcome") != "reply_output_logged" or not playback_confirmed(meta, timing):
         return "待确认", "播完未确认"
-    if timing.get("first_audio_ms") is None or timing["first_audio_ms"] < 0:
+    if not audible(timing):
         return "待确认", "缺少可听回复证据"
     return "成功", ""
+
+
+def interaction(meta, asr, timing):
+    """Require a recognized turn and audible, completed reply, regardless of transcription accuracy."""
+    if meta.get("planned_interruption"):
+        return "计划打断", "已确认插话重叠"
+    if meta.get("context_reset_at"):
+        return "待确认", "原会话已中断，新会话补播"
+    if meta.get("missing_asr_kind") == "device_prepare_error":
+        return "失败", "设备建会失败"
+    if meta.get("missing_asr_kind") == "empty_final" and not meta.get("asr_text"):
+        return "失败", "空识别"
+    reply = reply_verdict(meta, timing)
+    if reply[0] == "失败":
+        return reply
+    if meta.get("recording_end_reason") == "first_output_timeout" and not meta.get("tts_first_output"):
+        return "失败", "等待回复超时"
+    owner = meta.get("attribution") or {}
+    if owner.get("reply_reassigned") or owner.get("reply_source_turns") or owner.get("status") == "uncertain":
+        return "待确认", "本轮回复归属待复核"
+    if asr.get("status") == "scored":
+        if not (asr.get("text") or "").strip():
+            return "失败", "空识别"
+    elif (not (meta.get("asr_text") or "").strip() or meta.get("asr_ownership")
+          or owner.get("status") == "empty_in_window"):
+        return "待确认", "缺少可归属的 ASR 终稿"
+    if reply[0] == "待确认" and meta.get("match_status") == "matched" and meta.get("tts_first_output"):
+        if not audible(timing):
+            return "待确认", "缺少可听回复证据"
+        if not playback_confirmed(meta, timing):
+            return "待确认", "已检测到回复首音，播完未确认"
+        if meta.get("outcome") != "reply_output_logged":
+            return "待确认", "已检测到回复首音，本轮播报结果未确认"
+    return reply
 
 
 def annotate(record, meta, events):
@@ -131,6 +198,9 @@ def annotate(record, meta, events):
     # Negative time alone can be within clock uncertainty. This flag is diagnostic only.
     early = t.get("tail_to_final_ms",0) < -max(200, t.get("clock_width_ms",0)/2)
     record["qa"] = dict(status=status,reason=reason, truncated=bool(early and asr.get("sentence_match") is False))
+    state, detail = execution(meta)
+    device, basis = interaction(meta, asr, t) if state == "已完成" else ("未评估", "")
+    record["verdict"] = dict(execution=state, execution_reason=detail, interaction=device, interaction_reason=basis)
 
 
 def csv_cells(r, pair):
@@ -172,6 +242,15 @@ def aggregate(summary, records, count_chars, percentile):
     missing = max(0,planned-len(records)) if summary["state"] != "running" else 0
     if missing:
         reasons["未播放"] += missing
+    if records and all("verdict" in r for r in records):
+        done = Counter(r["verdict"]["execution"] for r in records)
+        device = Counter(r["verdict"]["interaction"] for r in records)
+        summary["execution"] = dict(completed=done["已完成"], incomplete=done["未完成"], pending=done["待确认"],
+                                    not_run=done["未执行"] + missing)
+        issues = Counter(r["verdict"]["interaction_reason"] for r in records
+                         if r["verdict"]["interaction"] in ("失败", "待确认"))
+        summary["interaction"] = dict(success=device["成功"], failed=device["失败"], pending=device["待确认"],
+                                      planned_interruptions=device["计划打断"], reasons=dict(issues))
     summary["qa"] = dict(planned=planned-interruptions,planned_interruptions=interruptions,success=len(valid),played=sum(r["played"] for r in records),
                          threshold=THRESHOLD,asr_accuracy=full,asr_success_accuracy=ok,asr_count=n,asr_success_count=m,
                          empty_asr=reasons.get("空识别",0),sentence_matches=sum(r["asr"].get("sentence_match") is True for r in records),

@@ -30,6 +30,7 @@ from echo_eval.stimulus.wake_audio import available_wake_audio, select_wake_audi
 from echo_eval.device.adb import AdbClient, AdbError, AdbTimeoutError
 from echo_eval.device.logs import COMPONENT, changed_log_lines, log_cursor, receipt_fields, shell_bytes, write_json
 from echo_eval.judge.dialogue_wer import normalized, word_error
+from echo_eval.judge.dialogue_qa import case_execution
 from echo_eval.judge.voice_first_sound import analyze as analyze_first_sound
 from echo_eval.runner.voice_capture import WindowsMicrophone, assistant_players, timing_event, wake_identity
 from echo_eval.runner.voice_state import CaseTimingStream, WakeMonitor, finished_wake_attempt, readiness
@@ -2804,7 +2805,7 @@ def save_summary(batch, cases, records, stopped, *, audio_checks=None, recovery=
     for i, (case, result) in enumerate(zip(cases, records), 1):
         rows.append(dict(case_id=case.case_id, name=case.rounds[0].input_text,
                          passed=None if result["outcome"] == "in_progress" else result["outcome"] == "reply_output_logged",
-                         run_dir=str(batch / str(i)),
+                         run_dir=str(batch / str(i)), execution=case_execution(result, len(case.rounds)),
                          error=result.get("error") or result.get("note") or "", outcome=result["outcome"],
                          wake_handover=result.get("wake_handover"),
                          missing_asr_kind=result.get("missing_asr_kind") if result["outcome"] == "asr_body_missing" else None))
@@ -2843,11 +2844,11 @@ def write_results_csv(batch, cases, records, stopped):
         writer = csv.writer(file)
         writer.writerow(["序号", "用例ID", "执行状态", "唤醒成功", "参考问句", "ASR原文", "整句匹配", "WER",
                          "疑似带入唤醒词", "已匹配正文播报输出", "录音结束原因", "说明", "证据目录",
-                         "正文额外前缀", "同窗其他非空ASR", "结果类型", "回复关联ASR", "整句评分文本", "下一条唤醒前状态", "ADB唤醒兜底"])
+                         "正文额外前缀", "同窗其他非空ASR", "结果类型", "回复关联ASR", "整句评分文本", "下一条唤醒前状态", "ADB唤醒兜底", "测试执行"])
         for i, case in enumerate(cases, 1):
             ref = case.rounds[0].input_text
             if i > len(records):
-                writer.writerow([i, case.case_id, "未执行", "", ref, "", "", "", "", "", "", stopped, "", "", "", "", "", "", "", ""])
+                writer.writerow([i, case.case_id, "未执行", "", ref, "", "", "", "", "", "", stopped, "", "", "", "", "", "", "", "", "未执行"])
                 continue
             r = records[i-1]
             passed = r["outcome"] == "reply_output_logged"
@@ -2866,7 +2867,8 @@ def write_results_csv(batch, cases, records, stopped):
                              r.get("recording_end_reason") or r["outcome"],
                              "；".join(x for x in details if x), str(i), r.get("asr_extra_prefix"),
                              " | ".join(r.get("other_asr_texts") or []), r["outcome"], r.get("reply_asr_text"), r.get("asr_text"),
-                             (r.get("wake_handover") or {}).get("status"), flag((r.get("adb_wake_fallback") or {}).get("ok"))])
+                             (r.get("wake_handover") or {}).get("status"), flag((r.get("adb_wake_fallback") or {}).get("ok")),
+                             case_execution(r, len(case.rounds))])
 
 
 def load_batch(args):
@@ -3395,7 +3397,8 @@ def run(args):
                 status = "passed" if passed else "failed"
                 progress.update_case(index=i, case_id=case.case_id, name=case.rounds[0].input_text,
                                      status=status, device_status="done", judge_status=status,
-                                     device_label="采集结束", judge_label="已记录用例结果", run_dir=str(batch / str(i)))
+                                     device_label=case_execution(result, len(case.rounds)), judge_label="已记录用例结果",
+                                     run_dir=str(batch / str(i)))
                 if quality:
                     quality.checkpoint(i)
                 i += 1

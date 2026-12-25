@@ -136,6 +136,9 @@ def write_asr_review(out, records):
 def write_table(out, records, summary):
     write_asr_review(out, records)
     qa = summary.get("qa")
+    execution = summary.get("execution")
+    interaction = summary.get("interaction")
+    verdicts = bool(execution and interaction)
     counts = [character_counts(record) for record in records]
     rows = [cells(record, pair) for record, pair in zip(records, counts)]
     barge_fields = {}
@@ -147,7 +150,8 @@ def write_table(out, records, summary):
         writer = csv.writer(tmp)
         writer.writerow([*HEADERS, "参考问句", "已归属回复原文", "ASR 中间文本（未评分）", "ASR 归属", "回复归属", "首音定位", "播报切分",
                          *(dialogue_qa.COLUMNS if qa else ()),
-                         *(f"端侧日志 {label}（ms）" for label in SDK_INTERVALS.values()), *barge_fields.values()])
+                         *(f"端侧日志 {label}（ms）" for label in SDK_INTERVALS.values()), *barge_fields.values(),
+                         *(dialogue_qa.VERDICT_COLUMNS if verdicts else ())])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
             basis = ("推定·"+asr["ownership"]["basis"] if asr.get("ownership") else "本轮正文终稿") if asr["status"]=="scored" else ""
@@ -155,7 +159,9 @@ def write_table(out, records, summary):
                              record.get("reply_basis"),record["timing"].get("audio_source"),record["mos"].get("end_basis"),
                              *(dialogue_qa.csv_cells(record,pair) if qa else ()),
                              *(record["timing"].get(key) for key in SDK_INTERVALS),
-                             *(record.get("barge", {}).get(key) for key in barge_fields)])
+                             *(record.get("barge", {}).get(key) for key in barge_fields),
+                             *(record["verdict"][k] for k in ("execution", "execution_reason", "interaction", "interaction_reason")
+                               if verdicts)])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -193,6 +199,19 @@ def write_table(out, records, summary):
         acc = f'{qa["asr_success_accuracy"]:.2%}' if qa["asr_success_count"] else "—"
         sdk = (f'<p>问答成功率 {ratio}（{qa["success"]}/{qa["planned"]} 轮） · 问答成功轮 ASR {acc}。'
                '各指标单独统计有效样本，失败和待确认轮保留已有测量值。设备首播与录音首音分开统计。</p>') + sdk
+    if verdicts:
+        completed, planned = execution["completed"], summary["planned_rounds"]
+        ordinary = completed - interaction["planned_interruptions"]
+        rate = f'{completed/planned:.2%}' if planned else "—"
+        success = f'{interaction["success"]/ordinary:.2%}' if ordinary else "—"
+        sdk = (f'<p>执行完成率 {rate}（{completed}/{planned} 计划轮）。'
+               f'设备交互成功率 {success}（{interaction["success"]}/{ordinary} 已完成普通轮，'
+               f'含待确认 {interaction["pending"]} 轮，排除计划打断 {interaction["planned_interruptions"]} 轮）。'
+               '交互成功需有识别、关联回复、可听首音和播完证据。识别准确率单独计分。</p>') + sdk
+        for row, record in zip(rows, records):
+            v = record["verdict"]
+            row[9] = " · ".join(filter(None, ("执行" + v["execution"], v["execution_reason"],
+                                               "设备交互" + v["interaction"], v["interaction_reason"], "问答" + row[9])))
     if barge_fields:
         attempts = [r["barge"] for r in records if r.get("barge")]
         passed = sum(a["outcome"] == "passed" for a in attempts)

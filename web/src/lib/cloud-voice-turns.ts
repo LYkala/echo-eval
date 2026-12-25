@@ -142,7 +142,7 @@ export function readVoiceCase(attemptDir: string, caseId: string) {
       captions: !reply && !reviewReply && !interruptedCaption && turnDir && typeof meta?.question_event_index === "number" && meta?.question_playback_completed !== false
         ? finalWindowCaption(logEvents, meta.question_event_index) : "",
       score, note: score?.["备注"] || row?.["说明"] || meta?.note,
-      status: row?.["执行状态"], audio: turnDir && fs.existsSync(path.join(turnDir, "steps", "microphone.wav")) ? folder : undefined,
+      status: row?.["测试执行"] || row?.["执行状态"], audio: turnDir && fs.existsSync(path.join(turnDir, "steps", "microphone.wav")) ? folder : undefined,
     };
   });
   const mos = turns.map(t => t.score?.[sessionMetric]).find(Boolean);

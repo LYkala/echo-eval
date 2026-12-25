@@ -198,3 +198,47 @@ test("capture diagnostics and recording links stay independent of scored answers
   assert.equal(b.reply,"");
   assert.equal(b.reviewReply,"仅供复核");
 });
+
+test("execution and interaction have distinct denominators and reject incomplete summaries", async t => {
+  const qa = {planned:5, success:0, played:4, planned_interruptions:1};
+  const execution = {completed:3, incomplete:1, not_run:2, pending:0};
+  const interaction = {success:1, failed:0, pending:1, planned_interruptions:1, reasons:{"播完未确认":1}};
+  const {dir} = await report(t, {qa, execution, interaction});
+  assert.deepEqual(readDialogueMetrics(dir).verdicts, {
+    total:6, completed:3, incomplete:1, pending:0, notRun:2,
+    ordinary:2, interruptions:1, success:1, failed:0, unconfirmed:1, reasons:{"播完未确认":1},
+  });
+  const legacy = await report(t, {qa});
+  assert.equal(readDialogueMetrics(legacy.dir).verdicts, undefined);
+  const broken = await report(t, {qa, execution, interaction:{...interaction,failed:1}});
+  assert.equal(readDialogueMetrics(broken.dir).verdicts, undefined);
+  const live = await report(t, {qa, execution:{...execution,not_run:0}, interaction, state:"running"});
+  assert.equal(readDialogueMetrics(live.dir).verdicts.notRun,0);
+});
+
+test("rerun replaces only latest execution and interaction observations, leaving older QA usable", async t => {
+  const {dir} = await report(t);
+  const header = "用例 ID,轮次,问答结果,测试执行,设备交互,交互说明\n";
+  const first = path.join(dir,"attempts","1","batch","quality");
+  const latest = path.join(dir,"attempts","2"), second = path.join(latest,"batch","quality");
+  for (const [quality, planned, processed] of [[first,5,3],[second,1,1]]) {
+    await mkdir(quality,{recursive:true});
+    await writeFile(path.join(quality,"summary.json"),JSON.stringify({
+      qa:{planned,success:0},processed_rounds:processed,state:"completed",
+    }));
+  }
+  await writeFile(path.join(first,"turns.csv"),header+
+    "a,1,失败,已完成,失败,等待回复超时\na,2,失败,已完成,待确认,播完未确认\nb,1,失败,未完成,未评估,\n");
+  const file = path.join(second,"turns.csv");
+  await writeFile(file,header+"a,1,失败,已完成,成功,\n");
+  const metrics = readDialogueMetrics(latest);
+  assert.equal(metrics.success,0);
+  assert.deepEqual(metrics.verdicts,{
+    total:5,completed:2,incomplete:1,pending:0,notRun:2,ordinary:2,interruptions:0,
+    success:1,failed:0,unconfirmed:1,reasons:{"播完未确认":1},
+  });
+  assert.equal(readVoiceCase(latest,"a").turns[0].score["设备交互"],"成功");
+  await writeFile(file,"用例 ID,轮次,问答结果\na,1,成功\n");
+  assert.equal(readDialogueMetrics(latest).verdicts,undefined);
+  assert.equal(readDialogueMetrics(latest).success,1);
+});

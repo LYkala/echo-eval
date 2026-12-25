@@ -244,7 +244,7 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                 <video
                   className="mt-3 w-full max-w-3xl rounded-lg"
                   controls
-                  preload="metadata"
+                  preload="none"
                   aria-label="用例录屏"
                   src={base + "capture.mp4?" + new URLSearchParams({ case: caseId })}
                 />
@@ -252,6 +252,8 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
             </Card>
           )}
           {turns.map((turn) => {
+            const execution = turn.score?.["测试执行"];
+            const interaction = turn.score?.["设备交互"];
             const verdict = turn.score?.["问答结果"];
             const reason = turn.score?.["问答原因"];
             const finalProxy = turn.score?.["ASR文本事件"] === "ASR_FINAL";
@@ -261,12 +263,29 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                   <h3 className="flex items-center gap-2 font-semibold">
                     <MessageSquareText className="size-4 text-primary" aria-hidden />第 {turn.n} 轮
                   </h3>
+                  {execution && (
+                    <Badge variant={execution === "已完成" ? "pass" : execution === "未完成" ? "fail" : "secondary"}>
+                      执行{execution}
+                    </Badge>
+                  )}
+                  {interaction && (
+                    <Badge variant={interaction === "成功" ? "pass" : interaction === "失败" ? "fail" : "secondary"}>
+                      设备交互 · {interaction}
+                    </Badge>
+                  )}
                   {verdict && (
                     <Badge variant={verdict === "成功" ? "pass" : verdict === "失败" ? "fail" : "secondary"}>问答{verdict}</Badge>
                   )}
-                  <span className="text-sm text-muted-foreground">{reason || turn.status}</span>
+                  {!execution && <span className="text-sm text-muted-foreground">{reason || turn.status}</span>}
                   {turn.score?.["疑似截断"] === "是" && <Badge variant="running">疑似截断</Badge>}
                 </header>
+                {execution && (
+                  <div className="space-y-1 text-xs text-muted-foreground">
+                    {turn.score?.["执行说明"] && <p>执行 · {turn.score["执行说明"]}</p>}
+                    {turn.score?.["交互说明"] && <p>交互 · {turn.score["交互说明"]}</p>}
+                    {reason && <p>问答 · {reason}</p>}
+                  </div>
+                )}
                 {turn.barge && <Interruption row={turn.barge} />}
                 {turn.asrState && (
                   <p className="text-sm text-muted-foreground">

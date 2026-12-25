@@ -2195,6 +2195,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   <select id="dialogue-video" className="w-full rounded border p-2" value={voiceVideo} onChange={e => setVoiceVideo(e.target.value)}>
                     <option value="agent">使用 Agent 配置</option><option value="on">开启</option><option value="off">关闭</option>
                   </select>
+                  <p className="text-xs text-muted-foreground">录屏供人工复核。关闭后仍使用设备日志和现场录音评测主对话。</p>
                   <Label htmlFor="dialogue-quiet">无新回复或播放活动后追问（秒）</Label>
                   <Input id="dialogue-quiet" type="number" min={1} step={1} placeholder="使用 Agent 配置，默认 5 秒"
                     value={voiceQuiet} onChange={e => setVoiceQuiet(e.target.value)}/>

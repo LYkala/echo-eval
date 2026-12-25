@@ -12,7 +12,13 @@ export const segmentColumns = {
   tail_to_audio_ms: "端到端首音时延（ms）",
 } as const;
 export type Segment = keyof typeof segmentColumns;
+type Verdicts = {
+  total: number; completed: number; incomplete: number; pending: number; notRun: number;
+  ordinary: number; interruptions: number; success: number; failed: number; unconfirmed: number;
+  reasons: Record<string, number>;
+};
 export type DialogueMetrics = {
+  verdicts?: Verdicts;
   perMetric: boolean;
   planned: number;
   plannedInterruptions?: number;
@@ -44,10 +50,25 @@ function stat(n: unknown, value: unknown, p50?: unknown, p90?: unknown): Stats {
 function segments(calc: (k: Segment) => Stats) {
   return Object.fromEntries((Object.keys(segmentColumns) as Segment[]).map((k) => [k, calc(k)])) as DialogueMetrics["segments"];
 }
+function verdicts(total: number, execution: Record<string, unknown>, interaction: Record<string, unknown>,
+                  running: boolean): Verdicts | undefined {
+  if (!execution || !interaction) return;
+  const keys = [execution.completed, execution.incomplete, execution.pending, execution.not_run,
+    interaction.success, interaction.failed, interaction.pending, interaction.planned_interruptions];
+  if (!keys.every(n => n === count(n))) return;
+  const [completed, incomplete, pending, notRun, success, failed, unconfirmed, interruptions] = keys.map(count);
+  const observed = completed + incomplete + pending + notRun;
+  const ordinary = completed - interruptions;
+  if (observed > total || (!running && observed !== total) || success + failed + unconfirmed !== ordinary) return;
+  const reasons = Object.fromEntries(Object.entries(interaction.reasons ?? {}).filter((r): r is [string, number] => count(r[1]) > 0));
+  return { total, completed, incomplete, pending, notRun, ordinary, interruptions, success, failed, unconfirmed, reasons };
+}
+
 export function parseDialogueMetrics(report: ReturnType<typeof JSON.parse>): DialogueMetrics | undefined {
   const q = report?.qa;
   if (!count(q?.planned) || q.success !== count(q.success) || q.success > q.planned) return;
   return {
+    verdicts: verdicts(q.planned + count(q.planned_interruptions), report.execution, report.interaction, report.state === "running"),
     perMetric: report.metric_scope === "per_metric",
     planned: q.planned,
     plannedInterruptions: count(q.planned_interruptions),
@@ -76,6 +97,36 @@ export function parseDialogueMetrics(report: ReturnType<typeof JSON.parse>): Dia
 }
 
 type Turn = Record<string, string>;
+function mergedVerdicts(rows: Turn[], total: number, missing: number, running: boolean) {
+  const e = { completed: 0, incomplete: 0, pending: 0, not_run: missing };
+  const i = { success: 0, failed: 0, pending: 0, planned_interruptions: 0 };
+  const reasons = new Map<string, number>();
+  for (const row of rows) {
+    const device = row["设备交互"];
+    switch (row["测试执行"]) {
+      case "已完成": e.completed++; break;
+      case "未完成": e.incomplete++; break;
+      case "待确认": e.pending++; break;
+      case "未执行": e.not_run++; break;
+      default: return; // An older row cannot be classified from QA or playback alone.
+    }
+    if (row["测试执行"] !== "已完成") {
+      if (device !== "未评估") return;
+      continue;
+    }
+    switch (device) {
+      case "成功": i.success++; break;
+      case "失败": i.failed++; break;
+      case "待确认": i.pending++; break;
+      case "计划打断": i.planned_interruptions++; break;
+      default: return;
+    }
+    const reason = row["交互说明"];
+    if (reason && (device === "失败" || device === "待确认")) reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+  }
+  return verdicts(total, e, { ...i, reasons: Object.fromEntries(reasons) }, running);
+}
+
 function values(rows: Turn[], key: string, nonnegative = false) {
   return latencyStatistics(rows.flatMap((r) => {
     if (!r[key]?.trim()) return [];
@@ -138,6 +189,7 @@ function merge(first: DialogueMetrics, dirs: string[]): DialogueMetrics | undefi
   const missing = running ? 0 : total - rows.length;
   if (missing) reasons.set("未播放", (reasons.get("未播放") ?? 0) + missing);
   return {
+    verdicts: mergedVerdicts(rows, total, missing, running),
     perMetric: rows.some((r) => independent.has(r)),
     planned: total - plannedInterruptions, plannedInterruptions,
     threshold: first.threshold,

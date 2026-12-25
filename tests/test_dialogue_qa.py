@@ -282,3 +282,69 @@ def test_latest_caption_on_close_can_use_scoped_bot_when_player_utterance_advanc
     for changes in (dict(utterance=3), dict(turn="other"), dict(run="other"), dict(session_id="other"),
                     dict(request_turn="other"), dict(interrupted=True), dict(parts=2), dict(gap=True)):
         assert not recover(dict(closing, **changes))
+
+
+@pytest.mark.parametrize("changes,expected", [
+    (dict(outcome="reply_unconfirmed", recording_end_reason="no_progress_timeout", tts_first_output=False),
+     ("已完成", "失败", "等待回复超时")),
+    (dict(outcome="asr_body_missing", missing_asr_kind="empty_final", asr_text=""),
+     ("已完成", "失败", "空识别")),
+    (dict(outcome="asr_body_missing", missing_asr_kind="no_final", asr_text=None,
+          recording_end_reason="session_finished"), ("已完成", "待确认", "缺少可归属的 ASR 终稿")),
+    (dict(planned_interruption=2), ("已完成", "计划打断", "已确认插话重叠")),
+    (dict(reply_interrupted=True), ("已完成", "失败", "回复被打断")),
+    (dict(context_reset_at=1), ("已完成", "待确认", "原会话已中断，新会话补播")),
+    (dict(playback_end_confirmed=False), ("已完成", "待确认", "已检测到回复首音，播完未确认")),
+    (dict(attribution={"reply_reassigned":True}), ("已完成", "待确认", "本轮回复归属待复核")),
+    (dict(outcome="capture_error"), ("未完成", "未评估", "")),
+    (dict(window_result={"outcome":"interrupted"}), ("未完成", "未评估", "")),
+    (dict(question_playback_started=True, question_playback_completed=False), ("未完成", "未评估", "")),
+    (dict(question_playback_completed=False, outcome="wake_unconfirmed"), ("未完成", "未评估", "")),
+    (dict(question_playback_completed=False, outcome="device_session_ended"), ("未执行", "未评估", "")),
+    (dict(recording_end_reason=None), ("待确认", "未评估", "")),
+])
+def test_test_execution_and_device_interaction_are_independent(changes, expected):
+    meta, *_ = evidence()
+    meta.update(expected_text="今天天气", asr_text="明天")
+    meta.update(changes)
+    r = dict(asr=asr_score(meta, []), timing=dict(first_audio_ms=0))
+    qa.annotate(r, meta, [])
+    v = r["verdict"]
+    assert (v["execution"], v["interaction"], v["interaction_reason"]) == expected
+
+
+@pytest.mark.parametrize("audio", [None, -1, float("nan"), float("inf"), False])
+def test_interaction_requires_valid_microphone_onset(audio):
+    meta, *_ = evidence()
+    meta.update(expected_text="今天天气", asr_text="明天")
+    assert qa.interaction(meta, asr_score(meta, []), {"first_audio_ms":audio}) == ("待确认", "缺少可听回复证据")
+
+
+def test_verdict_report_preserves_strict_qa_and_excludes_uncollected_and_planned_interruptions(tmp_path):
+    import csv
+    from echo_eval.judge.dialogue_quality import publish
+    meta, *_ = evidence()
+    meta.update(expected_text="天气", asr_text="明日")
+    turns = [meta, dict(meta, planned_interruption=3), dict(meta, outcome="capture_error"),
+             dict(meta, asr_text=None, missing_asr_kind="no_final", outcome="asr_body_missing")]
+    rows = []
+    for n, turn in enumerate(turns, 1):
+        r = dict(case_id="1", turn=n, played=True, question="天气", timing=dict(first_audio_ms=0),
+                 mos=dict(status="skipped"), text=dict(status="skipped"), asr=asr_score(turn, []))
+        qa.annotate(r, turn, [])
+        rows.append(r)
+    assert qa.case_execution({"rounds":turns}, 5) == "测试执行 3/5 轮"
+    live = publish(tmp_path, rows, 5, "running")
+    assert live["execution"]["not_run"] == 0
+    summary = publish(tmp_path, rows, 5, "completed")
+    assert summary["execution"] == dict(completed=3,incomplete=1,pending=0,not_run=1)
+    assert summary["interaction"] == dict(success=1,failed=0,pending=1,planned_interruptions=1,
+                                          reasons={"缺少可归属的 ASR 终稿":1})
+    assert summary["qa"]["success"] == 0 and summary["qa"]["planned"] == 4
+    with (tmp_path/"turns.csv").open(encoding="utf-8-sig", newline="") as f:
+        first, barge, error, pending = csv.DictReader(f)
+    assert (first["测试执行"],first["设备交互"],first["问答结果"],first["ASR 字符准确率"]) == ("已完成","成功","失败","0.00%")
+    assert barge["设备交互"] == "计划打断" and error["执行说明"] == "采集异常"
+    assert pending["交互说明"] == "缺少可归属的 ASR 终稿"
+    html = (tmp_path/"turns.html").read_text(encoding="utf8")
+    assert "执行完成率 60.00%" in html and "设备交互成功率 50.00%" in html and "问答成功率 0.00%" in html

@@ -39,7 +39,7 @@ export function RunCaseRow({ jobId, row, detailSearch, canRerun, statusLabel, vo
     : row.status === "failed" || row.status === "error" ? "fail"
     : row.status === "running" ? "running" : "secondary";
   const badgeLabel = row.manualVerdict ? `手工${statusLabel}`
-    : voice ? (["passed","failed"].includes(row.status) ? `执行${statusLabel}` : statusLabel) : row.status === "passed" ? "GUI PASS" : row.status === "failed" ? "GUI FAIL" : statusLabel;
+    : voice ? (["passed","failed"].includes(row.status) ? `用例${statusLabel}` : statusLabel) : row.status === "passed" ? "GUI PASS" : row.status === "failed" ? "GUI FAIL" : statusLabel;
 
   return (
     <li className="min-w-0 px-4 py-4 transition-colors hover:bg-muted/40 sm:px-5">

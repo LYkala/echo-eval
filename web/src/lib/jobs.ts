@@ -1072,6 +1072,7 @@ function summarizeJobs(jobs: JobMeta[], datasetLabels: Map<string, EvaluationLab
       isDialogue,
       dialogue: dialogue && {
         planned: dialogue.planned, success: dialogue.success, played: dialogue.played,
+        verdicts: dialogue.verdicts,
         asr: dialogue.asr.mean, firstAudio: dialogue.audio.mean, firstOutput: dialogue.segments.tail_to_output_ms.mean,
       },
       totalConcurrency: !job.demo && (job.taskType ?? evaluationLabel) === "sec-control"
