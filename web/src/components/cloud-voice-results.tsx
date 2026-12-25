@@ -3,7 +3,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { DialogueOverview, TurnTimeline } from "@/components/dialogue-overview";
 import { readBargeSummary, verdicts, type BargeAttempt } from "@/lib/dialogue-barge";
-import { readDialogueMetrics, segmentColumns } from "@/lib/dialogue-metrics";
+import { bargeBreakdown, readDialogueMetrics, segmentColumns } from "@/lib/dialogue-metrics";
 import fs from "node:fs";
 import path from "node:path";
 import { DialogueKeyLog } from "./dialogue-key-log";
@@ -43,14 +43,20 @@ function MetricGrid({ values }: { values: [string, string | undefined, string?][
 
 const ms = (value?: number) => typeof value === "number" && Number.isFinite(value) ? value + " ms" : "—";
 const flag = (value?: boolean) => typeof value !== "boolean" ? "—" : value ? "是" : "否";
+const rate = (n: number, total: number) => total ? (100 * n / total).toFixed(1) + "% (" + n + "/" + total + ")" : "—";
 
 function Interruption({ row }: { row: BargeAttempt }) {
   return <div className="rounded-lg border bg-muted/30 p-3 text-sm">
     <strong>端侧打断 · {verdicts[row.outcome]}</strong>　{row.reason}
     <p className="mt-1 text-xs tabular-nums text-muted-foreground">
-      首播至插话放音 {ms(row.actual_delay_ms)} · 开口至停播请求 {ms(row.request_ms)} · 开口至端侧确认 {ms(row.stop_ms)}
+      首播至插话放音 {ms(row.actual_delay_ms)}
+      {row.onset_delay_ms != null && <> · 首播至实际开口 {ms(row.onset_delay_ms)}（时钟误差 ±{ms(row.clock_error_ms)}）</>}
+      {" "}· 开口至停播请求 {ms(row.request_ms)} · 开口至端侧确认 {ms(row.stop_ms)}
       {" "}· 请求至清队列 {ms(row.flush_ms)} · 已识别 {flag(row.recognized)} · 识别一致 {flag(row.asr_match)} · 已接话 {flag(row.replied)}
     </p>
+    {row.acoustic_note && <p className="mt-1 text-xs text-muted-foreground">
+      {row.acoustic_stop_ms != null && <>开口至录音停声候选 {ms(row.acoustic_stop_ms)} · </>}{row.acoustic_note}
+    </p>}
   </div>;
 }
 
@@ -58,17 +64,35 @@ function InterruptionSummary({ dir, job }: { dir: string; job: JobMeta }) {
   const plan = job.params?.dialogue_barge;
   if (!plan) return null;
   const report = readBargeSummary(dir);
+  const detail = report && bargeBreakdown(report.rows);
   const policy = {second: "第 2 轮", even: "偶数轮", odd: "奇数轮", specified: "第 " + plan.turns.join("、") + " 轮"};
   return <section className="space-y-2 rounded-lg border border-primary/20 bg-accent/20 p-3 text-sm">
     <h4 className="font-semibold">端侧打断 · {policy[plan.policy]} · 首播后 {ms(plan.delayMs)} 插话 · 尾音后 {ms(plan.windowMs)} 截止</h4>
     {report ? <>
       <MetricGrid values={[
-        ["端侧停播确认率", report.decided ? (100 * report.passed / report.decided).toFixed(1) + "%" : "—",
+        ["端侧打断成功率", rate(report.passed, report.decided),
           "已确认 " + report.passed + " · 失败 " + report.failed],
-        ["可判定 / 计划插话", report.decided + " / " + report.rows.length,
+        ["可判定覆盖率", rate(report.decided, report.rows.length),
           "未重叠 " + report.missed + " · 待确认 " + report.uncertain + " · 未执行 " + report.skipped],
         ["开口至端侧确认 · 成功样本均值", ms(report.mean), "按录音对齐人声起点，终点为设备清队列确认"],
       ]} />
+      {detail && detail.overlap > 0 && <>
+        <MetricGrid values={[
+          ["已确认重叠", detail.overlap + " 次", "含已重叠但停播待确认的插话"],
+          ["插话识别率", rate(detail.recognized, detail.overlap), "已取得可归属的非空正文"],
+          ["插话后关联首播率", rate(detail.replied, detail.overlap), "有对应本次插话的新回复首播"],
+        ]} />
+        <div className="overflow-x-auto rounded border">
+          <table className="w-full whitespace-nowrap text-right text-xs tabular-nums">
+            <thead><tr>{["打断时延（ms）", "样本", "平均", "P50", "P90"].map(h => <th className="p-2 first:text-left" key={h}>{h}</th>)}</tr></thead>
+            <tbody>{([["首播至实际开口", detail.onset], ["开口至停播请求", detail.request], ["请求至清队列", detail.flush],
+              ["开口至端侧确认", detail.stop], ["开口至录音停声候选", detail.acoustic]] as const).map(([label, stats]) =>
+                <tr key={label} className="border-t"><th className="p-2 text-left font-normal">{label}</th><td className="p-2">{stats.count}</td>
+                  {[stats.mean, stats.p50, stats.p90].map((n, i) => <td key={i} className="p-2">{n?.toFixed(1) ?? "—"}</td>)}</tr>)}</tbody>
+          </table>
+        </div>
+        <p className="text-xs text-muted-foreground">首播至开口按重叠样本统计。其余时延只统计打断成功且有对应证据的样本。停声候选仅供回听复核。</p>
+      </>}
       <details>
         <summary className="cursor-pointer text-primary">逐次打断结果与接话情况</summary>
         <div className="mt-2 max-h-96 space-y-2 overflow-auto">
@@ -79,7 +103,7 @@ function InterruptionSummary({ dir, job }: { dir: string; job: JobMeta }) {
         </div>
       </details>
     </> : <p>等待现场回传打断结果</p>}
-    <p className="text-xs text-muted-foreground">确认率只统计可判定的重叠样本。端侧确认反映播放器清队列，实际停声需回听。接话另行记录。</p>
+    <p className="text-xs text-muted-foreground">打断成功率按可判定的重叠样本计算，覆盖率按计划插话次数计算。端侧确认反映播放器清队列，实际停声需回听。</p>
   </section>;
 }
 
@@ -370,6 +394,13 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                   ))}
                 </dl>
                 {finalProxy && <p className="text-xs text-muted-foreground">本轮仅记录到终稿，未计入首字时延。</p>}
+                {turn.score?.["ASR 尾字判定"] && <p className="text-xs tabular-nums text-muted-foreground">
+                  ASR 尾字 · {turn.score["ASR 尾字判定"]}
+                  {turn.score["ASR 尾字时延原值(ms)"] && <> · 原值 {turn.score["ASR 尾字时延原值(ms)"]} ms</>}
+                  {turn.score["终稿修订号"] && <> · 修订 {turn.score["终稿修订号"]}</>}
+                  {turn.score["录音时钟误差上限(ms)"] && <> · 时钟误差 ±{turn.score["录音时钟误差上限(ms)"]} ms</>}
+                  {turn.score["ASR 尾字说明"] && <> · {turn.score["ASR 尾字说明"]}</>}
+                </p>}
                 {turn.score && <TurnTimeline score={turn.score} />}
                 <div className="space-y-1">
                   <h4 className="flex items-center gap-1.5 text-sm font-medium">

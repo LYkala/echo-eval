@@ -24,3 +24,14 @@ test("stop rate excludes unknown, unplayed, non-overlap and uses only this attem
   await save(["bad"]);
   assert.equal(readBargeSummary(dir), undefined);
 });
+
+test("duplicate and incomplete plans cannot inflate interruption results", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "barge-proof-"));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  await mkdir(path.join(dir,"batch"));
+  const row = {case_id:"1",turn:2,outcome:"passed",reason:"proof",overlap:true};
+  for (const attempts of [[row,row],[row],[row,{...row,turn:3,overlap:"true"}]]) {
+    await writeFile(path.join(dir,"batch","summary.json"),JSON.stringify({barge:{planned:2,attempts}}));
+    assert.equal(readBargeSummary(dir),undefined);
+  }
+});

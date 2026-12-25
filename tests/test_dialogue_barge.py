@@ -257,3 +257,58 @@ def test_agent_transfers_plan_without_changing_unattended_mode(tmp_path, monkeyp
     assert cloud_voice.main() == 0
     args = runner.call_args.args[0]
     assert args.barge == PLAN and args.unattended and args.wake_mode == "adb"
+
+
+@pytest.mark.parametrize("extra", [
+    [STOP, ACK, ACK], [STOP, ACK, dict(ACK, confirmed=False)], [dict(STOP, logcat_pid=48), ACK],
+    [dict(STOP, record_seq=OUTPUT["record_seq"]), ACK], [STOP, dict(ACK, record_seq=STOP["record_seq"])],
+    [STOP, dict(ACK, record_seq=None)], [dict(STOP, interrupt_sequence=True), dict(ACK, interrupt_sequence=True)],
+    [STOP, dict(ACK, interrupt_sequence=9), ACK], [STOP, state(6422, 87, epoch="8"), ACK],
+    [STOP, dict(event("TTS_FIRST_OUTPUT", 6427), session_id="new"), ACK],
+    [STOP, event("WAKE_ACCEPTED", 6426), ACK],
+    [state(6500, 0, playback="IDLE"), state(10003, 108)],
+    [event("TTS_FIRST_OUTPUT", 8500, output_epoch=8), state(10003, 108)],
+])
+def test_conflicting_or_out_of_scope_interrupt_evidence_is_not_decisive(extra):
+    assert result(PLAY, *extra)["outcome"] == "uncertain"
+
+
+def test_logcat_request_pid_only_used_as_interrupt_evidence():
+    from echo_eval.runner.voice_followup import DialogueMonitor
+    row = DialogueMonitor.parse_event("12-25 12:12:12.234 47 48 I AISF_VOICE_TIMING: " + json.dumps(STOP))
+    assert row["logcat_pid"] == 47 and "device_pid" not in row
+    assert result(PLAY, row, ACK)["outcome"] == "passed"
+
+
+def test_barge_clock_and_stop_edge_are_independent():
+    from echo_eval.judge.voice_first_sound import barge_quiet_edges
+    mic = [0]*30 + [400]*60 + [0]*90
+    ref = [0]*len(mic)
+    assert barge_quiet_edges(ref, mic, 0) == [900]
+    assert barge_quiet_edges(ref[:92], mic, 0) == []
+    ref[88] = 200
+    assert barge_quiet_edges(ref, mic, 0) == []
+    assert barge_quiet_edges([], [], 0) == []
+    assert result(PLAY, STOP, ACK, uncertainty=230)["outcome"] == "uncertain"
+    for edges, extra, expected in [([900], [], 300), ([], [], None), ([900, 1200], [], None),
+                                    ([450], [], None), ([900], [event("TTS_FIRST_OUTPUT", 6680)], None)]:
+        attempt = result(PLAY, STOP, ACK)
+        assert attempt["onset_delay_ms"] == 3200
+        finding = dict(material_tail_ms=2400, alignment_score=.9, barge_quiet_edges_ms=edges)
+        barge._acoustic_review(attempt, finding, OUTPUT, extra, 1800)
+        assert attempt.get("acoustic_stop_ms") == expected
+        assert attempt["stop_ms"] == 232 and attempt["outcome"] == "passed"
+
+
+def test_barge_summary_uses_separate_denominators_and_never_counts_skipped_as_success():
+    passed = dict(result(PLAY, STOP, ACK), recognized=True, replied=False)
+    failed = dict(result(PLAY, STOP, dict(ACK, confirmed=False)), recognized=False, replied=True, stop_ms=900)
+    pending = dict(result(PLAY, STOP), recognized=None, replied=None)
+    rows = [passed, failed, pending, dict(outcome="no_overlap", recognized=True), dict(outcome="skipped")]
+    stats = barge.metrics(rows)
+    assert (stats["overlap"], stats["coverage"], stats["decided"]) == (3, 2/5, 2)
+    assert stats["recognized_rate"] == stats["replied_rate"] == 1/3
+    assert stats["latency"]["stop_ms"] == dict(count=1, mean=232, p50=232, p90=232)
+    assert stats["latency"]["onset_delay_ms"]["count"] == 3
+    assert stats["latency"]["acoustic_stop_ms"]["mean"] is None
+    assert barge.metrics([])["coverage"] is None and barge.metrics(rows[3:])["recognized_rate"] is None

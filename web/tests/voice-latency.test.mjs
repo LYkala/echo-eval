@@ -13,7 +13,7 @@ const hook = registerHooks({
 });
 const { readDialogueDashboardMetrics, readDisplayMetrics, voiceCaseDir } = await import("../src/lib/cloud-voice-reports.ts");
 const { readVoiceCase, readCaptureSummary } = await import("../src/lib/cloud-voice-turns.ts");
-const { readDialogueMetrics } = await import("../src/lib/dialogue-metrics.ts");
+const { bargeBreakdown, readDialogueMetrics } = await import("../src/lib/dialogue-metrics.ts");
 hook.deregister();
 
 const asr = "ASR 首字时延（ms）", audio = "端到端首音时延（ms）";
@@ -241,4 +241,50 @@ test("rerun replaces only latest execution and interaction observations, leaving
   await writeFile(file,"用例 ID,轮次,问答结果\na,1,成功\n");
   assert.equal(readDialogueMetrics(latest).verdicts,undefined);
   assert.equal(readDialogueMetrics(latest).success,1);
+});
+
+test("tail latency hides inconsistent new data without affecting old QA", async t => {
+  const qa = {planned:4, played:4, success:1};
+  const asr_tail = {count:1, mean:150, p50:150, p90:150, early:1, boundary:1, missing:1};
+  const good = await report(t, {qa, asr_tail});
+  assert.deepEqual(readDialogueMetrics(good.dir).asrTail, asr_tail);
+  for (const entry of [undefined, {...asr_tail,missing:2}, {...asr_tail,p90:-1}, {...asr_tail,mean:null}]) {
+    const {dir} = await report(t, {qa,asr_tail:entry});
+    const metrics = readDialogueMetrics(dir);
+    assert.equal(metrics.asrTail,undefined);
+    assert.equal(metrics.success,1);
+  }
+});
+
+test("tail P90 uses latest played turn per case, excludes early finals, and stays optional", async t => {
+  const {dir} = await report(t);
+  const latest = path.join(dir,"attempts","2");
+  const header = "用例 ID,轮次,问答结果,正文已播放,ASR 尾字判定,ASR 尾字时延原值(ms)\n";
+  for (const [id, planned, rows] of [[1,3,"a,1,失败,是,有效,900\na,2,失败,是,提前终稿,-40\nb,1,失败,是,有效,100\n"],
+                                     [2,1,"a,1,失败,是,有效,300\n"]]) {
+    const q = path.join(dir,"attempts",String(id),"batch","quality");
+    await mkdir(q,{recursive:true});
+    await writeFile(path.join(q,"summary.json"),JSON.stringify({
+      qa:{planned,success:0},processed_rounds:planned,state:"completed",
+    }));
+    await writeFile(path.join(q,"turns.csv"),header+rows);
+  }
+  assert.deepEqual(readDialogueMetrics(latest).asrTail,{count:2,mean:200,p50:200,p90:280,early:1,boundary:0,missing:0});
+  await writeFile(path.join(latest,"batch","quality","turns.csv"),"用例 ID,轮次,问答结果,正文已播放\na,1,成功,是\n");
+  assert.equal(readDialogueMetrics(latest).asrTail,undefined);
+  assert.equal(readDialogueMetrics(latest).success,1);
+});
+
+test("barge timing uses successful overlap and excludes missing measurements", () => {
+  const detail = bargeBreakdown([
+    {outcome:"passed",overlap:true,stop_ms:180,onset_delay_ms:3100,recognized:true,acoustic_stop_ms:-3},
+    {outcome:"passed",overlap:true,stop_ms:220,acoustic_stop_ms:Infinity},
+    {outcome:"failed",overlap:true,stop_ms:900,replied:true,onset_delay_ms:3500},
+    {outcome:"uncertain",overlap:true,stop_ms:120,recognized:null},
+    {outcome:"no_overlap",recognized:true,replied:true},
+  ]);
+  assert.deepEqual([detail.overlap,detail.recognized,detail.replied],[4,1,1]);
+  assert.deepEqual(detail.stop,{count:2,mean:200,p50:200,p90:216});
+  assert.equal(detail.onset.mean,3300);
+  assert.equal(detail.acoustic.mean,null);
 });

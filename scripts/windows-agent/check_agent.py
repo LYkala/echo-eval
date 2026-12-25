@@ -69,7 +69,16 @@ def verify():
     cfg = barge.parse_plan('{"policy":"second","turns":[],"delayMs":3000,"windowMs":2000}')
     if barge.targets(SimpleNamespace(rounds=[SimpleNamespace(turn=n) for n in (1,2,3)]),cfg)!={2}:
         raise RuntimeError("插话计划模拟自检失败")
-    print("端侧打断检查通过，已核对仅第 2 轮插话。")
+    from echo_eval.judge import dialogue_asr_tail
+    bounds = [sample["question_device_start_ms"] - 10, sample["question_device_start_ms"] + 10]
+    probe = dict(sample, mic_start_device_bounds_ms=bounds, attribution=dict(status="window", asr_turns=["user"]))
+    tail = dialogue_asr_tail.measure(probe, data, dict(question_tail_ms=300))
+    pending = dialogue_asr_tail.measure(probe, data + [dict(header, revision="3", record_seq=4)], dict(question_tail_ms=300))
+    stats = barge.metrics([dict(outcome="passed", overlap=True, stop_ms=180), dict(outcome="skipped")])
+    if (tail.get("raw_ms") != 200 or pending["status"] != "缺证据"
+            or stats["coverage"] != .5 or stats["latency"]["stop_ms"]["p90"] != 180):
+        raise RuntimeError("尾字时延或打断统计检查失败")
+    print("端侧打断和 ASR 尾字时延检查通过，已核对插话计划、覆盖率及缺失终稿。")
     from echo_eval.runner import dialogue_recovery as recovery
     from types import SimpleNamespace
     played = dict(turn=1, question_playback_completed=True)

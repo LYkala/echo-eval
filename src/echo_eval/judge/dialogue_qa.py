@@ -2,6 +2,7 @@
 from collections import Counter
 from math import isfinite
 
+from echo_eval.judge import dialogue_asr_tail
 from echo_eval.judge.dialogue_links import device_ms, scope, verified_response
 from echo_eval.runner.dialogue_diagnostics import MISSING, PARTIAL
 
@@ -199,6 +200,7 @@ def interaction(meta, asr, timing):
 
 def annotate(record, meta, events):
     t, asr = record["timing"], record["asr"]
+    record["asr_tail"] = dialogue_asr_tail.measure(meta, events, t)
     segments(meta,events,t)
     status, reason = decide(meta,asr,t)
     # Negative time alone can be within clock uncertainty. This flag is diagnostic only.
@@ -264,6 +266,8 @@ def aggregate(summary, records, count_chars, percentile):
                          pending=sum(r["qa"]["status"]=="待确认" for r in records),
                          not_run=reasons.get("未播放",0),reasons=dict(reasons))
     summary["metric_scope"] = "per_metric"
+    if records and all("asr_tail" in r for r in records):
+        summary["asr_tail"] = dialogue_asr_tail.aggregate(records, percentile)
     stats = summary["latency_segments"] = {}
     for name in ("tail_to_final_ms","final_to_output_ms","output_to_audio_ms","tail_to_output_ms","tail_to_audio_ms"):
         key = "first_audio_ms" if name == "tail_to_audio_ms" else name

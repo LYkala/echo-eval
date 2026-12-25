@@ -348,3 +348,76 @@ def test_verdict_report_preserves_strict_qa_and_excludes_uncollected_and_planned
     assert pending["交互说明"] == "缺少可归属的 ASR 终稿"
     html = (tmp_path/"turns.html").read_text(encoding="utf8")
     assert "执行完成率 60.00%" in html and "设备交互成功率 50.00%" in html and "问答成功率 0.00%" in html
+
+
+def tail_case():
+    meta, final, output, _ = evidence()
+    meta.update(wake_event=final, question_device_start_ms=100, question_event_index=0)
+    meta["attribution"].update(status="window", asr_turns=["user"])
+    return meta, dict(final, revision="9", text_id=1, utterance=1), output
+
+
+@pytest.mark.parametrize("tail,status,raw", [
+    (500, "有效", 400), (890, "有效", 10), (900, "时钟边界", 0),
+    (910, "时钟边界", -10), (911, "提前终稿", -11), (1000, "提前终稿", -100)])
+def test_asr_tail_needs_no_reply_and_keeps_signed_value(tail, status, raw):
+    meta, final, _ = tail_case()
+    meta.update(match_status="missing", tts_first_output=False)
+    meta["attribution"]["outputs"] = []
+    result = qa.dialogue_asr_tail.measure(meta, [final], dict(question_tail_ms=tail))
+    assert (result["status"], result["raw_ms"], result["clock_error_ms"]) == (status, raw, 10)
+
+
+def test_latest_complete_revision_is_independent_of_pre_output_segment():
+    meta, final, output = tail_case()
+    newer = dict(final, revision="10", text_id=2, record_seq=3, time="1970-01-01 00:00:04.000 +0000")
+    later = dict(newer, record_seq=4, time="1970-01-01 00:00:05.000 +0000")
+    events = [dict(final, session_id="old"), final, output, newer, later]
+    meta.update(question_event_index=1)
+    timing = dict(question_tail_ms=500)
+    qa.segments(meta, events, timing)
+    assert timing["tail_to_final_ms"] == 400
+    result = qa.dialogue_asr_tail.measure(meta, events, timing)
+    assert result["revision"] == "10" and result["raw_ms"] == 3400
+    assert qa.dialogue_asr_tail.latest_final([dict(newer, part=1, parts=2),
+        dict(later, part=2, parts=2), final])[0] == (5000, "10")
+
+
+@pytest.mark.parametrize("change", [
+    dict(text=None, text_length=2), dict(text=""), dict(parts=2, part=1), dict(complete=False),
+    dict(suppressed=True), dict(afterAudioClosed=True), dict(interrupted=True), dict(gap=True),
+    dict(capture_source="s50_asr_dump"), dict(session_id="alien"), dict(run=None),
+    dict(revision=None), dict(revision="bad"), dict(time="bad"), dict(text_id=[]),
+    dict(utterance=2), dict(time="1970-01-01 00:00:00.080 +0000"),
+    dict(record_seq=1), dict(record_seq=0), dict(record_seq=None), dict(text_id=None)])
+def test_asr_tail_never_substitutes_an_older_revision(change):
+    meta, final, _ = tail_case()
+    row = dict(final, revision="10", record_seq=3)
+    row.update(change)
+    actual = qa.dialogue_asr_tail.measure(meta, [final, row], dict(question_tail_ms=500))
+    assert actual["status"] == "缺证据" and "raw_ms" not in actual
+
+
+@pytest.mark.parametrize("change", [
+    dict(mic_start_device_bounds_ms=[0, 1001]), dict(mic_start_device_bounds_ms=[100, 99]),
+    dict(mic_start_device_bounds_ms=[True, 110]), dict(mic_start_device_bounds_ms=[0, float("nan")]),
+    dict(question_event_index=-1), dict(question_event_index=True), dict(question_event_index=1),
+    dict(question_playback_completed=False), dict(asr_ownership={"inferred": True}),
+    dict(attribution=dict(status="window", asr_turns=["user", "other"])),
+    dict(attribution=dict(status="window", asr_turns=["user"], mixed_finals=True)),
+    dict(attribution=dict(status="window", asr_turns=["user"], outputs=[None])),
+    dict(attribution=dict(status="uncertain", asr_turns=["user"]))])
+def test_untrusted_alignment_or_ownership_does_not_create_tail_evidence(change):
+    meta, final, _ = tail_case()
+    meta.update(change)
+    assert qa.dialogue_asr_tail.measure(meta, [final], dict(question_tail_ms=500))["status"] == "缺证据"
+
+
+def test_tail_aggregates_only_confirmed_wait_in_played_rounds():
+    from echo_eval.judge.dialogue_statistics import percentile
+    meta, final, _ = tail_case()
+    rows = [dict(played=True, asr_tail=qa.dialogue_asr_tail.measure(meta, [final], dict(question_tail_ms=n)))
+            for n in (500, 700, 900, 1000, None)]
+    rows.append(dict(rows[0], played=False))
+    assert qa.dialogue_asr_tail.aggregate(rows, percentile) == dict(
+        count=2, mean=300, p50=300, p90=380, early=1, boundary=1, missing=1)

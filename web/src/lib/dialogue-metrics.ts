@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { latencyStatistics } from "./latency-statistics";
 import { voiceReportRows } from "./voice-report-csv";
+import type { BargeAttempt } from "./dialogue-barge";
 
 type Stats = { count: number; mean: number | null; p50: number | null; p90: number | null };
 export const segmentColumns = {
@@ -19,6 +20,7 @@ type Verdicts = {
 };
 export type DialogueMetrics = {
   verdicts?: Verdicts;
+  asrTail?: Stats & { early: number; boundary: number; missing: number };
   perMetric: boolean;
   planned: number;
   plannedInterruptions?: number;
@@ -50,6 +52,30 @@ function stat(n: unknown, value: unknown, p50?: unknown, p90?: unknown): Stats {
 function segments(calc: (k: Segment) => Stats) {
   return Object.fromEntries((Object.keys(segmentColumns) as Segment[]).map((k) => [k, calc(k)])) as DialogueMetrics["segments"];
 }
+
+export function bargeBreakdown(rows: BargeAttempt[]) {
+  const overlap = rows.filter(a => a.overlap === true);
+  const passed = overlap.filter(a => a.outcome === "passed");
+  function times(key: "request_ms" | "stop_ms" | "flush_ms" | "acoustic_stop_ms" | "onset_delay_ms") {
+    return latencyStatistics((key === "onset_delay_ms" ? overlap : passed).flatMap(a => {
+      const n = number(a[key]);
+      return n !== null && n >= 0 ? [n] : [];
+    }));
+  }
+  return {
+    overlap: overlap.length, recognized: overlap.filter(a => a.recognized === true).length,
+    replied: overlap.filter(a => a.replied === true).length,
+    request: times("request_ms"), stop: times("stop_ms"), flush: times("flush_ms"),
+    acoustic: times("acoustic_stop_ms"), onset: times("onset_delay_ms"),
+  };
+}
+
+function tailSummary(s: ReturnType<typeof JSON.parse>, played: number): DialogueMetrics["asrTail"] {
+  if (!s || ![s.count, s.early, s.boundary, s.missing].every(n => n === count(n))
+      || s.count + s.early + s.boundary + s.missing !== played
+      || (s.count && ![s.mean, s.p50, s.p90].every(v => number(v) !== null && v >= 0))) return;
+  return { ...stat(s.count, s.mean, s.p50, s.p90), early: s.early, boundary: s.boundary, missing: s.missing };
+}
 function verdicts(total: number, execution: Record<string, unknown>, interaction: Record<string, unknown>,
                   running: boolean): Verdicts | undefined {
   if (!execution || !interaction) return;
@@ -69,6 +95,7 @@ export function parseDialogueMetrics(report: ReturnType<typeof JSON.parse>): Dia
   if (!count(q?.planned) || q.success !== count(q.success) || q.success > q.planned) return;
   return {
     verdicts: verdicts(q.planned + count(q.planned_interruptions), report.execution, report.interaction, report.state === "running"),
+    asrTail: tailSummary(report.asr_tail, count(q.played)),
     perMetric: report.metric_scope === "per_metric",
     planned: q.planned,
     plannedInterruptions: count(q.planned_interruptions),
@@ -97,6 +124,23 @@ export function parseDialogueMetrics(report: ReturnType<typeof JSON.parse>): Dia
 }
 
 type Turn = Record<string, string>;
+function mergedTail(played: Turn[]): DialogueMetrics["asrTail"] {
+  if (!played.length) return;
+  const values: number[] = [];
+  let early = 0, boundary = 0, missing = 0;
+  for (const row of played) {
+    const status = row["ASR 尾字判定"];
+    if (status === "缺证据") { missing++; continue; }
+    const raw = row["ASR 尾字时延原值(ms)"]?.trim();
+    if (!raw || !Number.isFinite(Number(raw))) return;
+    const value = Number(raw);
+    if (status === "有效" && value >= 0) values.push(value);
+    else if (status === "提前终稿" && value < 0) early++;
+    else if (status === "时钟边界") boundary++;
+    else return;
+  }
+  return { ...latencyStatistics(values), early, boundary, missing };
+}
 function mergedVerdicts(rows: Turn[], total: number, missing: number, running: boolean) {
   const e = { completed: 0, incomplete: 0, pending: 0, not_run: missing };
   const i = { success: 0, failed: 0, pending: 0, planned_interruptions: 0 };
@@ -190,6 +234,7 @@ function merge(first: DialogueMetrics, dirs: string[]): DialogueMetrics | undefi
   if (missing) reasons.set("未播放", (reasons.get("未播放") ?? 0) + missing);
   return {
     verdicts: mergedVerdicts(rows, total, missing, running),
+    asrTail: mergedTail(played),
     perMetric: rows.some((r) => independent.has(r)),
     planned: total - plannedInterruptions, plannedInterruptions,
     threshold: first.threshold,

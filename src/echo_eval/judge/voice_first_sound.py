@@ -155,6 +155,27 @@ def played(result):
     return any(a.get("action", "").startswith("问句文件播放完毕") for a in result.get("actions", []))
 
 
+def barge_quiet_edges(ref, mic, start_ms):
+    """Find speech-to-silence edges only inside quiet gaps in the inserted question.
+
+    Both envelopes already exist for first-sound measurement. Reject the whole
+    region around an edge if it can contain the prompt or its immediate echo.
+    """
+    if not ref or not mic:
+        return []
+    offset = round(start_ms / HOP_MS)
+    quiet = max(18., quantile(mic, .15) * 4)
+    edges = []
+    for i in range(max(20, offset + 20), min(len(mic), len(ref) + offset) - 19):
+        if mic[i-1] < quiet or mic[i] >= quiet:
+            continue
+        if (max(mic[i:i+20]) >= quiet or sum(x >= 2*quiet for x in mic[i-10:i]) < 8
+                or max(ref[i-offset-20:i-offset+20], default=0) >= 12):
+            continue
+        edges.append(i * HOP_MS)
+    return edges
+
+
 def estimate(directory, result, offset=None):
     finding = dict(status="unavailable", method="envelope_10ms_v1")
     if not played(result):
@@ -178,6 +199,8 @@ def estimate(directory, result, offset=None):
         if end > recording["duration_ms"]:
             raise ValueError("问句尾字超出录音范围")
         finding.update(material_tail_ms=round(end, 2), alignment_score=score, tail_source=method)
+        if result.get("barge_delay_actual_ms") is not None and score >= .65:
+            finding["barge_quiet_edges_ms"] = barge_quiet_edges(ref, mic, start)
         end = microphone_tail(mic, end)
         finding["question_end_ms"] = end
         if not result.get("tts_first_output"):

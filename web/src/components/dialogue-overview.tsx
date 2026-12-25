@@ -6,7 +6,7 @@ const value = (x: number | null, digits = 1) => (x == null ? "—" : x.toFixed(d
 const percent = (x: number | null) => (x == null ? "—" : (100 * x).toFixed(2) + "%");
 
 const stages: [Segment, string, string][] = [
-  ["tail_to_final_ms", "问句尾音 → 末次终稿", "bg-blue-500"],
+  ["tail_to_final_ms", "问句尾音 → 首播前末次终稿", "bg-blue-500"],
   ["final_to_output_ms", "末次终稿 → 设备首播", "bg-violet-500"],
   ["output_to_audio_ms", "设备首播 → 录音首音", "bg-emerald-500"],
   ["tail_to_output_ms", "问句尾音 → 设备首播", "bg-slate-400"],
@@ -78,7 +78,7 @@ function Delays({ metrics: m }: { metrics: DialogueMetrics }) {
       </div>
       <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
         {m.perMetric ? "各段按有效样本统计，失败和待确认轮也可贡献时延。" : "前三段统计全部可对齐轮，末两行仅看问答成功轮。"}
-        设备首播取播放输出事件，录音首音取麦克风起音。
+        设备首播取播放输出事件，录音首音取麦克风起音。此表保留有符号时间差。
       </p>
     </Card>
   );
@@ -196,6 +196,22 @@ export function DialogueOverview({ metrics: m }: { metrics: DialogueMetrics }) {
           </dl>
         </Card>
       </div>
+      {m.asrTail && (
+        <Card className="space-y-2 p-4">
+          <h3 className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+            <Timer className="size-4 text-primary" aria-hidden /> ASR 尾字时延
+            <span className="text-xs font-normal text-muted-foreground">问句尾音到本轮最新终稿 · ms</span>
+          </h3>
+          <dl className="grid grid-cols-2 gap-3 tabular-nums sm:grid-cols-4">
+            {[["平均", value(m.asrTail.mean)], ["P50", value(m.asrTail.p50)], ["P90", value(m.asrTail.p90)],
+              ["有效 / 已播放", m.asrTail.count + " / " + m.played]].map(([label, n]) => (
+              <div key={label}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="text-xl font-semibold">{n}</dd></div>
+            ))}
+          </dl>
+          <p className="text-xs text-muted-foreground">提前终稿 {m.asrTail.early} 轮 · 时钟边界 {m.asrTail.boundary} 轮 · 缺证据 {m.asrTail.missing} 轮。
+            这三类单列。有效样本无需设备回复，逐轮保留原值。</p>
+        </Card>
+      )}
       <Card className="grid divide-y px-4 py-1 sm:grid-cols-3 sm:divide-x sm:divide-y-0 sm:px-0 sm:py-3">
         {quality.map(({ label, s, scale, total }) => (
           <div key={label} className="px-1 py-2 sm:px-4 sm:py-0">

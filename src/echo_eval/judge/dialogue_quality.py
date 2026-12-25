@@ -18,6 +18,7 @@ import time
 import wave
 from http.client import IncompleteRead
 
+from echo_eval.judge.dialogue_statistics import percentile as _latency_percentile
 from echo_eval.judge.dialogue_asr_ownership import case_reviews
 from echo_eval.judge.dialogue_independent import supplement, partial_text, window_reply, mos_caption
 
@@ -285,15 +286,6 @@ def recover_batch_sessions(batch, out, model):
                        e2e_mos_mean=sum(scores)/len(scores) if scores else None, results=rows)
         write_atomic(out/"summary.json", summary)
         return summary
-
-
-def _latency_percentile(ordered, fraction):
-    """Inclusive linear interpolation, matching the web task summaries."""
-    if not ordered:
-        return None
-    pos = (len(ordered) - 1) * fraction
-    lower = math.floor(pos)
-    return ordered[lower] + (ordered[math.ceil(pos)] - ordered[lower]) * (pos - lower)
 
 
 def publish(out, records, planned, state):

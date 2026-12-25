@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from echo_eval.file_access import retry_windows_file_access
-from echo_eval.judge import dialogue_qa, dialogue_mos_result as speech_mos
+from echo_eval.judge import dialogue_asr_tail, dialogue_qa, dialogue_mos_result as speech_mos
 from echo_eval.judge.dialogue_evidence import units
 from echo_eval.judge.dialogue_wer import edit_distance
 
@@ -144,19 +144,26 @@ def write_table(out, records, summary):
     execution = summary.get("execution")
     interaction = summary.get("interaction")
     verdicts = bool(execution and interaction)
+    asr_tail = summary.get("asr_tail")
     counts = [character_counts(record) for record in records]
     rows = [cells(record, pair) for record, pair in zip(records, counts)]
     barge_fields = {}
+    barge_details = {}
     if any(r.get("barge") for r in records):
         barge_fields = {"outcome": "端侧打断结果", "reason": "打断判定依据", "actual_delay_ms": "首播至插话放音(ms)",
                         "request_ms": "开口至停播请求(ms)", "stop_ms": "开口至端侧确认(ms)", "flush_ms": "请求至清队列(ms)",
                         "recognized": "插话已识别", "asr_match": "插话识别一致", "replied": "打断后已接话"}
+        # Keep all pre-existing columns at their original positions, including the verdicts.
+        barge_details = {"overlap": "已确认插话重叠", "onset_delay_ms": "首播至插话开口(ms)",
+                         "clock_error_ms": "插话时钟误差上限(ms)", "acoustic_stop_ms": "插话开口至录音停声候选(ms)",
+                         "acoustic_note": "停声复核说明"}
     with open_report(out / "turns.csv", encoding="utf-8-sig", newline="") as tmp:
         writer = csv.writer(tmp)
         writer.writerow([*HEADERS, "参考问句", "已归属回复原文", "ASR 中间文本（未评分）", "ASR 归属", "回复归属", "首音定位", "播报切分",
                          *(dialogue_qa.COLUMNS if qa else ()),
                          *(f"端侧日志 {label}（ms）" for label in SDK_INTERVALS.values()), *barge_fields.values(),
-                         *(dialogue_qa.VERDICT_COLUMNS if verdicts else ())])
+                         *(dialogue_qa.VERDICT_COLUMNS if verdicts else ()),
+                         *(dialogue_asr_tail.COLUMNS if asr_tail else ()), *barge_details.values()])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
             basis = ("推定·"+asr["ownership"]["basis"] if asr.get("ownership") else "本轮正文终稿") if asr["status"]=="scored" else ""
@@ -166,7 +173,9 @@ def write_table(out, records, summary):
                              *(record["timing"].get(key) for key in SDK_INTERVALS),
                              *(record.get("barge", {}).get(key) for key in barge_fields),
                              *(record["verdict"][k] for k in ("execution", "execution_reason", "interaction", "interaction_reason")
-                               if verdicts)])
+                               if verdicts),
+                             *(dialogue_asr_tail.cells(record) if asr_tail else ()),
+                             *(record.get("barge", {}).get(key) for key in barge_details)])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -220,12 +229,33 @@ def write_table(out, records, summary):
             v = record["verdict"]
             row[9] = " · ".join(filter(None, ("执行" + v["execution"], v["execution_reason"],
                                                "设备交互" + v["interaction"], v["interaction_reason"], "问答" + row[9])))
+    if asr_tail:
+        def delay(key):
+            return f"{asr_tail[key]:.1f}" if asr_tail[key] is not None else "—"
+        sdk += (f'<p>ASR 尾字时延（ms） · 平均 {delay("mean")} · P50 {delay("p50")} · P90 {delay("p90")}。'
+                f'有效 {asr_tail["count"]} 轮，提前终稿 {asr_tail["early"]} 轮，时钟边界 {asr_tail["boundary"]} 轮，'
+                f'缺证据 {asr_tail["missing"]} 轮。按问句尾音至本轮最新终稿统计，不要求设备回复。</p>')
+        for row, r in zip(rows, records):
+            tail = r["asr_tail"]
+            raw = f' {tail["raw_ms"]} ms' if "raw_ms" in tail else ""
+            row[9] = f'ASR 尾字{raw}（{tail["status"]}） · ' + row[9]
     if barge_fields:
         attempts = [r["barge"] for r in records if r.get("barge")]
         passed = sum(a["outcome"] == "passed" for a in attempts)
         decided = passed + sum(a["outcome"] == "failed" for a in attempts)
         rate = f"{passed/decided:.2%}" if decided else "—"
-        sdk += f"<p>端侧停播确认率 {rate}（{passed}/{decided} 次可判定插话）。实际停声需回听录音。</p>"
+        from echo_eval.runner.dialogue_barge import metrics
+        detail = metrics(attempts)
+        overlap = detail["overlap"]
+        sdk += (f'<p>端侧停播确认率 {rate}（{passed}/{decided} 次可判定插话）。'
+                f'确认重叠 {overlap} 次，其中识别到非空正文 {detail["recognized"]} 次，关联到新回复首播 {detail["replied"]} 次。'
+                '录音停声候选仅供复核，实际停声需回听录音。</p>')
+        for key, label in (("request_ms", "开口至停播请求"), ("flush_ms", "请求至清队列"),
+                           ("stop_ms", "开口至端侧确认"), ("acoustic_stop_ms", "开口至录音停声候选")):
+            s = detail["latency"][key]
+            if s["count"]:
+                sdk += (f'<p>{label}（ms） · 确认成功样本 {s["count"]} 次 · 平均 {s["mean"]:.1f} · '
+                        f'P50 {s["p50"]:.1f} · P90 {s["p90"]:.1f}</p>')
         for row, r in zip(rows, records):
             if a := r.get("barge"):
                 row[9] = " · ".join(filter(None, (row[9], "端侧打断", a["reason"])))
