@@ -83,6 +83,14 @@ def verify():
             or qa.decide(dict(played, context_reset_at=1), {}, {})[0] != "待确认"):
         raise RuntimeError("断点续播模拟自检失败")
     print("无人值守批跑检查通过，已核对未播清单、禁止重播和跨会话评分隔离。")
+    from echo_eval.runner import dialogue_health as health
+    live = dict(wake_event=dict(scope, event="WAKE_ACCEPTED", device_pid=10), asr_text="问题",
+                question_playback_completed=True, recording_end_reason="no_progress_timeout",
+                window_diagnostics=dict(user_turns=1, timing_log_setup="enabled"))
+    if (health.signal(live, [final]) != health.STALLED or
+            health.signal(live, [final, dict(scope, event="TTS_TEXT")]) != health.CAPTION):
+        raise RuntimeError("无回复和有字幕无首播的区分失败")
+    print("长测恢复检查通过，已区分无回复与有字幕无首播。")
     from echo_eval.s50_local.__main__ import check as check_environment
     from echo_eval.s50_local.releases import available
     from echo_eval.s50_local.cloud import pending

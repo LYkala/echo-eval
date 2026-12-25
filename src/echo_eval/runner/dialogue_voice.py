@@ -15,7 +15,8 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import mkdtemp
 
-from echo_eval.runner import dialogue_barge, dialogue_diagnostics, dialogue_recovery
+from echo_eval.runner import dialogue_barge, dialogue_diagnostics, dialogue_health, dialogue_recovery
+from echo_eval.desktop_session import check_stop
 from echo_eval.runner.dialogue_text import compact, joined_parts, text_events, utf16_length
 from echo_eval.runner.voice_clock import device_event_ms
 
@@ -1014,7 +1015,7 @@ def probe_handover(monitor, events, previous, proof, *, timeout=10, diagnostics=
                 previous_status=proof["status"])
 
 
-def probe_idle(monitor, wake, start, timeout):
+def probe_idle(monitor, wake, start, timeout, *, details=None):
     """Fence the live probe with log markers. A receipt alone cannot authorize playback."""
     pid = wake["device_pid"]
     try:
@@ -1029,7 +1030,10 @@ def probe_idle(monitor, wake, start, timeout):
         if fields.get("pid") and fields["pid"] != str(pid):
             return "探测进程不符", None
         missing = [k for k, v in required.items() if fields.get(k) != v]
-        if missing:
+        # A disconnected but fully idle assistant may support an on-demand
+        # wake. Keep the ordinary result strict, even for these receipts.
+        disconnected = missing == ["connected"] and fields.get("connected") == "false"
+        if missing and not (details is not None and disconnected):
             return "未满足 " + ", ".join(missing), None
         end = monitor.mark()
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -1045,6 +1049,10 @@ def probe_idle(monitor, wake, start, timeout):
                     or (wake.get("generation") is not None
                         and event["fields"].get("generation") not in (None, str(wake["generation"])))))):
             return "恢复期间设备或会话已变化", None
+    if details is not None and fields.get("command") == "probe" and fields.get("windowVisible") == "false":
+        details.update(end=end, disconnected=disconnected, pid=pid)
+    if disconnected:
+        return "未满足 connected", None
     return "空闲", end
 
 
@@ -1555,6 +1563,10 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
         if result["question_playback_completed"] and scoring_index is not None:
             diagnostic = dialogue_diagnostics.observe(result, scoring_events[scoring_index:])
             result["window_diagnostics"] = diagnostic
+            if dialogue_health.enabled(args) and not barge:
+                signal = dialogue_health.signal(result, events)
+                if signal:
+                    result["health_signal"] = signal
             if diagnostic["asr_log"] == dialogue_diagnostics.MISSING:
                 action("本轮 " + dialogue_diagnostics.WARNING)
         try:
@@ -2639,6 +2651,16 @@ def _capture_multi(args, case, index, directory, seen, monitor, before_wake, on_
             if on_checkpoint is not None:
                 on_checkpoint(index, checkpoint)
             result.setdefault("stage_timings_ms", {})["checkpoint"] = _elapsed_ms(checkpoint_start)
+            if dialogue_health.enabled(args) and not barge and dialogue_health.stalled_pair(rounds):
+                previous_failure = "连续两轮有识别无回复，保留未播追问"
+                try:
+                    end = monitor.mark()
+                    tail = admitted_tail(monitor.items[case_log_start:end], wake)
+                    if tail is not None:
+                        result["session_close"] = close_session(monitor.adb, wake["device_pid"], tail, wake)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    previous_failure += f"；收尾前日志异常：{exc}"
+                break
     failed = next((r for r in rounds if r["outcome"] != "reply_output_logged"), None)
     outcome = "followup_not_run" if previous_failure else "reply_output_logged"
     if failed and not (previous_failure and rounds[-1]["outcome"] == "boundary_unconfirmed"):
@@ -2866,6 +2888,7 @@ def run(args):
     print(f"批次目录：{batch}", flush=True)
     recovery = (dialogue_recovery.BatchRecovery(batch)
                 if getattr(args, "unattended", False) and args.wake_mode == "adb" else None)
+    health = dialogue_health.BatchHealth(recovery) if dialogue_health.enabled(args) else None
     def write_order():
         write_json(batch / "input.json", dict(
             csv_sha256=hashlib.sha256(args.excel.read_bytes()).hexdigest(),
@@ -2944,6 +2967,7 @@ def run(args):
             monitor = None
             previous_start = None
             recovery_probe = None
+            pinned = None
             monitor_type = DialogueMonitor if mixed or getattr(args, "recover_ready_timeout", False) else WakeMonitor
 
             def open_monitor(path):
@@ -2954,6 +2978,8 @@ def run(args):
             if len(cases) > 1 or mixed or recovery:
                 try:
                     monitor = open_monitor(batch / "wake-state")
+                    if health:
+                        pinned = dialogue_health.pin(monitor.adb)
                 except (AdbError, subprocess.TimeoutExpired) as exc:
                     if not recovery:
                         raise
@@ -2981,10 +3007,17 @@ def run(args):
                 require_admission = False
                 end = boundary_mark()
                 if recovery_probe is not None:
-                    pid, cursor = recovery_probe
-                    status, _ = probe_idle(monitor, {"device_pid": pid}, cursor, timeout=5)
-                    if status != "空闲":
+                    pid, cursor, controlled = recovery_probe
+                    if pinned:
+                        dialogue_health.check_device(pinned, monitor.adb)
+                    details = {} if controlled is not None else None
+                    status, _ = probe_idle(monitor, {"device_pid": pid}, cursor, timeout=5, details=details)
+                    # Permission to request a wake only. adb_dialogue_wake still
+                    # requires OPENED, connected=true and a fresh WAKE_ACCEPTED.
+                    if ((controlled is not None and not details) or
+                            (status != "空闲" and not (controlled and details.get("disconnected")))):
                         raise WakeBoundaryError(f"恢复后开播复核未通过：{status}")
+                    check_stop()
                     previous_start = end
                     return True
                 if records and records[-1]["outcome"] != "pid_changed":
@@ -3049,8 +3082,13 @@ def run(args):
                         print("原语音助手进程已退出，下一用例重新检查服务并唤醒", flush=True)
                     if (getattr(args, "recover_ready_timeout", False) and previous.get("wake_event")
                             and proof["status"] in ("未见完整就绪信号", "未关联到上一轮")):
-                        proof = check_admission(monitor.items[previous_start:], previous, proof)
-                        if proof["status"] == "未见完整就绪信号":
+                        probes = []
+                        proof = check_admission(monitor.items[previous_start:], previous, proof, diagnostics=probes)
+                        # Give a finished round with a lost transport the bounded
+                        # on-demand wake path before cycling the listening service.
+                        lost_transport = pinned and proof.get("finished_at") and probes == ["未满足 connected"]
+                        if (proof["status"] == "未见完整就绪信号" and not lost_transport
+                                and not (health and health.pending)):
                             proof = recover_handover(monitor, previous_start, previous)
                             if proof["status"] == "未确认重启就绪":
                                 proof = check_admission(monitor.items[previous_start:], previous, proof)
@@ -3066,31 +3104,114 @@ def run(args):
                         return "未确认上一轮已退出并恢复待唤醒：" + proof["status"]
                 return ""
 
-            def recover_device(case, reason):
+            def recover_device(case, reason, previous=None):
                 """No active stimulus: wait for independent, live evidence before re-admission."""
                 nonlocal monitor, recovery_probe
                 recovery_probe = None
+                previous = previous or (records[-1] if records else {})
+                wake = previous.get("wake_event") or {}
+                old_pid = wake.get("device_pid")
+                boundary = previous.get("wake_handover") or {}
+                closed = previous.get("session_close") or {}
+                ended = (closed.get("ok") or boundary.get("finished_at")
+                         or (previous.get("device_session_stop") or {}).get("reason") == "IDLE_TIMEOUT")
                 if monitor is not None:
                     # A timed-out wake may have been admitted without reaching capture_case.
                     for e in monitor.items[previous_start or 0:]:
                         if e["event"] == "WAKE_ACCEPTED" and wake_identity(e):
                             seen_wakes.add(wake_identity(e))
+                            if wake_identity(e) != wake_identity(wake):
+                                ended = False
+                                if health and health.pending:
+                                    health.stop = "恢复前发现其他已接入会话，停止并保留进度"
+                                    return False
+                disconnected = 0
                 for attempt, delay in enumerate(recovery.delays, 1):
                     label = f"用例 {case.case_id} 等待设备恢复 {attempt}/{len(recovery.delays)}，{reason}"
                     print(label, flush=True)
                     progress.set_batch_phase(phase="waiting_ready", phase_label=label)
                     time.sleep(delay)
                     progress.wait_if_paused()
+                    check_stop()
+                    details = {}
                     try:
                         monitor = open_monitor(batch / "wake-state" / f"retry-{len(recovery.events)+1}")
+                        if pinned:
+                            device = dialogue_health.check_device(pinned, monitor.adb)
                         pid = ensure_wake_service(monitor.adb)["pid"]
-                        status, cursor = probe_idle(monitor, {"device_pid": pid}, monitor.mark(), timeout=5)
+                        status, cursor = probe_idle(monitor, {"device_pid": pid}, monitor.mark(),
+                                                    timeout=5, details=details)
+                    except dialogue_health.RecoveryConflict as exc:
+                        health.stop = str(exc)
+                        recovery.log(case, "health_blocked", reason=health.stop)
+                        return False
                     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                         status, cursor = f"重连失败：{exc}", None
                     recovery.log(case, "idle_probe", attempt=attempt, reason=reason, status=status)
-                    if cursor is not None:
-                        recovery_probe = (pid, cursor)
-                        return True
+                    if (health and (health.pending or disconnected) and
+                            (status in ("恢复期间设备或会话已变化", "探测进程不符")
+                             or (details and old_pid and details["pid"] != old_pid))):
+                        health.stop = "恢复时发现其他会话或进程变化，停止并保留进度"
+                        return False
+                    # A normal connected probe can use the existing recovery path.
+                    # Only an identified device and a finished, owned session may
+                    # enter the stronger recovery path, never a partial receipt.
+                    eligible = bool(pinned and ended and details and details["pid"] == old_pid)
+                    disconnected = disconnected + 1 if eligible and details["disconnected"] else 0
+                    if disconnected == 3 and not health.pending:
+                        health.request(case, health.level + 1, "连续三次仅语音连接未就绪")
+                    if health and health.stop:
+                        return False
+                    if health and health.pending >= 2 and not pinned:
+                        health.stop = "未能核验原设备，保留进度，未执行重启"
+                        return False
+                    if not (health and health.pending and eligible):
+                        if cursor is not None and not (health and health.pending >= 2):
+                            recovery_probe = (pid, cursor, None)
+                            return True
+                        continue
+                    if details["disconnected"] and disconnected < 3:
+                        continue
+                    level = health.pending
+                    progress.wait_if_paused()
+                    check_stop()
+                    confirm = {}
+                    status, _ = probe_idle(monitor, {"device_pid": pid}, details["end"],
+                                           timeout=5, details=confirm)
+                    if not confirm or (confirm["disconnected"] and not details["disconnected"]):
+                        recovery.log(case, "health_blocked", reason=status)
+                        if status in ("恢复期间设备或会话已变化", "探测进程不符"):
+                            health.stop = "恢复复核时发现其他会话或进程变化，未执行重启"
+                            return False
+                        disconnected = 0
+                        continue
+                    health.begin(case, level, pid)
+                    if level > 1:
+                        try:
+                            site = "EG" if dialogue_component(monitor.adb).endswith(".EgyptUiInstrumentation") else "CN-B"
+                            pid = dialogue_health.restart(device, site, pid, level)
+                            monitor = open_monitor(batch / "wake-state" / f"restart-{len(recovery.events)}")
+                            dialogue_health.check_device(pinned, monitor.adb)
+                            confirm = {}
+                            status, _ = probe_idle(monitor, {"device_pid": pid}, monitor.mark(),
+                                                   timeout=5, details=confirm)
+                            if status in ("恢复期间设备或会话已变化", "探测进程不符"):
+                                health.stop = "重启后会话或进程变化，停止并保留进度"
+                                return False
+                            if not confirm:
+                                raise RuntimeError(status)
+                        except dialogue_health.RecoveryConflict as exc:
+                            health.stop = str(exc)
+                            recovery.log(case, "health_blocked", reason=health.stop)
+                            return False
+                        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                            health.restart_failed(case, level, exc)
+                            if health.stop:
+                                return False
+                            disconnected = 0
+                            continue
+                    recovery_probe = (pid, confirm["end"], confirm["disconnected"])
+                    return True
                 return False
 
             def capture_unattended(case, index):
@@ -3099,6 +3220,7 @@ def run(args):
                 directory = batch / str(index)
                 prefix, breaks = [], []
                 retries = 0
+                last_played = None
 
                 def checkpoint(number, segment):
                     if prefix:
@@ -3109,6 +3231,10 @@ def run(args):
                 while True:
                     segment = capture_multi(args, case, index, directory, seen_wakes, monitor, before_wake,
                                             on_checkpoint=checkpoint, start_at=len(prefix))
+                    if health:
+                        health.observe(case, segment)
+                    if not dialogue_recovery.unplayed(segment):
+                        last_played = segment
                     result = (dialogue_recovery.join_segments(case, prefix, segment, breaks)
                               if prefix else segment)
                     if result["outcome"] == "interrupted" or dialogue_recovery.unplayed(result):
@@ -3131,7 +3257,7 @@ def run(args):
                     next_turn = case.rounds[count].turn
                     cause = (segment.get("device_session_stop") or {}).get("reason") or segment["outcome"]
                     label = f"第 {next_turn} 轮未播，重新建会（{cause}）"
-                    if not recover_device(case, label):
+                    if (health and health.stop) or not recover_device(case, label, last_played):
                         result["recovery_exhausted"] = True
                         break
                     saved = recovery.archive(directory / f"turn-{next_turn}")
@@ -3156,13 +3282,15 @@ def run(args):
                     break
                 try:
                     reason = (recovery and recovery.reason) or handover()
+                    if health and health.pending and not reason:
+                        reason = "连续异常，等待设备复核"
                 except (RuntimeError, subprocess.TimeoutExpired) as exc:
                     if not recovery:
                         raise
                     reason = f"交接异常：{exc}"
                 if reason:
                     if not recovery or not recover_device(case, reason):
-                        stopped = reason + ("；设备恢复超时，保留未播放用例" if recovery else "")
+                        stopped = (health and health.stop) or reason + ("；设备恢复超时，保留未播放用例" if recovery else "")
                         break
                     recovery.reason = ""
                 if activate and activate(case):
@@ -3189,6 +3317,8 @@ def run(args):
                         result = capture_case(args, case, i, batch / str(i), seen_wakes, monitor is not None,
                                               before_wake if monitor is not None else None,
                                               wait_after_missing_asr=monitor is None)
+                        if health:
+                            health.observe(case, result)
                 if recovery and dialogue_recovery.unplayed(result):
                     if result["outcome"] == "interrupted":
                         progress.defer_unplayed(case.case_id)
@@ -3236,7 +3366,9 @@ def run(args):
                         and result.get("wake_event") and result["outcome"] in ("reply_unconfirmed", "playback_end_unconfirmed")):
                     # Keep the failed result; the monitored handover gates the next stimulus.
                     stopped = ""
-                if result.get("recovery_exhausted"):
+                if health and health.stop:
+                    stopped = health.stop
+                elif result.get("recovery_exhausted"):
                     stopped = "设备恢复超时，保留已播放轮次和未播清单"
                 elif (recovery and i == len(cases) and stopped == "close 未确认"
                       and not dialogue_recovery.missing_turns(cases, records)

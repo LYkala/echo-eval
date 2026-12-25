@@ -282,3 +282,162 @@ def test_exhausted_suffix_never_prevents_remaining_case(tmp_path,monkeypatch):
     assert sim.played == [("811",1),("811",2),("105",1)]
     assert sim.attempts["811",3] == 3 and sim.summary["remaining_turns"] == {"811":[3,4]}
     assert sim.summary["stop_reason"] and not sim.results[0]["passed"]
+
+
+def enable_recovery(sim, patch, *, connected=True, visible=False):
+    device = Mock()
+    patch.setattr(voice.dialogue_health, "pin", lambda _: device)
+    patch.setattr(voice.dialogue_health, "check_device", lambda *_: device)
+    patch.setattr(voice.dialogue_health, "restart", Mock(return_value=77))
+    patch.setattr(voice, "assistant_pids", lambda _: ["77"])
+    def probe(cmd, **kw):
+        receipt = sim.shell(cmd, **kw)
+        output = receipt.stdout.replace("connected=true", "connected=" + str(connected).lower())
+        receipt.stdout = ("INSTRUMENTATION_RESULT: command=probe\n"
+                          f"INSTRUMENTATION_RESULT: windowVisible={str(visible).lower()}\n" + output)
+        return receipt
+    sim.adb.shell.side_effect = probe
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_450_closed_round_then_transport_lost(tmp_path, monkeypatch, visible):
+    sim = Simulation(tmp_path, monkeypatch, [("450", 3), ("525", 4)])
+    enable_recovery(sim, monkeypatch, connected=False, visible=visible)
+    sim.no_reply = {("450", 3)}
+
+    def capture(*args, **kw):
+        r = sim.capture(*args, **kw)
+        if (r["case_id"], r["turn"]) == ("450", 3):
+            # Only ROUND_FINISHED. One good handover probe followed by a lost transport.
+            del sim.stream.items[-2:]
+            sim.stream.wait_ready = lambda start, wake, _: voice.readiness(sim.stream.items[start:], wake)
+            probe = sim.adb.shell.side_effect
+            def first(cmd, **kw):
+                sim.adb.shell.side_effect = probe
+                return sim.shell(cmd, **kw)
+            sim.adb.shell.side_effect = first
+        return r
+
+    monkeypatch.setattr(voice, "capture_case", capture)
+    sim.run()
+    events = sim.summary["recovery_events"]
+    assert sim.results[0]["wake_handover"]["preflight_probes"] == ["未满足 connected"] * 3
+    assert sim.results[0]["passed"] is False
+    assert len(sim.played) == len(set(sim.played))
+    if visible:
+        assert len(sim.played) == 3 and sim.summary["remaining_turns"] == {"525": [1, 2, 3, 4]}
+        assert not any(e["kind"] == "health_action" for e in events)
+    else:
+        assert len(sim.played) == 7 and sim.wakes[-1] == (("525", 1), True)
+        assert [e["action"] for e in events if e["kind"] == "health_action"] == ["重新建会"]
+        assert sum(e["kind"] == "idle_probe" for e in events) == 3
+    voice.dialogue_health.restart.assert_not_called()
+
+
+def test_consecutive_silent_sessions_restart_only_after_three_and_resume(tmp_path, monkeypatch):
+    sim = Simulation(tmp_path, monkeypatch, [("14", 5), ("101", 1)])
+    enable_recovery(sim, monkeypatch)
+    sim.idle_stops = {("14", i) for i in range(1, 4)}
+
+    def capture(*args, **kw):
+        r = sim.capture(*args, **kw)
+        if (r["case_id"], r["turn"]) in sim.idle_stops:
+            r.update(health_signal="no_recognition", outcome="asr_body_missing")
+        else:
+            r.update(health_signal="response", asr_text="已恢复", tts_first_output=True)
+        return r
+
+    monkeypatch.setattr(voice, "capture_case", capture)
+    sim.run()
+    events = sim.summary["recovery_events"]
+    assert [e["turn"] for e in events if e["kind"] == "health_alert"] == [3]
+    assert [e["action"] for e in events if e["kind"] == "health_action"] == ["重启后台唤醒服务"]
+    assert [e["turn"] for e in events if e["kind"] == "health_check"] == [4]
+    assert sim.played == [("14", n) for n in range(1, 6)] + [("101", 1)]
+    assert (("14",4), True) in sim.wakes and not sim.results[0]["passed"]
+
+
+def test_stall_restarts_session_before_next_followup(tmp_path, monkeypatch):
+    sim = Simulation(tmp_path, monkeypatch, [("450", 3), ("525", 1)])
+    enable_recovery(sim, monkeypatch)
+    close = Mock(return_value=dict(ok=True, status="CLOSED"))
+    monkeypatch.setattr(voice, "close_session", close)
+
+    def capture(*args, **kw):
+        r = sim.capture(*args, **kw)
+        if (r["case_id"], r["turn"]) in {("450", 1), ("450", 2)}:
+            r.update(health_signal="no_response", outcome="reply_unconfirmed")
+        return r
+
+    monkeypatch.setattr(voice, "capture_case", capture)
+    sim.run()
+    close.assert_called_once()
+    assert (("450", 3), True) in sim.wakes
+    assert sim.played == [("450", 1), ("450", 2), ("450", 3), ("525", 1)]
+    assert not sim.results[0]["passed"]
+    assert read(sim.batch/"1"/"turn-3"/"voice.json")["context_reset_at"] == 3
+
+
+@pytest.mark.parametrize("failure", ["both_restarts", "activity", "identity", "unknown", "busy_at_restart"])
+def test_recovery_failures_never_publish_an_unplayed_suffix(tmp_path, monkeypatch, failure):
+    sim = Simulation(tmp_path, monkeypatch, [("14", 5), ("101", 1)])
+    enable_recovery(sim, monkeypatch)
+    sim.idle_stops = {("14", i) for i in range(1, 4)}
+    if failure == "both_restarts":
+        voice.dialogue_health.restart.side_effect = RuntimeError("模拟启动失败")
+    if failure == "busy_at_restart":
+        voice.dialogue_health.restart.side_effect = voice.dialogue_health.RecoveryConflict("发现新活动")
+
+    def capture(*args, **kw):
+        r = sim.capture(*args, **kw)
+        r.update(health_signal="no_recognition", outcome="asr_body_missing")
+        if r["turn"] == 3:
+            if failure == "activity":
+                sim.probes = ["idle", "race"] * 5
+            if failure == "identity":
+                monkeypatch.setattr(voice.dialogue_health, "check_device", Mock(side_effect=RuntimeError("设备已变化")))
+            if failure == "unknown":
+                sim.adb.shell.side_effect = sim.shell  # no windowVisible in the legacy receipt
+        return r
+
+    monkeypatch.setattr(voice, "capture_case", capture)
+    sim.run()
+    assert sim.played == [("14", n) for n in range(1, 4)]
+    assert sim.summary["remaining_turns"] == {"14": [4, 5], "101": [1]}
+    assert sim.summary["stop_reason"]
+    levels = [c.args[-1] for c in voice.dialogue_health.restart.call_args_list]
+    assert levels == {"both_restarts": [2, 3], "busy_at_restart": [2]}.get(failure, [])
+
+
+def test_stalled_last_turn_uses_guarded_recovery_before_legacy_restart(tmp_path, monkeypatch):
+    sim = Simulation(tmp_path, monkeypatch, [("450", 3), ("525", 1)])
+    enable_recovery(sim, monkeypatch, connected=False)
+    sim.no_reply = {("450", 2), ("450", 3)}
+    monkeypatch.setattr(voice, "recover_handover", Mock(side_effect=AssertionError("绕过恢复检查")))
+
+    def capture(*args, **kw):
+        r = sim.capture(*args, **kw)
+        if (r["case_id"], r["turn"]) in sim.no_reply:
+            r.update(health_signal="no_response", asr_text="问题")
+        if (r["case_id"], r["turn"]) == ("450", 3):
+            del sim.stream.items[-2:]
+            sim.stream.wait_ready = lambda start, wake, _: voice.readiness(sim.stream.items[start:], wake)
+        return r
+
+    monkeypatch.setattr(voice, "capture_case", capture)
+    sim.run()
+    assert sim.played == [("450", 1), ("450", 2), ("450", 3), ("525", 1)]
+    assert sim.wakes[-1] == (("525", 1), True)
+    voice.dialogue_health.restart.assert_not_called()
+
+
+def test_disconnected_probe_does_not_override_activity_or_normal_admission(tmp_path, monkeypatch):
+    sim = Simulation(tmp_path, monkeypatch, [("525", 1)])
+    enable_recovery(sim, monkeypatch, connected=False)
+    sim.new_stream(sim.adb, tmp_path)
+    status, end = voice.probe_idle(sim.stream, {"device_pid":77}, 0, 5)
+    assert status == "未满足 connected" and end is None
+    sim.probes = ["race"]
+    details = {}
+    status, end = voice.probe_idle(sim.stream, {"device_pid":77}, 0, 5, details=details)
+    assert not details and end is None and "变化" in status
