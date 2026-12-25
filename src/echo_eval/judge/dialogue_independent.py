@@ -4,6 +4,8 @@ from difflib import SequenceMatcher
 
 from echo_eval.judge.dialogue_asr_ownership import _window, _units, SCOPE
 from echo_eval.judge.dialogue_attribution import segment_origin
+from echo_eval.runner.dialogue_text import compact, text_events
+from echo_eval.runner.voice_clock import device_event_ms
 from echo_eval.runner.dialogue_voice import (
     WAKE_FORMS, CONFIRMED_WAKE_TRANSCRIPTS, joined_parts, request_scope,
 )
@@ -218,12 +220,43 @@ def owned_text_events(meta,events):
     return result
 
 
+def earlier_final(meta, rows):
+    """Expose a complete older revision for inspection, never as a scored final."""
+    if meta.get("asr_text") or meta.get("asr_ownership"):
+        return ""
+    start = meta.get("question_device_start_ms")
+    finals = [e for e in text_events(rows) if e.get("event") == "ASR_FINAL"]
+    if type(start) is not int or len(finals) < 2:
+        return ""
+    scope = (*SCOPE, "utterance")
+    first = finals[0]
+    if any(first.get(k) in (None, "") for k in scope) or str(first["turn"]).startswith("u-bc-"):
+        return ""
+    groups = defaultdict(list)
+    for e in finals:
+        rev = str(e.get("revision", ""))
+        if (any(e.get(k) != first[k] for k in scope) or e.get("complete") is not True
+                or not rev.isdecimal() or len(rev) > 12 or type(e.get("record_seq")) is not int
+                or (device_event_ms(e) or 0) < start or not e.get("text_id")):
+            return ""
+        groups[int(rev)].append(e)
+    latest = groups.pop(max(groups))
+    if len(latest) != 1 or not compact(latest[0]) or latest[0]["text_length"] <= 0 or not groups:
+        return ""
+    previous = groups[max(groups)]
+    if (len({e["text_id"] for e in previous}) != 1 or latest[0]["text_id"] == previous[0]["text_id"]
+            or any(e["record_seq"] >= latest[0]["record_seq"] for e in previous)):
+        return ""
+    text = joined_parts(previous)
+    return text if text and _units(text) not in WAKE | {""} else ""
+
+
 def partial_text(meta, events):
     if blocked(meta) or meta.get("match_status")=="ambiguous" or meta.get("match_exclusion"):
         return ""
     rows = window(meta,events)
     if any(e.get("event")=="ASR_FINAL" for e in rows):
-        return ""
+        return earlier_final(meta, rows)
     candidates = [e for e in rows if e.get("event") in ("ASR_FIRST_TEXT","ASR_TEXT")
                   and _units(e.get("text") or "") not in WAKE | {""}]
     if len({(e.get("session_id"),e.get("turn")) for e in candidates}) != 1:

@@ -77,6 +77,82 @@ def joined_parts(rows):
     return join_fragments(text_events(rows))
 
 
+def recover_final_payloads(adb, window, wake, start_ms, late=()):
+    """Re-read only a missing body of an identified ASR_FINAL. Never import a new turn."""
+    from echo_eval.runner.voice_capture import timing_event
+    from echo_eval.runner.voice_clock import device_event_ms
+
+    if not wake or not wake.get("request_id") or type(start_ms) is not int:
+        return []
+
+    def identity(row):
+        return tuple(row.get(k) for k in IDENTITY)
+
+    pending = {}
+    for e in text_events(window):
+        if (e.get("event") != "ASR_FINAL" or not compact(e) or e["text_length"] <= 0
+                or e.get("complete") is not True or any(e.get(k) for k in FLAGS[1:])
+                or any(e.get(k) in (None, "") for k in IDENTITY)
+                or any(wake.get(k) is not None and wake[k] != e[k]
+                       for k in ("run", "generation", "request_id", "session_id"))
+                or type(e.get("record_seq")) is not int or (device_event_ms(e) or 0) < start_ms):
+            continue
+        pending[identity(e)] = e
+    if not pending:
+        return []
+
+    # Some devices have no /data/log/aisf. Read the bounded logcat buffer
+    # once after the turn, without clearing it or persisting unrelated logs.
+    candidates = list(late)
+    try:
+        lines = shell_bytes(adb, "logcat -d -t 2000 -v threadtime AISF_VOICE_TIMING:V "
+                            "AISF_VOICE_TIMEING:V LogService:V '*:S' | grep ASR_FINAL | tail -c 262144",
+                            timeout=2)
+        for line in lines.splitlines():
+            if "\ufffd" in line:
+                continue
+            e = timing_event(line)
+            if e and e.get("event") == "ASR_FINAL":
+                candidates.append(e)
+    except (OSError, AdbError, subprocess.TimeoutExpired):
+        pass
+
+    found = []
+    occupied = {(e.get("run"), e.get("record_seq")) for e in window}
+    for key, header in pending.items():
+        group = [e for e in window if identity(e) == key]
+        additions = {}
+        for e in candidates:
+            if identity(e) != key or not isinstance(e.get("text"), str):
+                continue
+            seq = e.get("record_seq")
+            if (type(seq) is not int or seq <= header["record_seq"] or "\ufffd" in e["text"]
+                    or e.get("time") != header.get("time") or (e["run"], seq) in occupied):
+                continue
+            if seq in additions and any(e.get(k) != additions[seq].get(k) for k in ("text", "part", "parts")):
+                additions.clear()
+                break
+            group.append(e)
+            additions[seq] = e
+        # Enforce identity, flags, complete fragments and Android UTF-16 length.
+        if additions and joined_parts(group):
+            found.extend(additions[seq] for seq in sorted(additions))
+    return found
+
+
+def merge_final_payloads(window, additions):
+    """Keep native sequence order without moving markers or unrelated observations."""
+    if not additions:
+        return window
+    result = list(window)
+    for row in additions:
+        pos = next((i for i, e in enumerate(result)
+                    if e.get("run") == row["run"] and type(e.get("record_seq")) is int
+                    and e["record_seq"] > row["record_seq"]), len(result))
+        result.insert(pos, row)
+    return result
+
+
 @contextmanager
 def debug_timing(adb):
     """Temporarily enable dialogue payloads. Report setup separately from capture."""

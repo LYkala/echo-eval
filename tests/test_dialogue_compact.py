@@ -62,6 +62,71 @@ def test_java_length_and_out_of_order_fragments_allow_exact_duplicates():
     assert voice.joined_parts([]) is None
 
 
+def replay_log(monkeypatch, *records):
+    def shell(adb, command, timeout):
+        assert "logcat -d" in command and "ASR_FINAL" in command and timeout <= 2
+        return "\n".join("AISF_VOICE_TIMING: " + json.dumps(r) for r in records)
+    monkeypatch.setattr(dt, "shell_bytes", shell)
+
+
+def test_ring_buffer_can_complete_the_latest_revision_without_using_expected_text(monkeypatch):
+    previous = body(text="你", revision="1", record_seq=5, text_id=2)
+    first = body(text="你", parts=2)
+    second = body(text="好呀", parts=2, part=2, record_seq=9)
+    replay_log(monkeypatch, second, first, second)
+    window = [previous, FINAL, first, OUTPUT]
+    recovered = dt.recover_final_payloads(None, window, WAKE, META["question_device_start_ms"])
+    restored = dt.merge_final_payloads(window, recovered)
+    assert dt.text_events(restored) == [previous, first, second, OUTPUT]
+    result = voice.evidence(restored, "你好吗", WAKE, True)
+    assert recovered == [second]
+    assert result["asr_text"] == "你好呀" and not result["sentence_match"]
+    assert result["tts_first_output"]
+
+
+@pytest.mark.parametrize("invalid", [
+    dict(run="other"), dict(request_id="late"), dict(session_id="other"), dict(generation=3),
+    dict(revision="9"), dict(text_id=12), dict(time="wrong"), dict(utterance=2), dict(turn="other"),
+    dict(gap=True), dict(afterAudioClosed=True), dict(suppressed=True), dict(interrupted=True),
+    dict(complete=False), dict(parts=2), dict(text="只有"), dict(text="坏�字"), dict(record_seq=7),
+])
+def test_reread_never_uses_wrong_record(monkeypatch, invalid):
+    replay_log(monkeypatch, body(**invalid))
+    assert not dt.recover_final_payloads(None, [FINAL], WAKE, META["question_device_start_ms"])
+
+
+def test_reread_is_bounded_and_does_not_touch_normal_or_previous_questions(monkeypatch):
+    def unexpected(*args, **kw):
+        pytest.fail("unexpected logcat reread")
+    monkeypatch.setattr(dt, "shell_bytes", unexpected)
+    for window in ([], [FINAL, body()], [dict(FINAL, request_id="previous")]):
+        assert not dt.recover_final_payloads(None, window, WAKE, META["question_device_start_ms"])
+    assert not dt.recover_final_payloads(None, [FINAL], WAKE, device_event_ms(FINAL) + 1)
+    def offline(*args, **kw):
+        raise dt.AdbError("offline")
+    monkeypatch.setattr(dt, "shell_bytes", offline)
+    assert not dt.recover_final_payloads(None, [FINAL], WAKE, META["question_device_start_ms"])
+    assert dt.recover_final_payloads(None, [FINAL], WAKE, META["question_device_start_ms"], [body()]) == [body()]
+
+
+def test_older_revision_visible_for_review_only():
+    from echo_eval.judge.dialogue_independent import partial_text
+    from echo_eval.judge.dialogue_evidence import asr_score
+    previous = body(text="你好", revision="1", record_seq=5, text_id=2)
+    events = [previous, FINAL, OUTPUT]
+    rec = dict(META, question_event_index=0, expected_text="你好吗", asr_text=None,
+               attribution={"status":"window"}, window_diagnostics=diag.observe(META, events))
+    assert partial_text(rec, events) == "你好"
+    assert asr_score(rec, events)["status"] == "skipped"
+    assert dialogue_qa.decide(rec, {}, {}) == ("待确认", "部分 ASR 终稿缺少原文")
+    assert diag.summary([rec])["compact_without_text"] == 1
+    for field in ("turn", "session_id", "request_id", "run", "generation", "utterance"):
+        assert not partial_text(rec, [dict(previous, **{field: "other"}), FINAL])
+    assert not partial_text(dict(rec, question_event_index=1), events)
+    assert not partial_text(rec, [dict(previous, parts=2), FINAL])
+    assert not partial_text(rec, [previous, dict(FINAL, interrupted=True)])
+
+
 @pytest.mark.parametrize("field", dt.IDENTITY + dt.FLAGS)
 def test_never_pair_another_scope_or_conflicting_flags(field):
     assert voice.joined_parts([FINAL, body(**{field: "other"})]) is None

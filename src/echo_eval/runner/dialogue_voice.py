@@ -17,7 +17,8 @@ from tempfile import mkdtemp
 
 from echo_eval.runner import dialogue_barge, dialogue_diagnostics, dialogue_health, dialogue_recovery
 from echo_eval.desktop_session import check_stop
-from echo_eval.runner.dialogue_text import compact, joined_parts, text_events, utf16_length
+from echo_eval.runner.dialogue_text import (compact, joined_parts, merge_final_payloads, recover_final_payloads,
+                                            text_events, utf16_length)
 from echo_eval.runner.voice_clock import device_event_ms
 
 from echo_eval.cases.dialogue_cases import load_dialogue_cases
@@ -1207,6 +1208,7 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                                       pc_monotonic_ms=time.monotonic_ns() // 1_000_000))
         print(name, flush=True)
     events = []
+    recovered_asr = []
     start = question_start = question_end = None
     stream = None
     wake = None
@@ -1438,6 +1440,12 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                     # Exclude session teardown and all later case traffic from the stop window.
                     result["barge_observed_until_ms"] = int(shell_bytes(adb, "date +%s%3N", timeout=2).strip())
                 window = [e for e in stream.items[question_start:question_end] if utterance_key(e) not in excluded]
+                if not barge and any(e["event"] == "ASR_FINAL" and compact(e) for e in window):
+                    recovered_asr = recover_final_payloads(adb, window, wake, question_ms, stream.items[question_end:])
+                    if recovered_asr:
+                        window = merge_final_payloads(window, recovered_asr)
+                        result["asr_recovered_sequences"] = [e["record_seq"] for e in recovered_asr]
+                        action("已从本轮设备日志补齐 ASR 终稿正文")
                 association = (idle or {}).get("output_association") if reason == "follow_up_ready" else None
                 result.update(evidence(window, row.input_text, wake, require_identity, association))
                 if association and association.get("asr_turn") == result.get("asr_turn"):
@@ -1544,7 +1552,7 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
         if question_start is not None:
             boundary = question_start - start
             prefix = text_events(events[:boundary])
-            events = prefix + text_events(events[boundary:])
+            events = prefix + text_events(merge_final_payloads(events[boundary:], recovered_asr))
             result["question_event_index"] = len(prefix)
         else:
             result["question_event_index"] = None
@@ -1567,7 +1575,9 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                 signal = dialogue_health.signal(result, events)
                 if signal:
                     result["health_signal"] = signal
-            if diagnostic["asr_log"] == dialogue_diagnostics.MISSING:
+            if diagnostic["asr_log"] == dialogue_diagnostics.PARTIAL and not result.get("asr_text"):
+                action("本轮部分 ASR 终稿缺少正文，保留已取得的文本供复核")
+            elif diagnostic["asr_log"] == dialogue_diagnostics.MISSING:
                 action("本轮 " + dialogue_diagnostics.WARNING)
         try:
             if not result.get("barge_output"):

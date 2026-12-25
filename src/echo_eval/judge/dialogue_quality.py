@@ -448,7 +448,14 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             partial = partial_text(meta,events)
                             if partial:
                                 asr["interim_text"] = partial
-                                asr["reason"] = "仅有中间识别文本，未计入正式准确率"
+                                if any(e.get("event") == "ASR_FINAL" for e in events[meta["question_event_index"]:]):
+                                    asr["reason"] = "最新终稿缺正文，仅展示本轮较早版本，未计入准确率"
+                                else:
+                                    asr["reason"] = "仅有中间识别文本，未计入正式准确率"
+                            elif meta.get("missing_asr_kind") == "no_final" and meta.get("recording_end_reason") == "session_finished":
+                                asr["reason"] = "会话已结束，本轮未取得有效 ASR 终稿，未计入准确率"
+                        elif meta.get("asr_recovered_sequences"):
+                            asr["note"] = "；".join(filter(None, (asr.get("note"), "已核验并补齐本轮 ASR 终稿正文")))
                     except (OSError,ValueError,TypeError,KeyError):
                         asr = missing("无法解析本轮识别证据")
                     audio_caption = ""
