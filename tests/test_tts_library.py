@@ -9,6 +9,7 @@ import pytest
 from echo_eval.stimulus import tts as tts_mod
 from echo_eval.stimulus.tts_library import (
     add_utterance,
+    delete_library_voice,
     entry_key,
     find_entry,
     load_index,
@@ -26,6 +27,49 @@ def test_voice_profile_and_hash():
     assert voice_profile("sapi", "") == "sapi:default"
     assert len(text_hash("小翼管家")) == 12
     assert text_hash("  a  ") == text_hash("a")
+
+
+def test_delete_voice_preserves_shared_audio_and_other_profiles(tmp_path: Path):
+    root = tmp_path / "lib"
+    root.mkdir()
+    for name in ("selected.wav", "shared.wav", "other.wav", "notes.txt"):
+        (root / name).write_bytes(b"sample")
+    outside = tmp_path / "outside.wav"
+    outside.write_bytes(b"outside the library")
+    selected, other = "edge:one", "edge:two"
+    remove = [
+        {"voice_profile": selected, "rel_path": name}
+        for name in ("selected.wav", "shared.wav", "missing.wav", "../outside.wav", "notes.txt")
+    ]
+    keep = [{"voice_profile": other, "rel_path": name} for name in ("shared.wav", "other.wav")]
+    save_index(root, {"entries": remove + keep})
+
+    assert delete_library_voice(root, selected) == {"deleted_entries": 5, "deleted_files": 1}
+    assert load_index(root)["entries"] == keep
+    assert not (root / "selected.wav").exists()
+    for file in (outside, root / "shared.wav", root / "other.wav", root / "notes.txt"):
+        assert file.is_file()
+    assert delete_library_voice(root, selected) == {"deleted_entries": 0, "deleted_files": 0}
+
+
+def test_delete_voice_restores_audio_if_index_write_fails(tmp_path: Path, monkeypatch):
+    root = tmp_path / "lib"
+    root.mkdir()
+    sample = root / "sample.wav"
+    sample.write_bytes(b"indexed audio")
+    entries = [{"voice_profile": "edge:one", "rel_path": sample.name}]
+    save_index(root, {"entries": entries})
+
+    def fail_to_save(*_args):
+        raise OSError("cannot publish index")
+
+    monkeypatch.setattr("echo_eval.stimulus.tts_library.save_index", fail_to_save)
+    with pytest.raises(OSError, match="cannot publish index"):
+        delete_library_voice(root, "edge:one")
+
+    assert sample.read_bytes() == b"indexed audio"
+    assert load_index(root)["entries"] == entries
+    assert not list(root.glob(".tts-delete-*"))
 
 
 def test_add_and_resolve(tmp_path: Path, monkeypatch):

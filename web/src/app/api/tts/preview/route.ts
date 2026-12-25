@@ -34,7 +34,8 @@ export async function POST(req: Request) {
     "from echo_eval.config import load_config\n" +
     "import json, sys\n" +
     "text, voice, out = sys.argv[1], sys.argv[2], sys.argv[3]\n" +
-    "r = synthesize_edge(text, out, voice=voice, ffmpeg_path=load_config().capture.ffmpeg_path)\n" +
+    "cfg = load_config()\n" +
+    "r = synthesize_edge(text, out, voice=voice, rate=cfg.tts.rate, ffmpeg_path=cfg.capture.ffmpeg_path)\n" +
     "print(json.dumps({'path': r.path, 'duration_sec': r.duration_sec, 'voice': r.voice}, ensure_ascii=False))";
 
   const r = spawnSync(pythonBin(), ["-c", code, text, voice, tmp], {

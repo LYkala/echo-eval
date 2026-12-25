@@ -60,6 +60,7 @@ export type RunParamOverrides = {
   wake_wait_sec?: number;
   tts_backend?: string;
   tts_voice?: string;
+  tts_rate?: number;
   tts_prefer_library?: boolean;
   tts_library_dir?: string;
 };
@@ -94,6 +95,7 @@ export type RunParamDefaults = {
   wake_wait_sec: number;
   tts_backend: string;
   tts_voice: string;
+  tts_rate: number;
   tts_prefer_library: boolean;
   tts_library_dir: string;
 };
@@ -128,6 +130,7 @@ const FALLBACK_DEFAULTS: RunParamDefaults = {
   wake_wait_sec: 3,
   tts_backend: "edge",
   tts_voice: "zh-CN-XiaoxiaoNeural",
+  tts_rate: 0,
   tts_prefer_library: true,
   tts_library_dir: "assets/tts_library",
 };
@@ -197,6 +200,7 @@ export function readRunParamDefaults(): RunParamDefaults {
       wake_wait_sec: Number(raw.wake_wait_sec ?? FALLBACK_DEFAULTS.wake_wait_sec),
       tts_backend: String(raw.tts_backend ?? FALLBACK_DEFAULTS.tts_backend) || FALLBACK_DEFAULTS.tts_backend,
       tts_voice: String(raw.tts_voice ?? FALLBACK_DEFAULTS.tts_voice) || FALLBACK_DEFAULTS.tts_voice,
+      tts_rate: raw.tts_rate ?? FALLBACK_DEFAULTS.tts_rate,
       tts_prefer_library:
         raw.tts_prefer_library !== undefined
           ? Boolean(raw.tts_prefer_library)
@@ -296,6 +300,7 @@ export function sanitizeOverrides(input: RunParamOverrides | null | undefined): 
     const v = String(input.tts_voice).trim();
     if (v) out.tts_voice = v;
   }
+  if (typeof input.tts_rate === "number" && Number.isFinite(input.tts_rate)) out.tts_rate = input.tts_rate;
   if (input.tts_library_dir !== undefined && input.tts_library_dir !== null) {
     const d = String(input.tts_library_dir).trim();
     if (d) out.tts_library_dir = d;

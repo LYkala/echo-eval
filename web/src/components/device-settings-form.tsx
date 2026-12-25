@@ -81,6 +81,7 @@ const hints: Record<string, string> = {
   "adb.adb_path": "留空时从 PATH 查找。",
   "capture.fps": "设为 0 时关闭 GUI 抽帧。",
   "capture.judge_frame_change_threshold_pct": "仅用于 GUI 模型选帧。按局部 RGB 平均变化率计算，范围 0–100，设为 0 时使用原有送模规则。",
+  "tts.rate": "Edge TTS 的 0 为原速，-2.5 对应 0.75 倍。SAPI 按整数档执行。修改后可强制重合成已有库音频。",
   "precondition.step_settle_overrides": "使用步骤文案作为键，值为等待秒数。",
   "asr.ignore_texts": "留空时恢复默认提示文本。",
 };

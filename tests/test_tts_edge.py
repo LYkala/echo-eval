@@ -18,6 +18,25 @@ def test_sapi_rate_mapping():
     assert _sapi_rate_to_edge(0) == "+0%"
     assert _sapi_rate_to_edge(1) == "+10%"
     assert _sapi_rate_to_edge(-2) == "-20%"
+    assert _sapi_rate_to_edge(-2.5) == "-25%"
+
+
+def test_edge_synthesis_passes_fractional_rate_to_provider(tmp_path: Path, monkeypatch):
+    from echo_eval.stimulus import tts as tts_mod
+
+    rates = []
+
+    async def save_mp3(_text, _voice, path, *, rate):
+        rates.append(rate)
+        path.write_bytes(b"x" * 100)
+
+    monkeypatch.setattr(tts_mod, "_edge_save_mp3", save_mp3)
+    monkeypatch.setattr(tts_mod, "_mp3_to_wav", lambda _mp3, wav, **_: tts_mod._write_beep_wav(wav))
+
+    result = synthesize("打开设置", tmp_path / "reading.wav", backend="edge", rate=-2.5)
+
+    assert rates == ["-25%"]
+    assert result.backend == "edge"
 
 
 def test_curated_voices():

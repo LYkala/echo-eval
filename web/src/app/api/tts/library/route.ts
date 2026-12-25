@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
-import { spawn, spawnSync } from "child_process";
+import { execFile, spawn, spawnSync } from "child_process";
 import fs from "fs";
 import path from "path";
+import { promisify } from "node:util";
 import {
   BUILTIN_DATASET_ID,
   BUILTIN_V012_ID,
@@ -12,6 +13,7 @@ import { repoRoot } from "@/lib/paths";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+const runFile = promisify(execFile);
 
 function pythonBin(): string {
   return process.env.ECHO_EVAL_PYTHON || (process.platform === "win32" ? "python" : "python3");
@@ -46,7 +48,7 @@ const PREBUILD_CODE =
   "root = resolve_library_root(lib_dir)\n" +
   "prebuild_from_excel(\n" +
   "  excel, root,\n" +
-  "  backend=backend, voice=voice, rate=int(cfg.tts.rate),\n" +
+  "  backend=backend, voice=voice, rate=cfg.tts.rate,\n" +
   "  ffmpeg_path=cfg.capture.ffmpeg_path,\n" +
   "  fallback_sapi=bool(cfg.tts.fallback_sapi),\n" +
   "  force=force=='1',\n" +
@@ -264,7 +266,7 @@ export async function POST(req: Request) {
           "root = resolve_library_root(lib_dir)\n" +
           "r = add_utterance(\n" +
           "  root, text=text, case_id=case_id, step_index=int(step),\n" +
-          "  backend=backend, voice=voice, rate=int(cfg.tts.rate),\n" +
+          "  backend=backend, voice=voice, rate=cfg.tts.rate,\n" +
           "  ffmpeg_path=cfg.capture.ffmpeg_path,\n" +
           "  fallback_sapi=bool(cfg.tts.fallback_sapi),\n" +
           "  source='custom', force=force=='1',\n" +
@@ -282,5 +284,41 @@ export async function POST(req: Request) {
     );
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 });
+  }
+}
+
+export async function DELETE(req: Request) {
+  const body = await req.json().catch(() => null);
+  const profile = typeof body?.profile === "string" ? body.profile.trim() : "";
+  const libraryDir = typeof body?.library_dir === "string" ? body.library_dir.trim() : "";
+  if (!profile || profile.length > 1024 || !libraryDir || libraryDir.length > 4096 ||
+      profile.includes("\0") || libraryDir.includes("\0")) {
+    return NextResponse.json({ error: "请选择有效的语音库音色" }, { status: 400 });
+  }
+
+  const code = [
+    "from echo_eval.config import load_config",
+    "from echo_eval.stimulus.tts_library import delete_library_voice, resolve_library_root",
+    "import json, sys",
+    "root = resolve_library_root(load_config().tts.library_dir)",
+    "result = delete_library_voice(root, sys.argv[2]) if resolve_library_root(sys.argv[1]) == root else None",
+    "print(json.dumps(result, ensure_ascii=False))",
+  ].join("\n");
+  try {
+    const { stdout } = await runFile(pythonBin(), ["-B", "-c", code, libraryDir, profile], {
+      cwd: repoRoot(),
+      env: pythonChildEnv(),
+      encoding: "utf-8",
+      windowsHide: true,
+      timeout: 120_000,
+    });
+    const deleted = JSON.parse(stdout) as { deleted_entries: number; deleted_files: number } | null;
+    if (!deleted) {
+      return NextResponse.json({ error: "语音库目录已变更，请刷新后重试" }, { status: 409 });
+    }
+    return NextResponse.json(deleted);
+  } catch (e) {
+    console.error("语音库删除失败", e);
+    return NextResponse.json({ error: "删除语音失败，请刷新语音库后重试" }, { status: 500 });
   }
 }

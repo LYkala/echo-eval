@@ -206,6 +206,7 @@ type RunParams = {
   wake_wait_sec: number;
   tts_backend: string;
   tts_voice: string;
+  tts_rate: number;
   tts_prefer_library: boolean;
   tts_library_dir: string;
 };
@@ -267,6 +268,7 @@ const PARAM_FALLBACK: RunParams = {
   wake_wait_sec: 3,
   tts_backend: "edge",
   tts_voice: "zh-CN-XiaoxiaoNeural",
+  tts_rate: 0,
   tts_prefer_library: true,
   tts_library_dir: "assets/tts_library",
 };
@@ -798,6 +800,35 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
     } catch (e) {
       setTtsLibraryMsg(String(e));
     } finally {
+      setTtsLibraryBusy(false);
+    }
+  }
+
+  async function deleteLibraryVoice(voice: LibraryVoice) {
+    const libraryDir = ttsLibrary?.library_root;
+    if (ttsLibraryBusy || !libraryDir ||
+        !window.confirm(`删除「${voice.label}」（${voice.profile}）的全部入库语音？`)) return;
+
+    setTtsLibraryBusy(true);
+    setTtsLibraryMsg("");
+    try {
+      const response = await fetch("/api/tts/library", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profile: voice.profile, library_dir: libraryDir }),
+      });
+      const data = await response.json() as { deleted_entries?: number; error?: string };
+      if (!response.ok) throw new Error(data.error || "删除语音失败");
+      if (libPreviewUrl) URL.revokeObjectURL(libPreviewUrl);
+      setLibPreviewUrl(null);
+      setLibPreviewError("");
+      setTtsLibraryMsg(data.deleted_entries
+        ? `已删除「${voice.label}」的 ${data.deleted_entries} 条语音。`
+        : `「${voice.label}」的语音已不在库中。`);
+    } catch (error) {
+      setTtsLibraryMsg(error instanceof Error ? error.message : String(error));
+    } finally {
+      await refreshTtsLibrary();
       setTtsLibraryBusy(false);
     }
   }
@@ -1391,6 +1422,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 ...(cloud && !voiceSelected ? { concurrency: Number(concurrency) } : {}),
                 params: {
                   ...changedRunParams(),
+                  ...(!voiceSelected && !params.use_text_interface ? { tts_rate: params.tts_rate } : {}),
                   ...(!voiceSelected ? { recording_enabled: params.recording_enabled } : {}),
                   ...(!voiceSelected && params.recording_enabled ? { capture_backend: params.capture_backend } : {}),
                   ...(showAsrSemantic ? { asr_semantic_enabled: params.recording_enabled && params.asr_semantic_enabled } : {}),
@@ -1795,6 +1827,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                           <th className="px-3 py-2 font-medium">profile</th>
                           <th className="px-3 py-2 font-medium">条数</th>
                           <th className="px-3 py-2 font-medium">试听</th>
+                          <th className="px-3 py-2 font-medium">操作</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1807,7 +1840,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                               <button
                                 type="button"
                                 className="text-primary underline-offset-2 hover:underline"
-                                disabled={libPreviewBusy}
+                                disabled={libPreviewBusy || ttsLibraryBusy}
                                 onClick={() =>
                                   void previewLibraryProfile(v.profile, {
                                     setBusy: setLibPreviewBusy,
@@ -1818,6 +1851,17 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                                 }
                               >
                                 播放样例
+                              </button>
+                            </td>
+                            <td className="px-3 py-2">
+                              <button
+                                type="button"
+                                className="text-destructive underline-offset-2 hover:underline disabled:opacity-50"
+                                disabled={ttsLibraryBusy || libPreviewBusy}
+                                aria-label={`删除 ${v.label} 的语音`}
+                                onClick={() => void deleteLibraryVoice(v)}
+                              >
+                                删除
                               </button>
                             </td>
                           </tr>

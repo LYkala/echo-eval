@@ -72,10 +72,9 @@ def _write_beep_wav(path: Path, duration_sec: float = 0.4, rate: int = 16000, fr
             w.writeframes(struct.pack("<h", val))
 
 
-def _sapi_rate_to_edge(rate: int) -> str:
-    """Map SAPI-like int rate (-10..10) to edge-tts rate string."""
-    # Rough: each SAPI step ≈ 10%
-    pct = max(-50, min(100, int(rate) * 10))
+def _sapi_rate_to_edge(rate: float) -> str:
+    """Convert a rate setting to Edge TTS's signed integer percentage."""
+    pct = round(max(-50, min(100, rate * 10)))
     return f"{pct:+d}%"
 
 
@@ -120,7 +119,7 @@ def synthesize_sapi(
     out_path: Path,
     *,
     voice: str = "",
-    rate: int = 0,
+    rate: float = 0,
 ) -> TtsResult:
     """Use Windows System.Speech via PowerShell → wav file."""
     if not sys.platform.startswith("win"):
@@ -208,7 +207,7 @@ def synthesize_edge(
     out_path: Path,
     *,
     voice: str = "",
-    rate: int = 0,
+    rate: float = 0,
     ffmpeg_path: str = "",
 ) -> TtsResult:
     """
@@ -219,7 +218,7 @@ def synthesize_edge(
     if out_path.suffix.lower() != ".wav":
         out_path = out_path.with_suffix(".wav")
     voice_id = (voice or "").strip() or DEFAULT_EDGE_VOICE
-    rate_str = _sapi_rate_to_edge(int(rate))
+    rate_str = _sapi_rate_to_edge(rate)
     mp3_path = out_path.with_suffix(".mp3")
     try:
         asyncio.run(_edge_save_mp3(text, voice_id, mp3_path, rate=rate_str))
@@ -290,7 +289,7 @@ def synthesize(
     *,
     backend: str = "sapi",
     voice: str = "",
-    rate: int = 0,
+    rate: float = 0,
     lookup_dir: Path | None = None,
     case_id: str = "",
     step_index: int = 1,
@@ -372,7 +371,7 @@ def synthesize_with_library(
     *,
     backend: str = "edge",
     voice: str = "",
-    rate: int = 0,
+    rate: float = 0,
     case_id: str = "",
     step_index: int = 1,
     ffmpeg_path: str = "",
@@ -409,15 +408,20 @@ def synthesize_with_library(
             profile=profile,
         )
         if hit is not None:
-            result = copy_library_wav_to(out_path, hit)
-            result.text = text
-            result.voice = profile
-            print(
-                f"[echo-eval] TTS library hit case={case_id} step={step_index} "
-                f"profile={profile}",
-                flush=True,
-            )
-            return result
+            try:
+                result = copy_library_wav_to(out_path, hit)
+            except FileNotFoundError:
+                if hit.is_file():
+                    raise
+            else:
+                result.text = text
+                result.voice = profile
+                print(
+                    f"[echo-eval] TTS library hit case={case_id} step={step_index} "
+                    f"profile={profile}",
+                    flush=True,
+                )
+                return result
         print(
             f"[echo-eval][warn] TTS library miss case={case_id} step={step_index} "
             f"profile={profile}；按所选音色合成",

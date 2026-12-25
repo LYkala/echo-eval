@@ -6,6 +6,7 @@ is unavailable (common when pip/proxy is broken on Windows).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -222,7 +223,7 @@ class StimulusConfig:
 class TtsConfig:
     backend: str  # sapi | file | edge | http
     voice: str
-    rate: int
+    rate: float
     lookup_dir: str
     # edge 连不上微软服务时，回退 Windows SAPI（仅 Windows）
     fallback_sapi: bool = True
@@ -488,10 +489,13 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         prefer_library = bool(tts_raw.get("prefer_library"))
     else:
         prefer_library = True
+    tts_rate = float(tts_raw.get("rate") or 0)
+    if not math.isfinite(tts_rate):
+        raise ValueError("tts.rate 须为有限数字")
     tts = TtsConfig(
         backend=str(tts_raw.get("backend") or "edge").strip().lower(),
         voice=str(tts_raw.get("voice") or "zh-CN-XiaoxiaoNeural").strip(),
-        rate=int(tts_raw.get("rate") or 0),
+        rate=tts_rate,
         lookup_dir=str(tts_raw.get("lookup_dir") or "").strip(),
         fallback_sapi=tts_fallback,
         library_dir=str(tts_raw.get("library_dir") or "assets/tts_library").strip()
@@ -760,6 +764,7 @@ def public_run_defaults(cfg: AppConfig | None = None) -> dict[str, Any]:
         "wake_wait_sec": float(c.run.wake_wait_sec),
         "tts_backend": str(c.tts.backend or "edge"),
         "tts_voice": str(c.tts.voice or "zh-CN-XiaoxiaoNeural"),
+        "tts_rate": c.tts.rate,
         "tts_prefer_library": bool(c.tts.prefer_library),
         "tts_library_dir": str(c.tts.library_dir or "assets/tts_library"),
     }
@@ -854,6 +859,8 @@ def apply_runtime_overrides(cfg: AppConfig, overrides: dict[str, Any] | None) ->
         voice = str(overrides["tts_voice"] or "").strip()
         if voice:
             cfg.tts.voice = voice
+    if type(rate := overrides.get("tts_rate")) in (int, float) and math.isfinite(rate):
+        cfg.tts.rate = float(rate)
     if overrides.get("tts_prefer_library") is not None:
         cfg.tts.prefer_library = bool(overrides["tts_prefer_library"])
     if overrides.get("tts_library_dir") is not None:

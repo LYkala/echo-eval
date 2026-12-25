@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import wave
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any
 
 from echo_eval.stimulus.tts import (
@@ -113,6 +115,22 @@ def save_index(library_root: Path, data: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+@contextmanager
+def _library_write_lock(root: Path):
+    """Serialize WAV publication and index updates across workers."""
+    with (root / "index.lock").open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def entry_key(
     *,
     case_id: str,
@@ -132,6 +150,64 @@ def library_file_path(library_root: Path, name: str) -> Path | None:
     except (OSError, RuntimeError, ValueError):
         return None
     return target if target.is_relative_to(root) else None
+
+
+def delete_library_voice(library_root: Path, profile: str) -> dict[str, int]:
+    """Remove one profile and its WAVs that no remaining entries reference."""
+    root = library_root.resolve()
+    deleted = {"deleted_entries": 0, "deleted_files": 0}
+    if not profile or not root.is_dir():
+        return deleted
+
+    with _library_write_lock(root):
+        data = load_index(root)
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            raise TtsError("语音库索引格式无效")
+        matched = []
+        remaining = []
+        for entry in entries:
+            if isinstance(entry, dict) and str(entry.get("voice_profile") or "").strip() == profile:
+                matched.append(entry)
+            else:
+                remaining.append(entry)
+        if not matched:
+            return deleted
+
+        retained_paths = {
+            library_file_path(root, entry["rel_path"])
+            for entry in remaining
+            if isinstance(entry, dict) and isinstance(entry.get("rel_path"), str)
+        }
+        # Move only indexed, in-library WAVs. Keep shared audio and avoid
+        # following a symlink when removing the selected profile.
+        staging = Path(mkdtemp(prefix=".tts-delete-", dir=root))
+        moved: list[tuple[Path, Path]] = []
+        try:
+            for entry in matched:
+                name = entry.get("rel_path")
+                if not isinstance(name, str) or not name:
+                    continue
+                relative = Path(name.replace("\\", "/"))
+                if relative.is_absolute() or ".." in relative.parts or relative.suffix.lower() != ".wav":
+                    continue
+                source = root / relative
+                if (library_file_path(root, name) != source or source in retained_paths
+                        or not source.is_file()):
+                    continue
+                backup = staging / f"{len(moved)}.wav"
+                source.rename(backup)
+                moved.append((source, backup))
+            save_index(root, {**data, "entries": remaining})
+        except BaseException:
+            for source, backup in reversed(moved):
+                backup.replace(source)
+            staging.rmdir()
+            raise
+        for _, backup in moved:
+            backup.unlink()
+        staging.rmdir()
+        return {"deleted_entries": len(matched), "deleted_files": len(moved)}
 
 
 def find_index_entry(
@@ -275,7 +351,7 @@ def add_utterance(
     step_index: int = 0,
     backend: str = "edge",
     voice: str = "",
-    rate: int = 0,
+    rate: float = 0,
     ffmpeg_path: str = "",
     fallback_sapi: bool = True,
     source: str = "custom",
@@ -332,13 +408,13 @@ def add_utterance(
             duration, trimmed = _trim_trailing_silence(wav)
         except (wave.Error, EOFError) as exc:
             raise TtsError(f"语音库 WAV 无法裁剪尾部静音: {exc}") from exc
-        wav.replace(out_wav)
-
-    entry.update(rel_path=rel_path.as_posix(), duration_sec=round(duration, 3), updated_at=_now(),
-                 tail_trim_version=_TAIL_VERSION, tail_trimmed_ms=round(trimmed, 3))
-    data = load_index(library_root)
-    _upsert_entry(data, entry)
-    save_index(library_root, data)
+        entry.update(rel_path=rel_path.as_posix(), duration_sec=round(duration, 3), updated_at=_now(),
+                     tail_trim_version=_TAIL_VERSION, tail_trimmed_ms=round(trimmed, 3))
+        with _library_write_lock(library_root):
+            wav.replace(out_wav)
+            data = load_index(library_root)
+            _upsert_entry(data, entry)
+            save_index(library_root, data)
     return {"status": "created", "entry": entry, "path": str(out_wav.resolve())}
 
 
@@ -353,7 +429,7 @@ def prebuild_from_excel(
     *,
     backend: str = "edge",
     voice: str = "",
-    rate: int = 0,
+    rate: float = 0,
     ffmpeg_path: str = "",
     fallback_sapi: bool = True,
     wake_text: str = "",
