@@ -44,7 +44,7 @@ def signal(row, events, *, barge=False):
         return HEALTHY
     # Overlap intentionally changes the ASR/TTS window. Never escalate on
     # silence, missing audio or a stalled response in an interruption case.
-    if barge:
+    if barge or row.get("barge_delay_actual_ms") is not None:
         return None
     if "TTS_FIRST_OUTPUT" in kinds or row.get("tts_first_output") or row.get("audio_in_window"):
         return None
@@ -68,7 +68,9 @@ def stalled_pair(rows):
     wake = left.get("wake_event") or {}
     other = right.get("wake_event") or {}
     return (all(t.get("health_signal") == STALLED and not t.get("reply_text")
-                and not t.get("tts_first_output") for t in (left, right))
+                and not t.get("tts_first_output") and not t.get("barge_output")
+                and t.get("barge_delay_actual_ms") is None and not t.get("planned_interruption")
+                for t in (left, right))
             and bool(wake.get("request_id"))
             and all(wake.get(k) == other.get(k) for k in ("request_id", "generation", "run", "device_pid")))
 

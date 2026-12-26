@@ -78,7 +78,17 @@ def verify():
     if (tail.get("raw_ms") != 200 or pending["status"] != "缺证据"
             or stats["coverage"] != .5 or stats["latency"]["stop_ms"]["p90"] != 180):
         raise RuntimeError("尾字时延或打断统计检查失败")
-    print("端侧打断和 ASR 尾字时延检查通过，已核对插话计划、覆盖率及缺失终稿。")
+    paired = barge.metrics([dict(outcome="uncertain", overlap=True, stop_pair_verified=True,
+                                 request_ms=180, flush_ms=12, stop_ms=192)])
+    from echo_eval.judge.dialogue_waveform import _peak
+    import random
+    rng = random.Random(26)
+    ref = [rng.randrange(-900, 900) for _ in range(800)]
+    lag, score = _peak(ref, [0]*40 + ref + [0]*60, 0, 100)
+    if (paired["decided"] or paired["latency"]["stop_ms"]["count"]
+            or paired["paired_latency"]["stop_ms"]["mean"] != 192 or lag != 40 or score < .99):
+        raise RuntimeError("停播事件配对或波形定位检查失败")
+    print("端侧打断和 ASR 尾字时延检查通过，已核对插话计划、覆盖率、缺失终稿、事件配对及波形定位。")
     from echo_eval.runner import dialogue_recovery as recovery
     from types import SimpleNamespace
     played = dict(turn=1, question_playback_completed=True)

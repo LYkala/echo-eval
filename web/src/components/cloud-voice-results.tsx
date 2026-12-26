@@ -50,10 +50,13 @@ function Interruption({ row }: { row: BargeAttempt }) {
     <strong>端侧打断 · {verdicts[row.outcome]}</strong>　{row.reason}
     <p className="mt-1 text-xs tabular-nums text-muted-foreground">
       首播至插话放音 {ms(row.actual_delay_ms)}
+      {row.onset_candidate_ms != null && <> · 首播至开口候选 {ms(row.onset_candidate_ms)}（仅复核）</>}
       {row.onset_delay_ms != null && <> · 首播至实际开口 {ms(row.onset_delay_ms)}（时钟误差 ±{ms(row.clock_error_ms)}）</>}
       {" "}· 开口至停播请求 {ms(row.request_ms)} · 开口至端侧确认 {ms(row.stop_ms)}
       {" "}· 请求至清队列 {ms(row.flush_ms)} · 已识别 {flag(row.recognized)} · 识别一致 {flag(row.asr_match)} · 已接话 {flag(row.replied)}
     </p>
+    {row.stop_pair_verified && row.outcome !== "passed" &&
+      <p className="text-xs text-muted-foreground">请求和回执已配对，时差仅供排查，未计为打断成功。</p>}
     {row.acoustic_note && <p className="mt-1 text-xs text-muted-foreground">
       {row.acoustic_stop_ms != null && <>开口至录音停声候选 {ms(row.acoustic_stop_ms)} · </>}{row.acoustic_note}
     </p>}
@@ -91,7 +94,14 @@ function InterruptionSummary({ dir, job }: { dir: string; job: JobMeta }) {
                   {[stats.mean, stats.p50, stats.p90].map((n, i) => <td key={i} className="p-2">{n?.toFixed(1) ?? "—"}</td>)}</tr>)}</tbody>
           </table>
         </div>
-        <p className="text-xs text-muted-foreground">首播至开口按重叠样本统计。其余时延只统计打断成功且有对应证据的样本。停声候选仅供回听复核。</p>
+        <p className="text-xs text-muted-foreground">首播至开口按重叠样本统计。上表其余时延只统计打断成功且有对应证据的样本。停声候选仅供回听复核。</p>
+        {detail.paired.stop.count > 0 && <div className="rounded border bg-card p-3 text-xs tabular-nums">
+          <strong>停播事件配对 · {detail.paired.stop.count} 组</strong>
+          <p>含重叠后停播原因待确认的样本。事件时差仅供排查，不能据此确认实际停声。</p>
+          {([["开口至请求", detail.paired.request], ["请求至清队列", detail.paired.flush],
+            ["开口至确认", detail.paired.stop]] as const).map(([label, stats]) =>
+              <p key={label}>{label}（ms） · 平均 {stats.mean?.toFixed(1)} · P50 {stats.p50?.toFixed(1)} · P90 {stats.p90?.toFixed(1)}</p>)}
+        </div>}
       </>}
       <details>
         <summary className="cursor-pointer text-primary">逐次打断结果与接话情况</summary>
@@ -401,6 +411,15 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                   {turn.score["录音时钟误差上限(ms)"] && <> · 时钟误差 ±{turn.score["录音时钟误差上限(ms)"]} ms</>}
                   {turn.score["ASR 尾字说明"] && <> · {turn.score["ASR 尾字说明"]}</>}
                 </p>}
+                {turn.score?.["端侧日志 上行首包到识别首字（ms）"] && <p className="text-xs tabular-nums text-muted-foreground">
+                  端侧上行首包至识别首字 {turn.score["端侧日志 上行首包到识别首字（ms）"]} ms
+                </p>}
+                {turn.score && Object.keys(turn.score).some(key => key.startsWith("波形候选 ") && turn.score?.[key]) &&
+                  <p className="rounded border bg-muted/30 p-2 text-xs tabular-nums">
+                    波形补算（候选，未计入正式均值） · {Object.entries(turn.score)
+                      .filter(([key, value]) => key.startsWith("波形候选 ") && value)
+                      .map(([key, value]) => key.slice(5).replace("(ms)", "") + " " + value + " ms").join(" · ")}
+                  </p>}
                 {turn.score && <TurnTimeline score={turn.score} />}
                 <div className="space-y-1">
                   <h4 className="flex items-center gap-1.5 text-sm font-medium">

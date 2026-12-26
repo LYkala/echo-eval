@@ -556,8 +556,10 @@ def device_intervals(meta, events):
     from echo_eval.judge.dialogue_independent import window
     from echo_eval.judge.dialogue_links import device_ms, scope
     owner = meta.get("attribution") or {}
-    if (meta.get("match_status") != "matched" or owner.get("status") == "uncertain"
-            or owner.get("reply_reassigned") or owner.get("reply_source_turns")
+    # An unanswered question still has an independently measurable uplink.
+    status = meta.get("match_status")
+    if (status not in ("matched", "no_linked_output") or owner.get("status") == "uncertain"
+            or owner.get("mixed_finals") or owner.get("reply_reassigned") or owner.get("reply_source_turns")
             or (meta.get("asr_ownership") or {}).get("inferred")):
         return {}
     turns = set(owner.get("asr_turns") or [])
@@ -586,13 +588,84 @@ def device_intervals(meta, events):
 
     sent = [e for e in events if e.get("event") == "AUDIO_FIRST_SENT" and scope(e) == key]
     texts = [e for e in rows if e.get("event") == "ASR_FIRST_TEXT" and e.get("turn") == turn and scope(e) == key]
-    if len(sent) == len(texts) == 1:
+    if (len(sent) == len(texts) == 1 and None not in key
+            and not any(sent[0].get(k) for k in ("gap", "suppressed", "interrupted"))):
         verify("sdk_asr_ms", sent[0], texts[0], "first_audio_sent_to_first_asr_text")
+    if status != "matched":
+        return result
     outputs = [e for e in rows if e.get("event") == "TTS_FIRST_OUTPUT" and e.get("request_turn") == turn
                and scope(e) == key]
     if len(outputs) == 1:
         verify("sdk_output_ms", first, outputs[0], "asr_final_to_first_output")
     return result
+
+
+def _waveform_review(directory, meta, events, result):
+    """Keep cross-checks outside the scored timing fields and QA decisions."""
+    from echo_eval.judge import dialogue_asr_tail, dialogue_qa, dialogue_waveform
+    owner = meta.get("attribution") or {}
+    outputs = owner.get("outputs") or []
+    need_marks = result.get("question_tail_ms") is None
+    need_sound = (result.get("first_audio_ms") is None and meta.get("match_status") == "matched"
+                  and meta.get("tts_first_output") and len(outputs) == 1)
+    if (not (need_marks or need_sound) or not _local_reply_allowed(meta)
+            or not meta.get("asr_text") or meta.get("asr_ownership")
+            or meta.get("match_status") not in ("matched", "no_linked_output")
+            or owner.get("status") == "uncertain" or owner.get("mixed_finals")
+            or not meta.get("speech_offset_ms") or meta.get("speech_onset_ms") is None):
+        return
+    media = directory/"steps" if (directory/"steps").is_dir() else directory
+    candidate = dialogue_waveform.locate(media, meta)
+    if not need_marks:
+        if abs(candidate["question_tail_ms"] - result["question_tail_ms"]) > 30:
+            return
+        candidate["question_tail_ms"] = result["question_tail_ms"]
+    if result.get("asr_first_ms") is None:
+        _measure_first_text(meta, events, candidate)
+        if candidate.get("asr_event") == "ASR_FINAL":
+            candidate.pop("asr_first_ms", None)
+    if need_marks:
+        tail = dialogue_asr_tail.measure(meta, events, candidate)
+        candidate["tail_status"] = tail["status"]
+        if tail["status"] == "有效":
+            candidate["asr_tail_ms"] = tail["raw_ms"]
+    result["waveform_review"] = candidate
+    if not need_sound:
+        return
+    # Do not isolate one segment when another voice may be audible.
+    pos = meta.get("question_event_index")
+    if type(pos) is not int or pos < 0:
+        return
+    observed = [e for e in events[pos:] if e.get("event") == "TTS_FIRST_OUTPUT"]
+    if len(observed) != 1 or any(observed[0].get(k) for k in ("interrupted", "gap", "suppressed")):
+        return
+    dialogue_qa.segments(meta, events, candidate)
+    delta = candidate.get("tail_to_output_ms")
+    if not need_marks:
+        candidate.pop("tail_to_output_ms", None)
+        candidate.pop("tail_to_final_ms", None)
+    if delta is None or delta < 0:
+        return
+    tail = candidate["question_tail_ms"]
+    path = media/"microphone.wav"
+    for high_pass in (False, True):
+        levels, _ = read_levels(path, high_pass=high_pass)
+        onset = _first_reply_onset(path, levels, tail)
+        if onset is None or not 0 <= onset-tail-delta <= 1200:
+            continue
+        candidate.update(first_audio_ms=onset-tail, acoustic_onset_ms=onset,
+                         output_to_audio_ms=onset-tail-delta, high_pass=high_pass)
+        # A candidate alone cannot unlock MOS. Check that the only owned output
+        # was played through and the recording has its own clear end boundary.
+        if (meta.get("playback_end_confirmed") and not meta.get("reply_interrupted")
+                and not meta.get("planned_interruption") and not meta.get("context_reset_at")
+                and not meta.get("barge_output")):
+            gate = max(18., quantile(levels, .15)*4)
+            active = [i for i in range(onset//10,len(levels)) if levels[i] >= gate]
+            end = _linked_tail(levels, active, onset, gate)
+            if end and len(levels)*10-end >= 500:
+                candidate["linked_clip_end_ms"] = end
+        break
 
 
 def turn_timing(directory, meta, events):
@@ -624,4 +697,9 @@ def turn_timing(directory, meta, events):
                 _measure_first_text(meta, events, result)
                 if result.get("asr_first_ms") is not None:
                     result["asr_high_pass"] = True
+    try:
+        _waveform_review(directory, meta, events, result)
+    except (OSError, ValueError, EOFError, wave.Error, TypeError, KeyError, OverflowError):
+        # A missing or unsupported recording must not discard event timings.
+        pass
     return result

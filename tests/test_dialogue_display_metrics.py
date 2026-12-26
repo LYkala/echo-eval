@@ -104,6 +104,11 @@ def test_scoped_device_intervals_are_distinct_from_acoustic_metrics(tmp_path):
     for change in (dict(match_status="ambiguous"), dict(attribution=dict(asr_turns=["other", "u"])),
                    dict(asr_ownership=dict(inferred=True))):
         assert "sdk_asr_ms" not in turn_timing(tmp_path, dict(meta, **change), events)
+    unanswered = dict(meta, match_status="no_linked_output", tts_first_output=False)
+    measured = turn_timing(tmp_path, unanswered, events[:-1])
+    assert measured["sdk_asr_ms"] == 699.6 and "sdk_output_ms" not in measured
+    for bad in (dict(sent, gap=True), dict(sent, session_id="other"), dict(sent, run="other")):
+        assert "sdk_asr_ms" not in turn_timing(tmp_path, unanswered, [bad, *events[1:]])
     row = dict(case_id="145", turn=1, question="问题", asr=asr_score(dict(meta,language="zh"),events),
                text=dict(status="skipped"), mos=dict(status="skipped"), timing=timing)
     publish(tmp_path, [row], 1, "completed")

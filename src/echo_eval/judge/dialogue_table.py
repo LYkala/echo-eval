@@ -17,6 +17,10 @@ HEADERS = ("用例 ID", "轮次", *METRICS, "ASR 评分原文", "备注")
 SDK_INTERVALS = {"sdk_asr_ms": "上行首包到识别首字", "sdk_output_ms": "首次终稿到首个播放输出"}
 
 
+WAVE_COLUMNS = {"asr_first_ms": "ASR 首字", "asr_tail_ms": "ASR 尾字", "tail_to_output_ms": "尾音至首播",
+                "first_audio_ms": "录音首音", "output_to_audio_ms": "首播至首音", "tail_to_final_ms": "尾音至末次终稿"}
+
+
 def character_counts(record):
     asr = record["asr"]
     if asr["status"] != "scored":
@@ -80,14 +84,18 @@ def note_for(record):
         else:
             reason = {"configuration_error":"缺模型配置", "error":"评分失败"}.get(text.get("status"))
             notes.append("文本 " + (reason or text.get("reason") or "待评"))
+    review = timing.get("waveform_review") or {}
+    checks = [f"{label} {review[key]} ms" for key,label in WAVE_COLUMNS.items() if review.get(key) is not None]
+    if checks:
+        notes.append("波形候选（未计分） " + "、".join(checks))
     if timing.get("asr_event") == "ASR_FINAL":
         notes.append("ASR 首文本取最早可见终稿")
     if timing.get("asr_high_pass"):
         notes.append("ASR 首文本使用 80 Hz 高通复核的问句起点")
     pickup_failed = (asr.get("note") or "").startswith("拾音失败")
-    if timing.get("first_audio_ms") is None and not pickup_failed:
+    if timing.get("first_audio_ms") is None and not pickup_failed and "first_audio_ms" not in review:
         notes.append("首音缺有效配对")
-    if timing.get("asr_first_ms") is None and not pickup_failed:
+    if timing.get("asr_first_ms") is None and not pickup_failed and "asr_first_ms" not in review:
         notes.append("首文本缺事件或校时")
     session = record.get("e2e_mos")
     if session and session.get("status") != "scored":
@@ -147,6 +155,7 @@ def write_table(out, records, summary):
     asr_tail = summary.get("asr_tail")
     counts = [character_counts(record) for record in records]
     rows = [cells(record, pair) for record, pair in zip(records, counts)]
+    wave_fields = WAVE_COLUMNS if summary.get("waveform_candidates") else {}
     barge_fields = {}
     barge_details = {}
     if any(r.get("barge") for r in records):
@@ -156,14 +165,17 @@ def write_table(out, records, summary):
         # Keep all pre-existing columns at their original positions, including the verdicts.
         barge_details = {"overlap": "已确认插话重叠", "onset_delay_ms": "首播至插话开口(ms)",
                          "clock_error_ms": "插话时钟误差上限(ms)", "acoustic_stop_ms": "插话开口至录音停声候选(ms)",
-                         "acoustic_note": "停声复核说明"}
+                         "acoustic_note": "停声复核说明", "stop_pair_verified": "已核对停播事件对",
+                         "request_seq": "请求记录号", "ack_seq": "确认记录号",
+                         "onset_candidate_ms": "首播至插话开口候选(ms)"}
     with open_report(out / "turns.csv", encoding="utf-8-sig", newline="") as tmp:
         writer = csv.writer(tmp)
         writer.writerow([*HEADERS, "参考问句", "已归属回复原文", "ASR 中间文本（未评分）", "ASR 归属", "回复归属", "首音定位", "播报切分",
                          *(dialogue_qa.COLUMNS if qa else ()),
                          *(f"端侧日志 {label}（ms）" for label in SDK_INTERVALS.values()), *barge_fields.values(),
                          *(dialogue_qa.VERDICT_COLUMNS if verdicts else ()),
-                         *(dialogue_asr_tail.COLUMNS if asr_tail else ()), *barge_details.values()])
+                         *(dialogue_asr_tail.COLUMNS if asr_tail else ()), *barge_details.values(),
+                         *(f"波形候选 {name}(ms)" for name in wave_fields.values())])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
             basis = ("推定·"+asr["ownership"]["basis"] if asr.get("ownership") else "本轮正文终稿") if asr["status"]=="scored" else ""
@@ -175,7 +187,8 @@ def write_table(out, records, summary):
                              *(record["verdict"][k] for k in ("execution", "execution_reason", "interaction", "interaction_reason")
                                if verdicts),
                              *(dialogue_asr_tail.cells(record) if asr_tail else ()),
-                             *(record.get("barge", {}).get(key) for key in barge_details)])
+                             *(record.get("barge", {}).get(key) for key in barge_details),
+                             *((record["timing"].get("waveform_review") or {}).get(key) for key in wave_fields)])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -239,6 +252,10 @@ def write_table(out, records, summary):
             tail = r["asr_tail"]
             raw = f' {tail["raw_ms"]} ms' if "raw_ms" in tail else ""
             row[9] = f'ASR 尾字{raw}（{tail["status"]}） · ' + row[9]
+    if wave_fields:
+        counts = summary["waveform_candidates"]
+        sdk += "<p>补充波形候选（仅复核，不计入正式均值） · " + " · ".join(
+            f"{wave_fields[k]} {count} 轮" for k, count in counts.items()) + "</p>"
     if barge_fields:
         attempts = [r["barge"] for r in records if r.get("barge")]
         passed = sum(a["outcome"] == "passed" for a in attempts)
@@ -256,9 +273,16 @@ def write_table(out, records, summary):
             if s["count"]:
                 sdk += (f'<p>{label}（ms） · 确认成功样本 {s["count"]} 次 · 平均 {s["mean"]:.1f} · '
                         f'P50 {s["p50"]:.1f} · P90 {s["p90"]:.1f}</p>')
+        pair = detail["paired_latency"]["stop_ms"]
+        if pair["count"]:
+            sdk += (f'<p>确认重叠且停播事件配对 {pair["count"]} 次，含归属待确认。开口至端侧确认'
+                    f'平均 {pair["mean"]:.1f} ms，P50 {pair["p50"]:.1f} ms，P90 {pair["p90"]:.1f} ms。'
+                    '仅供排查，不能据此判断打断成功或实际停声。</p>')
         for row, r in zip(rows, records):
             if a := r.get("barge"):
-                row[9] = " · ".join(filter(None, (row[9], "端侧打断", a["reason"])))
+                observed = (f'请求 {a["request_ms"]} ms，确认 {a["stop_ms"]} ms，清队列 {a["flush_ms"]} ms（事件配对）'
+                            if a.get("stop_pair_verified") else "")
+                row[9] = " · ".join(filter(None, (row[9], "端侧打断", a["reason"], observed)))
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>S50 主对话逐轮评测</title><style>body{font:15px/1.55 system-ui,'Microsoft YaHei',sans-serif;color:#20313b;margin:2rem 3vw}section{overflow:auto}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{padding:.65em;border-bottom:1px solid #d5dfe3;text-align:left}

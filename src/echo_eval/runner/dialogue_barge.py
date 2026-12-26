@@ -168,6 +168,14 @@ def judge(output, wake, events, onset, tail, window_ms, observed_until, uncertai
         return verdict("uncertain", "插话与采集的设备时钟范围不一致")
     data["onset_delay_ms"] = onset - data["output_ms"]
     states = _states(events, wake, output)
+    # Retain the nearby player samples even when the outcome is uncertain.
+    # The generic per-turn timeline omits interaction/IDLE transitions.
+    trace = [dict(relative_ms=t-onset, **{k: s[k] for k in (
+        "stage", "epoch", "playback", "playedFrames", "lifecycle", "admitted") if k in s})
+        for t, s in states if t <= min(observed_until, end + uncertainty)]
+    data["player_trace"] = trace if len(trace) <= 128 else trace[:64] + trace[-64:]
+    if len(trace) > 128:
+        data["player_trace_truncated"] = True
     prior = [(t, f) for t, f in states if t <= lo]
     if not prior:
         return verdict("uncertain", "缺少插话前的播放器状态")
@@ -225,26 +233,34 @@ def judge(output, wake, events, onset, tail, window_ms, observed_until, uncertai
             or request.get("request_turn") not in (None, output["request_turn"])
             or request.get("output_epoch") not in (None, output["output_epoch"])):
         return verdict("uncertain", "停播请求来源或归属不明")
-    if any(t < at and (s.get("playback") == "IDLE" or s.get("stage") == "stop_requested"
-                       or s.get("epoch") not in (None, f.get("epoch"))) for t, s in states if t >= hi):
-        return verdict("uncertain", "请求前原播放已结束或切换")
+    # A paired command has a measurable delay even if natural teardown
+    # prevents attributing the stop to this interruption.
+    ended = any(t < at and (s.get("playback") == "IDLE" or s.get("stage") == "stop_requested"
+                or s.get("epoch") not in (None, f.get("epoch"))) for t, s in states if t >= hi)
     data.update(request_ms=at-onset, interrupt_sequence=seq, request_seq=request.get("record_seq"))
     pairs = [(t, e) for t, e in stops[1:] if e.get("interrupt_sequence") == seq]
     if not pairs:
-        return verdict("uncertain", "未取得同序号的端侧停播确认")
+        return verdict("uncertain", "请求前原播放已结束或切换" if ended else "未取得同序号的端侧停播确认")
     stopped, ack = pairs[0]
     if (len(pairs) != 1 or ack["event"] != "INTERRUPT_STOPPED" or ack.get("origin") != request["origin"]
             or type(ack.get("interrupt_sequence")) is not int or type(ack.get("record_seq")) is not int
             or ack["record_seq"] <= request["record_seq"]
             or ack.get("device_pid", wake["device_pid"]) != wake["device_pid"]
+            or ack.get("logcat_pid", wake["device_pid"]) != wake["device_pid"]
             or ack.get("output_epoch") not in (None, output["output_epoch"])
             or ack.get("request_turn") not in (None, output["request_turn"])):
         return verdict("uncertain", "停播确认重复、乱序或归属不明")
+    if any(t <= stopped and e is not ack for t, e in stops[1:]):
+        return verdict("uncertain", "多个停播事件交错，无法确认归属")
+    if ack.get("confirmed") is True and stopped <= end - uncertainty:
+        data.update(stop_pair_verified=True, stop_ms=stopped-onset, flush_ms=stopped-at, ack_seq=ack["record_seq"])
+    if ended:
+        return verdict("uncertain", "请求前原播放已结束或切换")
     if any(at <= t <= stopped and (s.get("stage") == "stop_requested"
            or s.get("epoch") not in (None, f.get("epoch"))) for t, s in states):
         return verdict("uncertain", "停播确认与会话收尾或播放器切换重叠")
-    if any(t <= stopped and e is not ack for t, e in stops[1:]):
-        return verdict("uncertain", "多个停播事件交错，无法确认归属")
+    # Preserve late and negative receipts for existing per-attempt reports.
+    # Only verified, in-window pairs above enter the additional statistics.
     data.update(stop_ms=stopped-onset, flush_ms=stopped-at, ack_seq=ack["record_seq"])
     if ack.get("confirmed") is False or stopped > end + uncertainty:
         return verdict("failed", "端侧未确认停止或确认超时")
@@ -260,9 +276,12 @@ def metrics(attempts):
     latencies = {key: statistics(a.get(key) for a in passed)
                  for key in ("request_ms", "stop_ms", "flush_ms", "acoustic_stop_ms")}
     latencies["onset_delay_ms"] = statistics(a.get("onset_delay_ms") for a in overlap)
+    pairs = [a for a in overlap if a.get("stop_pair_verified") is True]
+    paired_latency = {key: statistics(a.get(key) for a in pairs)
+                      for key in ("request_ms", "stop_ms", "flush_ms")}
     recognized = sum(a.get("recognized") is True for a in overlap)
     replied = sum(a.get("replied") is True for a in overlap)
-    return dict(overlap=len(overlap), decided=decided, latency=latencies,
+    return dict(overlap=len(overlap), decided=decided, latency=latencies, paired_latency=paired_latency,
                 coverage=decided/len(attempts) if attempts else None,
                 recognized=recognized, recognized_rate=recognized/len(overlap) if overlap else None,
                 replied=replied, replied_rate=replied/len(overlap) if overlap else None)
@@ -313,9 +332,22 @@ def _measure(previous, row, path, events, plan):
             raise ValueError
         onset, tail = round(placement + start), round(placement + end)
     except (ValueError, TypeError, OSError, KeyError, OverflowError):
-        return dict(outcome="uncertain", reason="未能对齐插话录音与素材人声标注")
+        # Retain a second estimate without promoting a cut to confirmed overlap.
+        import wave
+        from echo_eval.judge.dialogue_waveform import locate
+        pending = dict(outcome="uncertain", reason="未能对齐插话录音与素材人声标注")
+        try:
+            mark = locate(path/"steps", row)
+            delay = round(sum(bounds)/2 + mark["question_onset_ms"] - device_ms(output))
+            if delay >= 0 and device_ms(output)+delay < row["barge_observed_until_ms"]:
+                pending.update(onset_candidate_ms=delay, reason="仅有波形开口候选，插话重叠待复核")
+        except (ValueError, TypeError, OSError, KeyError, OverflowError, EOFError, wave.Error):
+            pass
+        return pending
     attempt = judge(output, previous["wake_event"], events, onset, tail, plan["windowMs"],
                     row["barge_observed_until_ms"], math.ceil((bounds[1]-bounds[0])/2) + 10)
+    if attempt.get("overlap"):
+        attempt["acoustic_note"] = "停播归属或回执未确认，无法定位实际停声"
     if attempt["outcome"] == "passed":
         _acoustic_review(attempt, finding, output, events, end-start)
     return attempt
@@ -335,7 +367,11 @@ def _acoustic_review(attempt, finding, output, events, speech_ms):
     candidates = [round(edge-onset) for edge in edges if type(edge) is int and edge >= onset
                   and attempt["request_ms"] - error <= edge-onset <= attempt["stop_ms"] + error + 500
                   and (next_output is None or attempt["onset_ms"] + edge-onset + 200 + error < next_output)]
-    if len(candidates) == 1:
+    if not candidates:
+        attempt["acoustic_note"] = "确认附近缺少可独立分离的持续静音边界，需回听"
+    elif len(candidates) > 1:
+        attempt["acoustic_note"] = "确认附近有多个静音边界，无法确定实际停声"
+    else:
         attempt.update(acoustic_stop_ms=candidates[0], acoustic_note="插话素材静音区内的录音停声候选，仅供复核")
 
 

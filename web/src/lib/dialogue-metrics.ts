@@ -56,8 +56,10 @@ function segments(calc: (k: Segment) => Stats) {
 export function bargeBreakdown(rows: BargeAttempt[]) {
   const overlap = rows.filter(a => a.overlap === true);
   const passed = overlap.filter(a => a.outcome === "passed");
-  function times(key: "request_ms" | "stop_ms" | "flush_ms" | "acoustic_stop_ms" | "onset_delay_ms") {
-    return latencyStatistics((key === "onset_delay_ms" ? overlap : passed).flatMap(a => {
+  const pairs = overlap.filter(a => a.stop_pair_verified === true);
+  function times(key: "request_ms" | "stop_ms" | "flush_ms" | "acoustic_stop_ms" | "onset_delay_ms",
+                 samples = key === "onset_delay_ms" ? overlap : passed) {
+    return latencyStatistics(samples.flatMap(a => {
       const n = number(a[key]);
       return n !== null && n >= 0 ? [n] : [];
     }));
@@ -67,6 +69,7 @@ export function bargeBreakdown(rows: BargeAttempt[]) {
     replied: overlap.filter(a => a.replied === true).length,
     request: times("request_ms"), stop: times("stop_ms"), flush: times("flush_ms"),
     acoustic: times("acoustic_stop_ms"), onset: times("onset_delay_ms"),
+    paired: { request: times("request_ms", pairs), stop: times("stop_ms", pairs), flush: times("flush_ms", pairs) },
   };
 }
 

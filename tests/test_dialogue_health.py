@@ -134,3 +134,14 @@ def test_stop_before_restart(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         health.restart(device, "CN-B", 77, 3)
     device.shell.assert_not_called()
+
+
+def test_actual_continuous_cut_stays_protected_even_with_zero_delay():
+    row = dict(sample(1), recording_end_reason="no_progress_timeout", asr_text="问题")
+    row["window_diagnostics"]["user_turns"] = 1
+    row["health_signal"] = health.signal(row, events(row,"ASR_FINAL"))
+    assert row["health_signal"] == health.STALLED
+    cut = dict(row, turn=2, barge_delay_actual_ms=0)
+    assert health.signal(cut, events(cut,"ASR_FINAL")) is None
+    assert not health.stalled_pair([row, cut])
+    assert not health.stalled_pair([dict(row, barge_output={"turn": "b"}), row])

@@ -421,3 +421,18 @@ def test_tail_aggregates_only_confirmed_wait_in_played_rounds():
     rows.append(dict(rows[0], played=False))
     assert qa.dialogue_asr_tail.aggregate(rows, percentile) == dict(
         count=2, mean=300, p50=300, p90=380, early=1, boundary=1, missing=1)
+
+
+def test_delayed_interruption_for_review_needs_the_same_utterance_and_session():
+    from echo_eval.judge.dialogue_evidence import next_interrupted_caption, recovered_reply
+    meta, final, output, caption = evidence()
+    meta.update(case_id="38", wake_event=final, question_event_index=0)
+    following = dict(turn=2, case_id="38", inherited_session=True, question_playback_started=True)
+    late = dict(caption, text="后轮回查", record_seq=7, revision=3, complete=True, interrupted=True)
+    rows = [final, output, caption]
+    assert next_interrupted_caption(meta, rows, following, [late]) == "后轮回查"
+    assert not recovered_reply(meta, rows, following, [late])[0]
+    for bad in (dict(gap=True), dict(utterance=3), dict(record_seq=1), dict(turn="other"),
+                dict(complete=False), dict(request_id="other"), dict(suppressed=True)):
+        assert not next_interrupted_caption(meta, rows, following, [dict(late, **bad)])
+    assert not next_interrupted_caption(meta, rows, dict(following, context_reset_at=2), [late])

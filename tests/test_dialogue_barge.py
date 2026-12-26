@@ -312,3 +312,27 @@ def test_barge_summary_uses_separate_denominators_and_never_counts_skipped_as_su
     assert stats["latency"]["onset_delay_ms"]["count"] == 3
     assert stats["latency"]["acoustic_stop_ms"]["mean"] is None
     assert barge.metrics([])["coverage"] is None and barge.metrics(rows[3:])["recognized_rate"] is None
+
+
+@pytest.mark.parametrize("transition", [state(6360, 52, playback="IDLE"), state(6424, 55, epoch="8")])
+def test_teardown_keeps_pair_separate_from_success(transition):
+    row = result(PLAY, STOP, ACK, transition)
+    assert row["outcome"] == "uncertain" and row["stop_pair_verified"]
+    assert (row["request_ms"], row["stop_ms"], row["flush_ms"]) == (220, 232, 12)
+    assert row["player_trace"][-1]["relative_ms"] in (160, 224)
+    summary = barge.metrics([row])
+    assert summary["paired_latency"]["stop_ms"]["mean"] == 232
+    assert summary["decided"] == 0 and summary["latency"]["stop_ms"]["count"] == 0
+    assert "acoustic_stop_ms" not in row
+
+
+@pytest.mark.parametrize("bad", [
+    [dict(ACK, logcat_pid=7)], [dict(ACK, confirmed=False)], [dict(ACK, request_id="other")],
+    [dict(ACK, time=event("",10001)["time"])], [ACK, ACK], [dict(ACK, record_seq=STOP["record_seq"])],
+    [event("INTERRUPT_REQUESTED", 6426, interrupt_sequence=9), ACK],
+])
+def test_never_reports_invalid_pair_during_teardown(bad):
+    row = result(PLAY, state(6380, 52, playback="IDLE"), STOP, *bad)
+    assert row["outcome"] == "uncertain" and not row.get("stop_pair_verified")
+    assert "stop_ms" not in row and "flush_ms" not in row
+    assert barge.metrics([row])["paired_latency"]["stop_ms"]["count"] == 0

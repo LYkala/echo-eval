@@ -288,3 +288,17 @@ test("barge timing uses successful overlap and excludes missing measurements", (
   assert.equal(detail.onset.mean,3300);
   assert.equal(detail.acoustic.mean,null);
 });
+
+test("verified teardown pairs are visible without changing successful latency", () => {
+  const paired = { overlap: true, stop_pair_verified: true, request_ms: 200, stop_ms: 215, flush_ms: 15 };
+  const result = bargeBreakdown([
+    { ...paired, outcome: "uncertain" },
+    { ...paired, outcome: "passed", stop_ms: 225, flush_ms: 25 },
+    { ...paired, outcome: "no_overlap", overlap: false },
+    { outcome: "uncertain", overlap: true, stop_ms: 950 },
+  ]);
+  assert.equal(result.stop.mean, 225);
+  assert.equal(result.paired.stop.count, 2);
+  assert.equal(result.paired.stop.mean, 220);
+  assert.equal(result.paired.flush.mean, 20);
+});

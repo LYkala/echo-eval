@@ -1492,7 +1492,7 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                     # Exclude session teardown and all later case traffic from the stop window.
                     result["barge_observed_until_ms"] = int(shell_bytes(adb, "date +%s%3N", timeout=2).strip())
                 window = [e for e in stream.items[question_start:question_end] if utterance_key(e) not in excluded]
-                if not barge and any(e["event"] == "ASR_FINAL" and compact(e) for e in window):
+                if not joining and reason != "barge_anchor" and any(e["event"] == "ASR_FINAL" and compact(e) for e in window):
                     recovered_asr = recover_final_payloads(adb, window, wake, question_ms, stream.items[question_end:])
                     if recovered_asr:
                         window = merge_final_payloads(window, recovered_asr)
@@ -1624,7 +1624,9 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
             diagnostic = dialogue_diagnostics.observe(result, scoring_events[scoring_index:])
             result["window_diagnostics"] = diagnostic
             if dialogue_health.enabled(args):
-                signal = dialogue_health.signal(result, events, barge=bool(barge))
+                # A scheduled cut without an anchor falls back to an ordinary
+                # question. Only the actual overlap window needs protection.
+                signal = dialogue_health.signal(result, events, barge=bool(joining))
                 if signal:
                     result["health_signal"] = signal
             if diagnostic["asr_log"] == dialogue_diagnostics.PARTIAL and not result.get("asr_text"):
@@ -2716,7 +2718,7 @@ def _capture_multi(args, case, index, directory, seen, monitor, before_wake, on_
             if on_checkpoint is not None:
                 on_checkpoint(index, checkpoint)
             result.setdefault("stage_timings_ms", {})["checkpoint"] = _elapsed_ms(checkpoint_start)
-            if dialogue_health.enabled(args) and not barge and dialogue_health.stalled_pair(rounds):
+            if dialogue_health.enabled(args) and dialogue_health.stalled_pair(rounds):
                 previous_failure = "连续两轮有识别无回复，保留未播追问"
                 try:
                     end = monitor.mark()

@@ -12,12 +12,14 @@ export type BargeAttempt = {
   case_id: string;
   actual_delay_ms?: number;
   onset_delay_ms?: number;
+  onset_candidate_ms?: number;
   clock_error_ms?: number;
   overlap?: boolean;
   acoustic_stop_ms?: number;
   acoustic_note?: string;
   request_ms?: number;
   stop_ms?: number;
+  stop_pair_verified?: boolean;
   flush_ms?: number;
   recognized?: boolean;
   asr_match?: boolean;
@@ -30,6 +32,10 @@ export function readBarge(value: unknown): BargeAttempt | undefined {
   if (typeof a.reason !== "string" || !Object.hasOwn(verdicts, a.outcome)) return;
   if (a.acoustic_note != null && typeof a.acoustic_note !== "string") return;
   if (a.overlap != null && typeof a.overlap !== "boolean") return;
+  if (a.stop_pair_verified != null && typeof a.stop_pair_verified !== "boolean") return;
+  if (a.stop_pair_verified && (!a.overlap ||
+      ![a.request_ms, a.stop_ms, a.flush_ms].every(n => typeof n === "number" && Number.isFinite(n) && n >= 0)
+      || a.stop_ms !== a.request_ms! + a.flush_ms!)) return;
   return a;
 }
 

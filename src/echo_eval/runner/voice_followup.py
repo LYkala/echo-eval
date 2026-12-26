@@ -45,7 +45,7 @@ class DialogueMonitor(WakeMonitor):
                 return dict(event="presentation", device_pid=int(header[2]), log_time=header[1],
                             state=match[1], phase=match[2])
         event = state_event(line) or timing_event(line)
-        if header and event and event.get("event") == "INTERRUPT_REQUESTED":
+        if header and event and event.get("event") in ("INTERRUPT_REQUESTED", "INTERRUPT_STOPPED"):
             # Keep this evidence out of the generic wake/readiness state machine.
             event["logcat_pid"] = int(header[2])
         return event

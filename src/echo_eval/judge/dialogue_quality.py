@@ -29,7 +29,7 @@ from echo_eval.judge import dialogue_session_mos as session_mos
 from echo_eval.judge.dialogue_reply_tail import mos_input
 from echo_eval.judge import dialogue_qa, dialogue_stop, dialogue_mos_result as speech_mos
 from echo_eval.judge.dialogue_table import open_report, write_table, character_counts
-from echo_eval.judge.dialogue_evidence import late_captions, drained_caption, interrupted_caption, recovered_reply
+from echo_eval.judge.dialogue_evidence import late_captions, drained_caption, interrupted_caption, next_interrupted_caption, recovered_reply
 from echo_eval.judge.dialogue_wer import late_asr_note
 from echo_eval.judge.dialogue_evidence import asr_score, caption_index, final_reply, read_json, scored_clip, turn_directories
 from echo_eval.judge.model_config import DEFAULT_MODEL_PATH, ModelConfigError, load_vl_eval_config
@@ -305,6 +305,10 @@ def publish(out, records, planned, state):
     if records and all("qa" in r for r in records):
         dialogue_qa.aggregate(summary, records, character_counts, _latency_percentile)
         eligible = [r for r in records if r["played"]]
+    candidates = [r["timing"]["waveform_review"] for r in eligible if r["timing"].get("waveform_review")]
+    if candidates:
+        summary["waveform_candidates"] = {key: sum(v.get(key) is not None for v in candidates)
+                                           for key in ("asr_first_ms", "asr_tail_ms", "tail_to_output_ms", "first_audio_ms")}
     for name in ("asr","mos","text"):
         source = records if name == "asr" else eligible
         summary[name+"_status"] = dict(Counter(r[name]["status"] for r in source))
@@ -500,11 +504,12 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                         dialogue_qa.annotate(r,meta,events)
                     # Read-only case review after the playback and QA verdicts are final.
                     original_reply = reply
-                    r["interrupted_caption"] = interrupted_caption(meta,all_captions)
+                    following = metas[i+1] if i+1 < len(metas) else None
+                    later = captions[i+1] if following else ()
+                    delayed = next_interrupted_caption(meta, extended, following, later)
+                    r["interrupted_caption"] = delayed or interrupted_caption(meta, extended)
                     pending_end = r.get("qa", {}).get("reason") == "播完未确认"
                     if not reply and (dialogue_qa.successful(r) or pending_end):
-                        following = metas[i+1] if i+1 < len(metas) else None
-                        later = captions[i+1] if following else ()
                         try:
                             candidate, detail = recovered_reply(meta, extended, following, later,
                                                                 directory=d, delayed_only=pending_end)
@@ -517,11 +522,13 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             r["interrupted_caption"] = candidate
                     if reply and (inferred_snapshot or not original_reply):
                         r["reply_anomaly"] = "未取得正常回复终稿，已使用推定字幕"
+                    elif not reply and r["interrupted_caption"]:
+                        basis = f"第 {following['turn']} 轮回查到同一回复，" if delayed else ""
+                        r["reply_anomaly"] = basis + "字幕带打断标记，不能证明播完，仅供复核"
                     elif not reply and dialogue_qa.successful(r):
                         r["reply_anomaly"] = "缺少可核实的完整字幕，跳过文本评分"
                     elif not reply and pending_end:
-                        r["reply_anomaly"] = ("字幕带打断标记，播完未确认，仅供复核" if r["interrupted_caption"]
-                                              else "播完未确认，未取得可评分的完整字幕")
+                        r["reply_anomaly"] = "播完未确认，未取得可评分的完整字幕"
                     caption_hash = hashlib.sha256(audio_caption.encode()).hexdigest() if audio_caption else None
                     owner = meta.get("attribution") or {}
                     linked = (r["played"] and not meta.get("planned_interruption")

@@ -435,7 +435,8 @@ def test_consecutive_silent_sessions_restart_only_after_three_and_resume(tmp_pat
     assert (("14",4), True) in sim.wakes and not sim.results[0]["passed"]
 
 
-def test_stall_restarts_session_before_next_followup(tmp_path, monkeypatch):
+@pytest.mark.parametrize("plan", [None, SECOND_TURN])
+def test_stall_restarts_session_before_next_followup(tmp_path, monkeypatch, plan):
     sim = Simulation(tmp_path, monkeypatch, [("450", 3), ("525", 1)])
     enable_recovery(sim, monkeypatch)
     close = Mock(return_value=dict(ok=True, status="CLOSED"))
@@ -448,7 +449,9 @@ def test_stall_restarts_session_before_next_followup(tmp_path, monkeypatch):
         return r
 
     monkeypatch.setattr(voice, "capture_case", capture)
-    sim.run()
+    sim.run(barge=plan)
+    if plan:
+        assert sim.summary["barge"]["skipped"] == 1
     close.assert_called_once()
     assert (("450", 3), True) in sim.wakes
     assert sim.played == [("450", 1), ("450", 2), ("450", 3), ("525", 1)]

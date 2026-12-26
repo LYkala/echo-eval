@@ -227,9 +227,14 @@ def scored_clip(directory, meta, timing):
             return reply_clip(directory,meta)
         except ValueError:
             end = timing.get("linked_clip_end_ms")
-            if start is None or end is None:
-                raise
             basis = "推定·同轮首播与录音静音切分"
+            if start is None or end is None:
+                checked = timing.get("waveform_review") or {}
+                start, end = checked.get("acoustic_onset_ms"), checked.get("linked_clip_end_ms")
+                if (start is None or end is None or not meta.get("playback_end_confirmed")
+                        or meta.get("reply_interrupted") or meta.get("planned_interruption")):
+                    raise
+                basis = "推定·波形复核与录音静音切分"
     else:
         end = timing.get("acoustic_end_ms") if meta.get("independent_reply") else None
     if start is None or end is None or end<=start:
@@ -341,6 +346,40 @@ def interrupted_caption(meta, captions):
     parts = [e for e in captions if e.get("complete") and e.get("interrupted") and not e.get("suppressed")
              and e.get("turn") and caption_key(e)[:4] == key and device_hash(e["turn"]) == output["response_hash"]]
     return (joined_parts(parts) or "") if parts else ""
+
+
+def next_interrupted_caption(meta, events, following, later):
+    """Match a later terminal caption to a bot already seen here, for display only."""
+    from echo_eval.judge.dialogue_links import device_hash
+    if (not following or not meta.get("case_id") or following.get("case_id") != meta["case_id"]
+            or type(meta.get("turn")) is not int or following.get("turn") != meta["turn"]+1
+            or not following.get("inherited_session") or following.get("context_reset_at")
+            or not following.get("question_playback_started")):
+        return ""
+    owner = meta.get("attribution") or {}
+    links = owner.get("outputs") or []
+    if (len(links) != 1 or not links[0].get("response_hash") or owner.get("status") == "uncertain"
+            or owner.get("reply_reassigned") or owner.get("reply_source_turns")):
+        return ""
+    link = links[0]
+    if type(link.get("record_seq")) is not int or link.get("source_turn") != meta.get("turn"):
+        return ""
+    wake = meta.get("wake_event") or {}
+    keys = {caption_key(e) for e in events if e.get("event") == "TTS_TEXT"
+            and isinstance(e.get("turn"), str) and e["turn"]
+            and e.get("session_id") == link.get("session_id")
+            and all(e.get(k) == wake.get(k) for k in ("run","request_id","generation"))
+            and device_hash(e["turn"]) == link["response_hash"]}
+    if len(keys) != 1 or None in next(iter(keys)):
+        return ""
+    rows = [e for e in later if e.get("event") == "TTS_TEXT" and caption_key(e) in keys
+            and e.get("complete") and e.get("interrupted")]
+    if (not rows or any(e.get("gap") or e.get("suppressed")
+                        or e.get("request_turn") not in (None, "", link.get("asr_turn"))
+                        or type(e.get("record_seq")) is not int
+                        or e["record_seq"] <= link["record_seq"] for e in rows)):
+        return ""
+    return (joined_parts(rows) or "").strip()
 
 
 def _caption_revision(rows):
