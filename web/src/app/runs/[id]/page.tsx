@@ -174,12 +174,13 @@ export default async function RunDetailPage({ params, searchParams }: {
   const progressById = new Map(progressCases.map((c) => [c.case_id, c]));
   const scheduled = job.status === "scheduled";
   const running = scheduled || ["queued", "running"].includes(job.status);
+  const waitingForStop = job.recoveryState === "forced_stop_pending";
   const reviewingAsr = job.results.some(row => row.asrReview?.pending);
   const asrFallback = job.results.filter(row => row.asrReview?.fallback).length;
   const pidTimeout = job.taskType === "dialogue-voice" && job.progress?.phase === "pid_timeout";
   const audioBlocked = job.taskType === "dialogue-voice" && job.progress?.phase === "audio_enhancements_enabled";
   // Finished or cancelled (not demo): allow per-case rerun regardless of pass/fail.
-  const canRerunJob = !job.demo && !running;
+  const canRerunJob = !job.demo && !running && !waitingForStop;
 
   // Union progress + results so a single-case rerun (progress subset) does not
   // hide sibling history. Prefer results order when it already has siblings.
@@ -321,19 +322,22 @@ export default async function RunDetailPage({ params, searchParams }: {
             总并发 {job.background.lanes.length + 1} · 1 台 S50 + {job.background.lanes.length} 路背景流 · 查看线程日志 →
           </Link>}
         </div>
-        {running && !job.demo ? (
+        {(running || waitingForStop) && !job.demo ? (
           <RunTaskControls
             scheduled={scheduled}
-            job={{ id: job.id, sequence: job.sequence, pauseState: job.pauseState, pauseSupported: job.pauseSupported, recoveryState: job.recoveryState }}
+            job={{ id: job.id, sequence: job.sequence, pauseState: job.pauseState, pauseSupported: job.pauseSupported,
+              recoveryState: job.recoveryState, remote: job.remote && { attempt: job.remote.attempt } }}
             phase={job.progress?.phase}
           />
         ) : null}
-        {canRerunJob ? (
+        {!job.demo && !running ? (
           <div className="flex min-w-0 flex-wrap items-start gap-2">
-            <RunRerunControls jobId={job.id} mode="failed" disabled={!resultCounts.get("failed")} />
-            <RunRerunControls jobId={job.id} mode="error" disabled={!resultCounts.get("error")} />
-            <RunRerunControls jobId={job.id} mode="pending" />
-            <RunRerunControls jobId={job.id} />
+            {canRerunJob && <>
+              <RunRerunControls jobId={job.id} mode="failed" disabled={!resultCounts.get("failed")} />
+              <RunRerunControls jobId={job.id} mode="error" disabled={!resultCounts.get("error")} />
+              <RunRerunControls jobId={job.id} mode="pending" />
+              <RunRerunControls jobId={job.id} />
+            </>}
             {(job.taskType === "dialogue-voice" || !job.params?.use_text_interface) && <RunExportButton jobId={job.id} audio />}
             {job.taskType !== "dialogue-voice" && <RunExportButton jobId={job.id} />}
           </div>

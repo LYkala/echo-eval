@@ -89,6 +89,7 @@ export function deleteJobHistory(id: string): { deleted: true; warning?: string 
   const job = readJson<StoredJob>(path.join(directory, "job.json"));
   if (!job || job.id !== id || job.kind === "precondition_calibrate") throw new JobHistoryError("任务不存在", 404);
   if (job.demo) throw new JobHistoryError("演示任务不能删除", 409);
+  if (job.remote?.forceStopPending) throw new JobHistoryError("请先确认现场已停止，再删除任务", 409);
   if (!finished.has(job.status)) throw new JobHistoryError("请在任务结束或停止后删除", 409);
 
   const outputs = collectOutputs(artifacts, directory, job);

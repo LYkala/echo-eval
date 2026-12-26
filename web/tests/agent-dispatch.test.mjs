@@ -33,6 +33,7 @@ const dialogueDatasets = await import("../src/app/api/datasets/dialogue/route.ts
 const runControl = await import("../src/app/api/runs/[id]/route.ts");
 const { nextBeijingStart } = await import("../src/lib/run-schedule.ts");
 const reruns = await import("../src/app/api/runs/[id]/rerun/route.ts");
+const history = await import("../src/app/api/runs/[id]/history/route.ts");
 const { datasetsRoot, webDataRoot } = await import("../src/lib/paths.ts");
 const { queueAgentEnvCheck } = await import("../src/lib/agent-env-check.ts");
 const { createCloudAgent } = await import("../src/lib/cloud-agent-config.ts");
@@ -371,6 +372,83 @@ test("Agents run dialogue and sec-control together, but claim and control only t
   await queue("job_next", "s50-a", "sec-control");
   assert.equal((await a("claim")).job.id, "job_next");
   assert.equal((await b("signal")).jobId, second.id);
+});
+
+function resolveStop(job, action, attempt = job.attempt) {
+  return runControl.PATCH(new Request(url + "/" + job.id, {
+    method: "PATCH", body: JSON.stringify({ action, attempt }),
+  }), { params: Promise.resolve({ id: job.id }) });
+}
+
+test("a timed-out stop can end the cloud run while its Agent finishes and protects the device", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-23T10:00:00Z") });
+  const { a, b } = await devices(t);
+  await dataset("sec-control");
+  await queue("job_stop", "s50-a", "sec-control");
+  await queue("job_other", "s50-b", "sec-control");
+  const { job } = await a("claim", { resumableRun: true });
+  const claim = { id: job.id, claimId: job.claimId, attempt: job.attempt };
+
+  const stop = cancelJob(job.id);
+  assert.equal(stop.recoveryState, "stop_pending");
+  assert.equal((await resolveStop(job, "force-stop")).status, 409);
+  t.mock.timers.tick(60_000);
+  assert.equal(cancelJob(job.id).remote.stopRequestedAt, stop.remote.stopRequestedAt);
+  assert.equal(readJob(job.id).recoveryState, "stop_timeout");
+  assert.equal((await resolveStop(job, "force-stop", job.attempt + 1)).status, 409);
+
+  await a("socket-disconnect");
+  const response = await resolveStop(job, "force-stop");
+  assert.equal(response.status, 200);
+  const forced = await response.json();
+  assert.equal(forced.status, "cancelled");
+  assert.equal(forced.recoveryState, "forced_stop_pending");
+  assert.equal(completedMetricKey(forced, "case-success"), undefined);
+  assert.equal((await b("claim")).job.id, "job_other");
+
+  await a("socket-connect");
+  await a("heartbeat");
+  assert.match((await active("s50-a")).reason, /强制停止/);
+  assert.equal((await start("s50-a")).status, 409);
+  assert.equal((await rerun(job.id)).status, 409);
+  assert.equal((await history.DELETE(new Request(url + "/" + job.id + "/history", { method: "DELETE" }),
+    { params: Promise.resolve({ id: job.id }) })).status, 409);
+  assert.equal((await a("signal")).command, "stop");
+  assert.equal((await a("claim")).blocked, job.id);
+  assert.equal((await a("recover")).job.claimId, job.claimId);
+  assert.equal((await a("confirm-run", claim)).command, "stop");
+  const result = { case_id: "one", name: "已完成", passed: true };
+  assert.equal((await a("progress", { ...claim, results: [result] })).command, "stop");
+  assert.equal(readJob(job.id).results[0].case_id, result.case_id);
+
+  await a("finish", { ...claim, exitCode: 0 });
+  const ended = readJob(job.id);
+  assert.equal(ended.status, "cancelled");
+  assert.equal(ended.finishedAt, forced.finishedAt);
+  assert.equal(ended.recoveryState, undefined);
+  assert.ok(completedMetricKey(ended, "case-success"));
+  assert.equal((await a("recover")).job, null);
+  assert.equal((await start("s50-a")).status, 200);
+  await a("finish", { ...claim, exitCode: 0 }); // A retried receipt is harmless.
+});
+
+test("an operator can release a forced stop from an older run after checking the device", async t => {
+  const { a, b } = await devices(t);
+  await queue("job_oldstop", "s50-a", "sec-control");
+  const { job } = await a("claim");
+  const stop = cancelJob(job.id);
+  delete stop.remote.stopRequestedAt;
+  writeJob(stop);
+  assert.equal(readJob(job.id).recoveryState, "stop_timeout");
+  assert.equal((await resolveStop(job, "force-stop")).status, 200);
+  assert.equal(await b("progress", { id: job.id, claimId: job.claimId }, 409).then(r => r.code), "claim_lost");
+
+  const released = await resolveStop(job, "confirm-stopped");
+  assert.equal(released.status, 200);
+  assert.equal((await released.json()).recoveryState, undefined);
+  assert.equal((await a("recover")).job, null);
+  await queue("job_new", "s50-a", "sec-control");
+  assert.equal((await a("claim")).job.id, "job_new");
 });
 
 test("a legacy untargeted job goes to exactly one Agent without blocking the other", async t => {

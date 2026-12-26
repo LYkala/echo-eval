@@ -8,4 +8,6 @@ export type RemoteRun = {
   claimId?: string;
   resumableRun?: boolean;
   command?: "pause" | "stop";
+  stopRequestedAt?: number;
+  forceStopPending?: true;
 };

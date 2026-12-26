@@ -78,13 +78,14 @@ function envCheckReport(body: { items?: unknown; error?: unknown }): { items: En
   return { items, error };
 }
 
-function getClaim(req: Request, id: string, claim: string, { includeMetrics = true } = {}): JobMeta | null {
+function getClaim(req: Request, id: string, claim: string, { includeMetrics = true, allowStopping = false } = {}): JobMeta | null {
   if (typeof id !== "string" || !safeJob.test(id) || typeof claim !== "string" || !claim) return null;
   const agentId = agentFor(req);
   const connectionId = req.headers.get("x-echo-agent-connection");
   if (!agentId || !connectionId || getAgentState(agentId)?.connectionId !== connectionId) return null;
   const job = readJob(id, { includeAgentTasks: true, includeMetrics });
-  return job?.status === "running" && job.remote?.agentId === agentId && job.remote?.claimId === claim ? job : null;
+  if (job?.remote?.agentId !== agentId || job.remote.claimId !== claim) return null;
+  return job.status === "running" || (allowStopping && job.remote.forceStopPending) ? job : null;
 }
 
 function claimError(req: Request, agentId: string) {
@@ -205,7 +206,7 @@ export async function POST(req: Request) {
         state.assistantUpdateSupported && state.deviceOk ? update.id : undefined,
     });
     const jobs = listActiveRemoteJobs(agentId);
-    const active = jobs.find((job) => job.status === "running");
+    const active = jobs.find((job) => job.status === "running" || job.remote?.forceStopPending);
     const ownJob = active?.remote?.agentId === agentId ? active : undefined;
     const check = state.envCheckSupported ? pendingAgentEnvCheck(agentId, connectionId) : null;
     return json({
@@ -277,7 +278,7 @@ export async function POST(req: Request) {
     if (body.action === "heartbeat") return json({ ok: true });
     if (liveBusy(agentId) || pendingUpdate(agentId) || pendingAgentEnvCheck(agentId, connectionId)) return json({ job: null });
     const jobs = listActiveRemoteJobs(agentId);
-    const active = jobs.find((job) => job.status === "running");
+    const active = jobs.find((job) => job.status === "running" || job.remote?.forceStopPending);
     if (active) return json({ job: null, blocked: active.id });
     if (body.deviceOk !== true) return json({ job: null });
     const job = jobs.filter((entry) => queuedForAgent(entry, agentId, capabilities) && (entry.taskType !== "dialogue-voice" || body.voiceBatch === true))
@@ -315,8 +316,9 @@ export async function POST(req: Request) {
   }
 
   if (body.action === "recover") {
+    if (getAgentState(agentId)?.connectionId !== connectionId) return staleConnection();
     const active = listActiveRemoteJobs(agentId)
-      .find((entry) => entry.status === "running" && entry.remote?.agentId === agentId);
+      .find((entry) => (entry.status === "running" || entry.remote?.forceStopPending) && entry.remote?.agentId === agentId);
     if (!active?.remote?.claimId) return json({ job: null });
     return json({ job: {
       id: active.id, claimId: active.remote.claimId, attempt: active.remote.attempt,
@@ -341,7 +343,7 @@ export async function POST(req: Request) {
     if (body.action === "background-begin") return json(grantBackgroundBatch(job, body.pollOnly === true));
     return reportBackgroundBatch(job, body.round, body.outcomes) ? json({ok:true}) : json({error:"背景批次结果无效"}, 400);
   }
-  const job = getClaim(req, body.id, body.claimId);
+  const job = getClaim(req, body.id, body.claimId, { allowStopping: body.action === "progress" || body.action === "finish" });
   if (!job) {
     if (body.action === "finish" && typeof body.id === "string" && safeJob.test(body.id)) {
       const ended = readJob(body.id, { includeAgentTasks: true });
@@ -378,7 +380,9 @@ export async function POST(req: Request) {
     const previousDone = job.progress?.done ?? 0;
     const previousResultCount = job.results.length;
     const previousErrors = job.errors ?? 0;
-    if (Array.isArray(body.progress?.cases) && body.progress.cases.length <= 20_000) syncProgress(job, body.progress);
+    if (!job.remote?.forceStopPending && Array.isArray(body.progress?.cases) && body.progress.cases.length <= 20_000) {
+      syncProgress(job, body.progress);
+    }
     if (Array.isArray(body.results)) mergeResults(job, body.results);
     writeJob(job);
     const phase = job.progress?.phase;
@@ -403,6 +407,7 @@ export async function POST(req: Request) {
     return json({ command: job.remote?.command ?? null });
   }
   if (body.action === "finish") {
+    const forced = Boolean(job.remote?.forceStopPending);
     if (job.taskType !== "agent-task") {
       if (Array.isArray(body.progress?.cases) && body.progress.cases.length <= 20_000) syncProgress(job, body.progress);
       if (Array.isArray(body.results)) mergeResults(job, body.results);
@@ -430,8 +435,9 @@ export async function POST(req: Request) {
       if (job.progress) fs.writeFileSync(path.join(jobDir(job.id), "progress.json"), JSON.stringify(job.progress));
     }
     job.pauseState = undefined;
-    job.note = undefined;
-    job.finishedAt = beijingIsoTimestamp();
+    if (job.remote) delete job.remote.forceStopPending;
+    job.note = forced ? "已强制停止，现场 Agent 已确认退出" : undefined;
+    if (!forced) job.finishedAt = beijingIsoTimestamp();
     writeFinishedJob(job);
     const context = {
       at: job.finishedAt, jobId: job.id, agentId, attempt: job.remote?.attempt, status: job.status,
@@ -482,7 +488,9 @@ export async function GET(req: Request) {
     });
   }
   const name = q.get("name");
-  const job = getClaim(req, q.get("job") || "", q.get("claim") || "", { includeMetrics: !(kind === "tts" && name) });
+  const job = getClaim(req, q.get("job") || "", q.get("claim") || "", {
+    includeMetrics: !(kind === "tts" && name), allowStopping: true,
+  });
   if (!job) return claimError(req, agentId);
   if (job.taskType === "agent-task" && (kind !== "wake" || job.agentTask?.options?.useTextInterface !== false)) {
     return json({ error: "任务式评测没有该资源" }, 404);
@@ -512,7 +520,7 @@ export async function PUT(req: Request) {
   if (!agentId) return json({ error: "Agent 认证失败" }, 401);
   const q = new URL(req.url).searchParams;
   const id = q.get("job") || "", claim = q.get("claim") || "";
-  const job = getClaim(req, id, claim);
+  const job = getClaim(req, id, claim, { allowStopping: true });
   if (!job) return claimError(req, agentId);
   const caseId = q.get("case") || "", name = q.get("name") || "";
   const sha = req.headers.get("x-content-sha256") || "";
@@ -550,7 +558,7 @@ export async function PUT(req: Request) {
     }), fs.createWriteStream(tmp));
     if (agentTask && !signature.equals(pngSignature)) return json({ error: "截图不是 PNG 文件" }, 400);
     if (hash.digest("hex") !== sha) return json({ error: "上传校验失败" }, 409);
-    if (!getClaim(req, id, claim)) return claimError(req, agentId);
+    if (!getClaim(req, id, claim, { allowStopping: true })) return claimError(req, agentId);
     fs.renameSync(tmp, target);
     return json({ ok: true });
   } catch {

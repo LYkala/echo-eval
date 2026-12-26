@@ -40,7 +40,7 @@ export { aggregateJobMetrics } from "./metrics-aggregate";
 
 export type JobStatus = "scheduled" | "queued" | "running" | "passed" | "failed" | "error" | "cancelled";
 export type JobPauseState = "pausing" | "paused" | "resuming";
-export type JobRecoveryState = "waiting_agent" | "stop_pending";
+export type JobRecoveryState = "waiting_agent" | "stop_pending" | "stop_timeout" | "forced_stop_pending";
 export type JobRerunMode = "case" | "non_success" | "pending" | "failed" | "error";
 
 /** Parallel metrics (ASR / latency / MOS) brief for list views. */
@@ -165,6 +165,7 @@ export type JobMeta = {
 
 const live = new Map<string, ChildProcess>();
 const runConfirmationTimeoutMs = 15_000;
+const stopConfirmationTimeoutMs = 60_000;
 // Each Agent confirms its own claim. Reconnecting must still require a fresh
 // confirmation on the new socket, even while other Agents are reporting.
 type RunConfirmation = { claimId: string; connectionId: string; at: number };
@@ -244,7 +245,7 @@ export function markProgressInterrupted(
 function reconcileStaleRunningJob(job: JobMeta): void {
   if (job.remote) {
     if (job.status !== "running" || !job.remote.agentId || !job.remote.claimId) return;
-    if (job.remote.resumableRun) return;
+    if (job.remote.resumableRun || (job.remote.command === "stop" && job.taskType !== "agent-task")) return;
     const since = agentOfflineSince(job.remote.agentId, job.startedAt || job.createdAt);
     if (since === null || Date.now() - since < 60_000) return;
     job.status = "cancelled";
@@ -800,8 +801,10 @@ export function confirmResumableRun(
 ): { command: NonNullable<RemoteRun["command"]> | null } | null {
   const job = readStoredRunJob(id);
   const remote = job?.remote;
-  if (job?.status !== "running" || !remote?.resumableRun || remote.agentId !== agentId ||
+  if (!job || !remote?.resumableRun || remote.agentId !== agentId ||
       remote.claimId !== claimId || remote.attempt !== attempt) return null;
+  if (remote.forceStopPending) return { command: "stop" };
+  if (job.status !== "running") return null;
 
   runConfirmations.set(agentId, { claimId, connectionId, at: Date.now() });
   if (job.background?.engine === "s50-batch") job.progress = readProgress(id) ?? job.progress;
@@ -811,8 +814,12 @@ export function confirmResumableRun(
 
 function getRunRecoveryState(job: JobMeta): JobRecoveryState | undefined {
   const remote = job.remote;
-  if (job.status !== "running" || !remote?.resumableRun || !remote.claimId || !remote.agentId) return;
-  if (remote.command === "stop") return "stop_pending";
+  if (remote?.forceStopPending) return "forced_stop_pending";
+  if (job.status !== "running" || !remote?.claimId || !remote.agentId) return;
+  if (remote.command === "stop") {
+    return Date.now() - (remote.stopRequestedAt ?? 0) >= stopConfirmationTimeoutMs ? "stop_timeout" : "stop_pending";
+  }
+  if (!remote.resumableRun) return;
   const confirmation = runConfirmations.get(remote.agentId);
   if (confirmation?.claimId !== remote.claimId || Date.now() - confirmation.at >= runConfirmationTimeoutMs ||
       getAgentState(remote.agentId)?.connectionId !== confirmation.connectionId) return "waiting_agent";
@@ -967,6 +974,11 @@ export function jobTargetsAgent(job: JobMeta, agentId: string): boolean {
 function* activeRunJobs(agentId?: string, forDispatch = false): Generator<JobMeta> {
   for (const job of storedRunJobs()) {
     if (job.sequence?.waiting) continue;
+    // A cloud cancellation alone does not prove that the device is idle.
+    if (agentId && job.remote?.forceStopPending && jobTargetsAgent(job, agentId)) {
+      yield job;
+      continue;
+    }
     // An appointment never reserves the device. Only the nominated Agent's
     // signal/claim can see it, and only during its start window.
     if (job.status === "scheduled") {
@@ -992,7 +1004,7 @@ export function listActiveRemoteJobs(agentId: string): JobMeta[] {
 
 export function agentHasActiveJob(agentId: string, includeQueued = false): boolean {
   for (const job of activeRunJobs(agentId)) {
-    if (includeQueued || job.status === "running") return true;
+    if (includeQueued || job.status === "running" || job.remote?.forceStopPending) return true;
   }
   return false;
 }
@@ -1009,7 +1021,10 @@ export class DeviceBusyError extends Error {}
 // Keep the check and the first queued write synchronous in the single cloud
 // process. This also covers two tabs submitting before the first Agent claim.
 function assertDeviceAvailable(agentId: string): void {
-  if (agentHasActiveJob(agentId, true)) {
+  for (const job of activeRunJobs(agentId)) {
+    if (job.remote?.forceStopPending) {
+      throw new DeviceBusyError(`设备 ${agentId} 仍待确认现场已停止，请到任务详情确认或选择其他设备。`);
+    }
     throw new DeviceBusyError(`设备 ${agentId} 已有排队或运行中的任务，请等待任务结束或选择其他设备。`);
   }
   const reason = otherDeviceActivity(agentId);
@@ -1127,8 +1142,8 @@ function findActiveRunJob(agentId?: string): JobMeta | null {
   let queued: JobMeta | null = null;
   for (const job of activeRunJobs(agentId)) {
     if (!agentId && job.taskType === "agent-task") continue;
-    if (job.status === "running") return job;
-    queued ??= job;
+    if (job.status === "running" || job.remote?.forceStopPending) return job;
+    if (job.status === "queued") queued ??= job;
   }
   return queued;
 }
@@ -1142,6 +1157,9 @@ export function readActiveRunJob(id?: string, agentId?: string): {job: JobMeta |
   if (job?.sequence?.waiting) job = null;
   if (agentId && id && (!job || !jobTargetsAgent(job, agentId) || !["running", "queued"].includes(job.status))) {
     job = findActiveRunJob(agentId);
+  }
+  if (job?.remote?.forceStopPending) {
+    return { job: null, busy: true, reason: "上一任务已强制停止，等待现场 Agent 确认退出。可在任务详情确认现场已停止。" };
   }
   if (job && job.status !== "queued" && job.status !== "running") job = null;
   if (job?.taskType === "agent-task") {
@@ -1636,6 +1654,7 @@ export function rerunJobOverwrite(
   const job = readJob(jobId);
   if (!job) throw new Error("任务不存在");
   if (job.demo) throw new Error("演示任务不可重跑");
+  if (job.remote?.forceStopPending) throw new DeviceBusyError("请先确认现场已停止，再重跑任务");
   // Allow finished (passed/failed/error) and cancelled; block only in-flight.
   if (["scheduled", "queued", "running"].includes(job.status)) {
     throw new Error("预约或执行中的任务不可重跑");
@@ -2002,7 +2021,7 @@ export function purgeJobMedia(id: string): PurgeMediaResult {
   if (!job) {
     return { jobId: id, ok: false, reason: "not found", bytesFreed: 0, pathsRemoved: 0 };
   }
-  if (job.status === "scheduled" || job.status === "queued" || job.status === "running") {
+  if (job.status === "scheduled" || job.status === "queued" || job.status === "running" || job.remote?.forceStopPending) {
     return {
       jobId: id,
       ok: false,
@@ -2097,6 +2116,7 @@ export function cancelJob(id: string, options?: { includeAgentTasks?: boolean; s
       delete job.note;
     } else {
       job.remote.command = "stop";
+      if (!alreadyStopping) job.remote.stopRequestedAt = Date.now();
       job.note = "已请求停止，等待现场执行端确认";
     }
     delete job.pauseState;
@@ -2123,6 +2143,39 @@ export function cancelJob(id: string, options?: { includeAgentTasks?: boolean; s
   if (job.progress) writeProgress(id, job.progress);
   writeFinishedJob(job);
   live.delete(id);
+  return job;
+}
+
+export function resolveTimedOutStop(id: string, attempt: number, action: "force-stop" | "confirm-stopped"): JobMeta | null {
+  const job = readJob(id, { includeMetrics: false });
+  if (!job) return null;
+  const remote = job.remote;
+  if (!remote || remote.attempt !== attempt) throw new Error("任务执行次数已变化，请刷新后重试");
+  if (job.status === "cancelled") {
+    if (action === "confirm-stopped" && remote.forceStopPending) {
+      delete remote.forceStopPending;
+      delete job.recoveryState;
+      job.note = "已强制停止，操作员已确认现场进程退出";
+      writeFinishedJob(job);
+      console.info("[cloud-job] stopped device released by operator", { jobId: id, agentId: remote.agentId, attempt });
+    }
+    return job;
+  }
+  if (action !== "force-stop" || job.demo || job.recoveryState !== "stop_timeout") {
+    throw new Error("停止请求尚未超时或任务状态已变化，请刷新后重试");
+  }
+
+  remote.forceStopPending = true;
+  job.status = "cancelled";
+  job.completed = false;
+  job.finishedAt = beijingIsoTimestamp();
+  delete job.pauseState;
+  job.recoveryState = "forced_stop_pending";
+  job.note = "已强制停止，等待现场 Agent 确认退出";
+  job.progress = markProgressInterrupted(job.progress, "已强制停止");
+  if (job.progress) writeProgress(id, job.progress);
+  writeJob(job);
+  console.info("[cloud-job] force stopped", { jobId: id, agentId: remote.agentId, attempt });
   return job;
 }
 
