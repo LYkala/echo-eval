@@ -3,7 +3,7 @@ import { requireRelease } from "./s50-releases";
 import { spawn, spawnSync, type ChildProcess } from "child_process";
 import fs from "fs";
 import path from "path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
 import { pendingAgentEnvCheck } from "./agent-env-check";
 import { pendingUpdate } from "./assistant-update";
@@ -23,7 +23,8 @@ import { syncStreams } from "./concurrency";
 import { supportsBackgroundPlan, validateBackgroundPlan, type BackgroundPlan } from "./concurrency-config";
 import { getDataset, resolveDownload } from "./datasets";
 import { isEvaluationLabel, type EvaluationLabel } from "./evaluation-label";
-import { currentCaseDirectory, getJobCaseStatus, getManualCaseVerdict, hasJobCaseStarted, type ManualCaseVerdict } from "./job-case-status";
+import { currentCaseDirectory, getJobCaseStatus, getManualCaseVerdict, getManualUtteranceVerdicts, hasJobCaseStarted, storedCaseSteps,
+  type ManualCaseVerdict, type ManualUtteranceVerdicts } from "./job-case-status";
 import { ensureDir, jobsRoot, repoRoot, safeId } from "./paths";
 import { pythonChildEnv } from "./python-env";
 import {
@@ -146,6 +147,7 @@ export type JobMeta = {
   error?: string;
   results: JobCaseResult[];
   manualVerdicts?: Record<string, ManualCaseVerdict>;
+  manualUtteranceVerdicts?: Record<string, ManualUtteranceVerdicts>;
   passed?: number;
   failed?: number;
   errors?: number;
@@ -896,22 +898,46 @@ export function setJobDashboardNote(id: string, note: string): boolean {
   return true;
 }
 
-export function setJobCaseVerdict(id: string, caseId: string, verdict: ManualCaseVerdict | null): boolean {
+export function caseCaptureKey(runDir: string): string {
+  return createHash("sha256").update(runDir).digest("hex");
+}
+
+export function setJobCaseVerdict(
+  id: string, caseId: string, verdict: ManualCaseVerdict | null,
+  utterance?: { index: number; captureKey: string },
+): boolean {
   const job = readStoredRunJob(id);
   if (!job) return false;
-  if (job.demo || job.status === "scheduled" || job.status === "queued" || job.status === "running") {
+  if (job.demo || job.remote?.forceStopPending || job.status === "scheduled" || job.status === "queued" || job.status === "running") {
     throw new Error("请在实际评测任务结束后标记结果");
   }
   const progress = readProgress(job.id) || job.progress;
   if (!job.results?.some((row) => row.case_id === caseId) &&
       !progress?.cases?.some((row) => row.case_id === caseId)) return false;
 
-  if (verdict === null) {
+  if (utterance) {
+    if (job.taskType === "dialogue-voice" || job.taskType === "agent-task") {
+      throw new Error("此类任务不支持按句标记秒控结果");
+    }
+    const detail = getCaseDetail(id, caseId, { ...job, progress });
+    if (!detail || caseCaptureKey(detail.result.run_dir) !== utterance.captureKey) {
+      throw new Error("用例执行记录已变化，请刷新后重试");
+    }
+    if (!Number.isSafeInteger(utterance.index) || utterance.index < 1 ||
+        !storedCaseSteps(detail.caseJson)[utterance.index - 1]?.text?.trim()) return false;
+    const steps = { ...getManualUtteranceVerdicts(job, caseId) };
+    if (verdict === null) delete steps[utterance.index];
+    else steps[utterance.index] = verdict;
+    const allSteps = { ...job.manualUtteranceVerdicts, [caseId]: steps };
+    if (!Object.keys(steps).length) delete allSteps[caseId];
+    job.manualUtteranceVerdicts = Object.keys(allSteps).length ? allSteps : undefined;
+  } else if (verdict === null) {
     const manualVerdicts = { ...job.manualVerdicts };
     delete manualVerdicts[caseId];
     job.manualVerdicts = Object.keys(manualVerdicts).length ? manualVerdicts : undefined;
   } else {
     job.manualVerdicts = { ...job.manualVerdicts, [caseId]: verdict };
+    if (job.manualUtteranceVerdicts) delete job.manualUtteranceVerdicts[caseId];
   }
   job.progress = progress;
   writeFinishedJob(job);
@@ -1755,6 +1781,9 @@ export function rerunJobOverwrite(
   }, caseIds);
   if (job.manualVerdicts) {
     for (const id of rerunIds) delete job.manualVerdicts[id];
+  }
+  if (job.manualUtteranceVerdicts) {
+    for (const id of rerunIds) delete job.manualUtteranceVerdicts[id];
   }
   if (targetAgentId) {
     job.progress = pendingProgress;

@@ -6,9 +6,11 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-test("whole-case review updates individual utterances and cached success and latency, then restores the original", async t => {
+test("single-utterance and whole-case marks update success and latency and can restore the original", async t => {
   const hook = registerHooks({
     resolve(specifier, context, next) {
+      if (specifier === "next/server") return next("next/server.js", context);
+      if (specifier.startsWith("@/")) return next(new URL("../src/" + specifier.slice(2) + ".ts", import.meta.url).href, context);
       return next(context.parentURL?.endsWith(".ts") && /^\.\/[\w-]+$/.test(specifier)
         ? specifier + ".ts" : specifier, context);
     },
@@ -27,6 +29,7 @@ test("whole-case review updates individual utterances and cached success and lat
   Object.assign(process.env, {ECHO_EVAL_ROOT:root, ECHO_EVAL_MODE:"local"});
   const {readJob, listJobSummaries, setJobCaseVerdict} = await import("../src/lib/jobs.ts");
   const {readReviewedCaseDetail} = await import("../src/lib/job-case-review.ts");
+  const {PUT: saveVerdict} = await import("../src/app/api/runs/[id]/case-verdict/route.ts");
   const {readJobsPathSuccess} = await import("../src/lib/job-path-success.ts");
   const {readJobPathLatency} = await import("../src/lib/job-path-latency.ts");
   const {completedMetricKey, saveJobMetric, readJobMetric} = await import("../src/lib/job-metric-snapshots.ts");
@@ -82,6 +85,11 @@ test("whole-case review updates individual utterances and cached success and lat
     key: JSON.stringify(oldKey), value: { overall: { passed: 99, count: 99 }, verdicts: {} },
   });
   const auto = await snapshot();
+  const setStep = (utteranceIndex, verdict, captureKey = auto.detail.captureKey) => saveVerdict(
+    new Request("http://localhost/api/runs/"+id+"/case-verdict", {
+      method: "PUT", body: JSON.stringify({caseId, utteranceIndex, verdict, captureKey}),
+    }), {params: Promise.resolve({id})},
+  );
   assert.deepEqual(readJobMetric(auto.job, "path-success").overall, {passed:1, count:2});
   assert.deepEqual(auto.detail.utteranceVerdicts,["passed","failed","passed","failed"]);
   assert.deepEqual(auto.counts.fast,{passed:1,count:1});
@@ -90,6 +98,22 @@ test("whole-case review updates individual utterances and cached success and lat
   assert.equal(auto.metrics.control.endToEnd.slow.count,1);
   assert.equal(auto.metrics.control.endToEnd.slow.meanMs,150);
   assert.equal(auto.metrics.wssFirstOutput.count,1);
+  assert.equal((await setStep(0, "passed")).status,400);
+  assert.equal((await setStep(5, "passed")).status,404);
+  assert.equal((await setStep(2, "passed", "0".repeat(64))).status,409);
+  assert.equal((await setStep(2, "passed")).status,200);
+  const correction = await snapshot();
+  assert.deepEqual(correction.detail.utteranceVerdicts,["passed","passed","passed","failed"]);
+  assert.deepEqual(correction.detail.manualUtteranceVerdicts,{2:"passed"});
+  assert.equal(correction.detail.result.passed,false);
+  assert.equal(listJobSummaries()[0].failed,1);
+  assert.deepEqual(correction.counts.overall,{passed:3,count:4});
+  assert.equal(correction.metrics.control.endToEnd.fast.count,1);
+  assert.equal(correction.metrics.control.endToEnd.slow.count,2);
+  assert.equal(correction.metrics.wssFirstOutput.count,2);
+  assert.equal((await setStep(2, null)).status,200);
+  assert.deepEqual((await snapshot()).metrics,auto.metrics);
+
   assert.ok(setJobCaseVerdict(id,caseId,"passed"));
   const pass = await snapshot();
   assert.deepEqual(pass.detail.utteranceVerdicts,Array(4).fill("passed"));
@@ -103,8 +127,16 @@ test("whole-case review updates individual utterances and cached success and lat
   assert.equal(pass.metrics.fast.count,1);
   assert.equal(pass.metrics.wssFirstOutput.count,2);
   assert.equal(pass.metrics.wssFirstOutput.meanMs,100);
+  assert.equal((await setStep(3, "failed")).status,200);
+  const exception = await snapshot();
+  assert.deepEqual(exception.detail.utteranceVerdicts,["passed","passed","failed","passed"]);
+  assert.equal(exception.metrics.control.endToEnd.fast.count,0);
+  assert.equal((await setStep(3, null)).status,200);
+  assert.deepEqual((await snapshot()).metrics,pass.metrics);
+  assert.equal((await setStep(3, "passed")).status,200);
   assert.ok(setJobCaseVerdict(id,caseId,"failed"));
   const fail = await snapshot();
+  assert.equal(fail.detail.manualUtteranceVerdicts,undefined);
   assert.deepEqual(fail.detail.utteranceVerdicts,Array(4).fill("failed"));
   assert.ok(fail.detail.evaluation.result_parsed.every(row => row.result==="failed"));
   assert.equal(listJobSummaries()[0].failed,1);

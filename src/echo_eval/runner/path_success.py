@@ -4,17 +4,16 @@ from __future__ import annotations
 import json
 import re
 import sys
-from collections import defaultdict, deque
 from collections.abc import Iterator
 from contextlib import redirect_stdout
 from pathlib import Path
 from zipfile import BadZipFile
 
-from echo_eval.cases.excel_cases import CaseRound, EvalCase, _expected_chunks_from_cell, parse_cases_file
+from echo_eval.cases.excel_cases import CaseRound, EvalCase, parse_cases_file
 from echo_eval.config import load_object_packages, load_packages_map
 from echo_eval.device.launch_ads import launch_app_name
 from echo_eval.device.secperf import _normalize
-from echo_eval.runner.run_export import _normal_expectation, _read_json, step_judgments
+from echo_eval.runner.run_export import _read_json, judged_commands, manual_utterance_marks
 
 
 _PATHS = {"快路径": "fast", "中路径": "medium", "慢路径": "slow"}
@@ -164,59 +163,6 @@ def _confirmed_commands(case: EvalCase, timeline: dict) -> Iterator[CaseRound]:
         yield row
 
 
-def _numbered_verdicts(parts: list[str], items: list[dict]) -> list[bool | None]:
-    positions = defaultdict(deque)
-    for index, part in enumerate(parts):
-        positions[_normal_expectation(part)].append(index)
-    outcomes = [None] * len(parts)
-    anonymous = []
-    for item in items:
-        passed = item.get("result") == "success"
-        expected = _normal_expectation(item.get("expectation"))
-        if not expected:
-            anonymous.append(passed)
-        elif positions[expected]:
-            outcomes[positions[expected].popleft()] = passed
-    missing = [index for index, outcome in enumerate(outcomes) if outcome is None]
-    if len(items) == len(parts) and len(anonymous) == len(missing):
-        # The judge is instructed to list expectations in dataset order.
-        for index, passed in zip(missing, anonymous):
-            outcomes[index] = passed
-    return outcomes
-
-
-def _judged_commands(case: EvalCase, evaluation: dict, status: str) -> Iterator[tuple[CaseRound, bool | None]]:
-    utterance_count = sum(len(row.utterances) for row in case.rounds)
-    case_passed = status == "passed"
-    numbered = {}
-    for row in case.rounds:
-        if len(row.utterances) > 1:
-            lines = [line.strip() for line in row.expected.splitlines() if line.strip()]
-            parts = _expected_chunks_from_cell(row.expected)
-            if len(parts) == len(row.utterances) and all(re.match(r"^\d+[.、)）]\s*\S", line) for line in lines):
-                numbered[row.source_row] = parts
-
-    judgments, _ = step_judgments(case, evaluation, keep_partial_rows=set(numbered))
-    for row in case.rounds:
-        count = len(row.utterances)
-        items = judgments.get(row.source_row)
-        if not items:
-            verdict = case_passed if case_passed or utterance_count == 1 else None
-            outcomes = [verdict] * count
-        else:
-            all_passed = all(item.get("result") == "success" for item in items)
-            if count == 1:
-                outcomes = [all_passed]
-            elif parts := numbered.get(row.source_row):
-                outcomes = [True] * count if case_passed and all_passed else _numbered_verdicts(parts, items)
-            else:
-                # A passed compound expectation supports every command in its round.
-                verdict = True if all_passed and len(items) >= len(_expected_chunks_from_cell(row.expected)) else None
-                outcomes = [verdict] * count
-        for outcome in outcomes:
-            yield row, outcome
-
-
 def job_path_success(jobs: dict[str, dict], artifacts_root: Path, *, include_verdicts: bool = False) -> dict[str, dict]:
     root = artifacts_root.resolve()
     apps = {_normalize(name) for name in _S50_APPS}
@@ -233,7 +179,8 @@ def job_path_success(jobs: dict[str, dict], artifacts_root: Path, *, include_ver
         source = job.get("source")
         for result in job["cases"]:
             status = result.get("status")
-            if status not in _FINAL_STATUSES:
+            manual_steps = manual_utterance_marks(result)
+            if status not in _FINAL_STATUSES and not manual_steps:
                 continue
             case_id = result["case_id"]
             folder = _capture_folder(result.get("run_dir") or "", root)
@@ -255,6 +202,7 @@ def job_path_success(jobs: dict[str, dict], artifacts_root: Path, *, include_ver
                 _restore_legacy_steps(case, saved_data)
             if not case.rounds:
                 continue
+            rows = [row for row in case.rounds for _ in row.utterances]
             texts = [text for row in case.rounds for text in row.utterances]
             normalized = [_normalize(text) for text in texts]
             comparisons = _asr_comparisons(texts, folder, root) if folder and job.get("input_mode") != "text" else {}
@@ -266,10 +214,10 @@ def job_path_success(jobs: dict[str, dict], artifacts_root: Path, *, include_ver
             manual = result.get("manual_verdict")
             judge_error = False
             if manual in ("passed", "failed"):
-                commands = ((row, manual == "passed") for row in case.rounds for _ in row.utterances)
+                automatic = [manual == "passed"] * len(rows)
             elif status == "error":
                 timeline = _read_json(folder / "timeline.json", root) if folder else {}
-                commands = ((row, False) for row in _confirmed_commands(case, timeline))
+                automatic = [False for _ in _confirmed_commands(case, timeline)]
                 error = str(result.get("error") or "")
                 judge_error = result.get("judge_error") is True or error.startswith(
                     ("评判未返回有效结果", "评判失败:", "评判失败：", "VL 评判失败:")
@@ -280,15 +228,21 @@ def job_path_success(jobs: dict[str, dict], artifacts_root: Path, *, include_ver
                     if not judge_error:
                         evaluation = _evaluation(folder, root)
                         judge_error = evaluation.get("backend") == "vl" and evaluation.get("result_parsed") is None
-            else:
+            elif status in ("passed", "failed"):
                 evaluation = _evaluation(folder, root) if folder else {}
-                commands = _judged_commands(case, evaluation, status)
+                automatic = [passed for _, passed in judged_commands(case, evaluation, status)]
+            else:
+                automatic = []
             if include_verdicts:
                 # Keep original verdicts for the case detail, even when a step is excluded from metrics.
                 verdicts[case_id] = [None] * len(texts)
             failed_contexts: set[str] = set()
-            failure = "error" if status == "error" and not manual else "failed"
-            for index, (row, passed) in enumerate(commands, 1):
+            for index, row in enumerate(rows, 1):
+                step_mark = manual_steps.get(index)
+                if step_mark is None and index > len(automatic):
+                    continue
+                passed = step_mark == "passed" if step_mark else automatic[index - 1]
+                failure = "error" if status == "error" and not (manual or step_mark) else "failed"
                 if include_verdicts and passed is not None:
                     verdicts[case_id][index - 1] = "passed" if passed else failure
                 text = normalized[index - 1]
@@ -296,7 +250,7 @@ def job_path_success(jobs: dict[str, dict], artifacts_root: Path, *, include_ver
                     if include_verdicts:
                         control_excluded.setdefault(case_id, []).append(index)
                     continue
-                if judge_error:
+                if judge_error and step_mark is None:
                     judge_errors["overall"] += 1
                     if category := _PATHS.get(row.category.strip()):
                         judge_errors[category] += 1
@@ -320,9 +274,11 @@ def job_path_success(jobs: dict[str, dict], artifacts_root: Path, *, include_ver
                 _tally(counts, row, passed)
                 if comparisons.get(index) is True:
                     _tally(asr_match_counts, row, passed)
+                if include_verdicts and status == "skipped" and step_mark == "failed":
+                    control_excluded.setdefault(case_id, []).append(index)
                 if resets_context and passed:
                     failed_contexts.discard(context)
-                elif not passed and failure == "failed" and (not manual or resets_context):
+                elif not passed and failure == "failed" and (not manual or step_mark or resets_context):
                     failed_contexts.add(context)
         results[job_id] = {
             **counts, "asr_match": asr_match_counts, "judge_errors": judge_errors, "asr_accuracy": asr_accuracy,

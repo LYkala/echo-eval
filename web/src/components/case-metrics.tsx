@@ -212,9 +212,9 @@ function UtteranceLogLink({ url }: { url: string }) {
   return <a href={url} target="_blank" rel="noreferrer" className="inline-block text-xs text-primary underline underline-offset-2">查看该句完整日志</a>;
 }
 
-type VerdictProps = { utteranceVerdicts?: UtteranceVerdict[]; manual?: boolean };
+type VerdictProps = { utteranceVerdicts?: UtteranceVerdict[]; manualSteps?: boolean[] };
 
-function SecControlLatencyPanel({ latency, utteranceLogs, utteranceVerdicts, manual }:
+function SecControlLatencyPanel({ latency, utteranceLogs, utteranceVerdicts, manualSteps }:
   VerdictProps & { latency: LatencySummary; utteranceLogs: Record<number, string> }) {
   const voice = latency.input_mode === "voice";
   const fromIntent = latency.start_event === "text_intent_start";
@@ -241,7 +241,7 @@ function SecControlLatencyPanel({ latency, utteranceLogs, utteranceVerdicts, man
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-medium">第 {step} 句 · {row.text}</span>
                 <CaseActualPaths paths={actualPath ? [actualPath] : []} />
-                {utteranceVerdicts && <UtteranceVerdictBadge verdict={verdict} manual={manual} />}
+                {utteranceVerdicts && <UtteranceVerdictBadge verdict={verdict} manual={manualSteps?.[step - 1]} />}
                 {utteranceVerdicts && verdict !== "passed" && (
                   <span className="text-xs text-muted-foreground">不计入操控和 WSS 首条业务输出时延统计</span>
                 )}
@@ -310,7 +310,7 @@ function Stat({ label, value }: { label: string; value: string | number }) {
 
 export function CaseMetricsPanels({
   utteranceVerdicts,
-  manual,
+  manualSteps,
   asr,
   latency,
   mos,
@@ -355,7 +355,7 @@ export function CaseMetricsPanels({
     <div className="min-w-0 space-y-5">
       {asrTail?.length ? <AsrTailPanel utterances={asrTail} /> : null}
       {showLat && combinedLatency && <SecControlLatencyPanel latency={latency} utteranceLogs={utteranceLogs}
-        utteranceVerdicts={utteranceVerdicts} manual={manual} />}
+        utteranceVerdicts={utteranceVerdicts} manualSteps={manualSteps} />}
       {showAsr ? (
         <section className="min-w-0 space-y-3 rounded-xl border bg-card p-4 shadow-sm sm:p-5">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -438,7 +438,8 @@ export function CaseMetricsPanels({
               <li key={i} className="px-1 py-2.5 text-sm [overflow-wrap:anywhere]">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">第 {u.index ?? i + 1} 句 {u.text || ""}</span>
-                  {utteranceVerdicts && <UtteranceVerdictBadge verdict={utteranceVerdicts[(u.index ?? i + 1) - 1]} manual={manual} />}
+                  {utteranceVerdicts && <UtteranceVerdictBadge verdict={utteranceVerdicts[(u.index ?? i + 1) - 1]}
+                    manual={manualSteps?.[(u.index ?? i + 1) - 1]} />}
                   {fromSecperf ? <CaseActualPaths paths={u.actual_path ? [u.actual_path] : []} /> : null}
                   {u.status === "measured" ? (
                     <Badge variant="pass">{u.latency_sec != null ? `${u.latency_sec}s` : "已测"}</Badge>

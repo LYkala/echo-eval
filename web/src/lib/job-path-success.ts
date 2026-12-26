@@ -1,5 +1,5 @@
 import path from "node:path";
-import { currentCaseDirectory, getJobCaseStatus, getManualCaseVerdict, type UtteranceVerdict } from "./job-case-status";
+import { currentCaseDirectory, getJobCaseStatus, getManualCaseVerdict, getManualUtteranceVerdicts, type UtteranceVerdict } from "./job-case-status";
 import { completedMetricKey, readJobMetric, saveJobMetric } from "./job-metric-snapshots";
 import { resolveJobDataset, type JobMeta } from "./jobs";
 import { repoRoot } from "./paths";
@@ -38,6 +38,7 @@ function prepareJob(job: JobMeta) {
     const runDir = currentCaseDirectory(result, current);
     cases.push({
       case_id: caseId, status, manual_verdict: manualVerdict, run_dir: runDir,
+      manual_utterance_verdicts: getManualUtteranceVerdicts(job, caseId),
       error: current?.error || result?.error,
       device_error: current?.device_status === "error",
       judge_error: current?.judge_status === "error" && current?.device_status === "done",

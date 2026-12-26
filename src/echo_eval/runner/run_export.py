@@ -8,12 +8,13 @@ import math
 import re
 import sys
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterator
 from copy import copy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Union
 
-from echo_eval.cases.excel_cases import EvalCase, _expected_chunks_from_cell, _rows_from_csv, parse_cases_file
+from echo_eval.cases.excel_cases import CaseRound, EvalCase, _expected_chunks_from_cell, _rows_from_csv, parse_cases_file
 from echo_eval.device.secperf import has_device_control_latency
 from echo_eval.time_display import beijing_iso
 
@@ -138,6 +139,59 @@ def step_judgments(
     return by_row, overall
 
 
+def _numbered_verdicts(parts: list[str], items: list[dict]) -> list[bool | None]:
+    positions = defaultdict(deque)
+    for index, part in enumerate(parts):
+        positions[_normal_expectation(part)].append(index)
+    outcomes = [None] * len(parts)
+    anonymous = []
+    for item in items:
+        passed = item.get("result") == "success"
+        expected = _normal_expectation(item.get("expectation"))
+        if not expected:
+            anonymous.append(passed)
+        elif positions[expected]:
+            outcomes[positions[expected].popleft()] = passed
+    missing = [index for index, outcome in enumerate(outcomes) if outcome is None]
+    if len(items) == len(parts) and len(anonymous) == len(missing):
+        # The judge is instructed to list expectations in dataset order.
+        for index, passed in zip(missing, anonymous):
+            outcomes[index] = passed
+    return outcomes
+
+
+def judged_commands(case: EvalCase, evaluation: dict, status: str) -> Iterator[tuple[CaseRound, bool | None]]:
+    utterance_count = sum(len(row.utterances) for row in case.rounds)
+    case_passed = status == "passed"
+    numbered = {}
+    for row in case.rounds:
+        if len(row.utterances) > 1:
+            lines = [line.strip() for line in row.expected.splitlines() if line.strip()]
+            parts = _expected_chunks_from_cell(row.expected)
+            if len(parts) == len(row.utterances) and all(re.match(r"^\d+[.、)）]\s*\S", line) for line in lines):
+                numbered[row.source_row] = parts
+
+    judgments, _ = step_judgments(case, evaluation, keep_partial_rows=set(numbered))
+    for row in case.rounds:
+        count = len(row.utterances)
+        items = judgments.get(row.source_row)
+        if not items:
+            verdict = case_passed if case_passed or utterance_count == 1 else None
+            outcomes = [verdict] * count
+        else:
+            all_passed = all(item.get("result") == "success" for item in items)
+            if count == 1:
+                outcomes = [all_passed]
+            elif parts := numbered.get(row.source_row):
+                outcomes = [True] * count if case_passed and all_passed else _numbered_verdicts(parts, items)
+            else:
+                # A passed compound expectation supports every command in its round.
+                verdict = True if all_passed and len(items) >= len(_expected_chunks_from_cell(row.expected)) else None
+                outcomes = [verdict] * count
+        for outcome in outcomes:
+            yield row, outcome
+
+
 def _normal_expectation(value: Any) -> str:
     value = re.sub(r"^\s*\d+[.、)）]\s*", "", str(value or ""))
     return "".join(value.split()).strip("。．.")
@@ -145,6 +199,14 @@ def _normal_expectation(value: Any) -> str:
 
 def _integer(value: Any) -> int:
     return int(value) if str(value).isdigit() else 0
+
+
+def manual_utterance_marks(result: dict) -> dict[int, str]:
+    values = result.get("manual_utterance_verdicts")
+    if not isinstance(values, dict):
+        return {}
+    return {index: verdict for key, verdict in values.items()
+            if (index := _integer(key)) > 0 and verdict in ("passed", "failed")}
 
 
 def _number(value: Any) -> float | None:
@@ -326,13 +388,17 @@ def _result_rows(source: Path, cases: list[dict], artifacts_root: Path) -> dict[
         result = results.get(case.case_id) or {}
         status = str(result.get("status") or "pending")
         manual_verdict = result.get("manual_verdict")
+        manual_steps = manual_utterance_marks(result)
         evidence = _case_evidence(result.get("run_dir") or "", artifacts_root)
         meta = evidence.get("run_meta") or {}
         evaluation = evidence.get("evaluation") or meta.get("evaluation") or {}
         judgments, overall = step_judgments(case, evaluation)
+        automatic_steps = ([passed for _, passed in judged_commands(case, evaluation, status)]
+                           if manual_steps and status in ("passed", "failed") else [])
         measures = _round_evidence(
             case, evidence.get("timeline") or {}, evidence.get("latency_summary") or meta.get("latency") or {},
         )
+        step_offset = 0
         for round_ in case.rounds:
             row = round_.source_row
             items = judgments.get(row) or []
@@ -351,6 +417,24 @@ def _result_rows(source: Path, cases: list[dict], artifacts_root: Path) -> dict[
                 summary = f"整例手工标记：{STATUS_TEXT[row_status]}"
             elif items and status in ("passed", "failed"):
                 row_status = "passed" if all(item.get("result") == "success" for item in items) else "failed"
+            indices = range(step_offset + 1, step_offset + len(round_.utterances) + 1)
+            step_offset += len(round_.utterances)
+            reviewed = [index for index in indices if index in manual_steps]
+            if reviewed:
+                outcomes = [
+                    manual_steps[index] == "passed" if index in manual_steps else
+                    manual_verdict == "passed" if manual_verdict in ("passed", "failed") else
+                    automatic_steps[index - 1] if index <= len(automatic_steps) else None
+                    for index in indices
+                ]
+                if False in outcomes:
+                    row_status = "failed"
+                elif all(outcome is True for outcome in outcomes):
+                    row_status = "passed"
+                notes = [f"第{index}句手工标记：{STATUS_TEXT[manual_steps[index]]}" for index in reviewed]
+                if summary and len(reviewed) < len(indices):
+                    notes.append(f"原始评判摘要：{summary}")
+                summary = "\n".join(notes)
             measurements = measures.get(row, [])
             evidence_values = (
                 _combine_evidence([values[index] for values in measurements])

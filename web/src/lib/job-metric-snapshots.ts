@@ -10,7 +10,9 @@ const schemaVersions: Record<JobMetric, number> = { "case-success": 1, "path-suc
 export function completedMetricKey(job: JobMeta, metric: JobMetric): string | undefined {
   if (job.status === "scheduled" || job.status === "queued" || job.status === "running" || job.remote?.forceStopPending) return undefined;
   const verdicts = Object.entries(job.manualVerdicts ?? {}).sort();
-  return JSON.stringify([schemaVersions[metric], job.status, job.createdAt, job.startedAt, job.finishedAt, job.summaryPath, job.remote?.attempt, verdicts]);
+  const steps = Object.entries(job.manualUtteranceVerdicts ?? {}).sort();
+  return JSON.stringify([schemaVersions[metric], job.status, job.createdAt, job.startedAt, job.finishedAt, job.summaryPath, job.remote?.attempt, verdicts,
+    ...(steps.length ? [steps] : [])]);
 }
 
 function snapshotPath(id: string, metric: JobMetric) {

@@ -2,6 +2,7 @@ import type { JobCaseResult, JobMeta, JobProgressCase, JobStatus } from "./jobs"
 
 export type JobCaseStatus = "passed" | "failed" | "error" | "skipped" | "cancelled" | "pending" | "running";
 export type ManualCaseVerdict = "passed" | "failed";
+export type ManualUtteranceVerdicts = Record<number, ManualCaseVerdict>;
 export type UtteranceVerdict = ManualCaseVerdict | "error" | null;
 
 export const utteranceSuccessRule = "单独的唤醒词、评判异常和依赖失败步骤的语料不参与统计。重新打开应用、返回桌面或直接设置音量、亮度的操作可独立统计。";
@@ -9,6 +10,18 @@ export const utteranceSuccessRule = "单独的唤醒词、评判异常和依赖�
 export function getManualCaseVerdict(job: Pick<JobMeta, "manualVerdicts">, caseId: string): ManualCaseVerdict | undefined {
   const verdict = job.manualVerdicts?.[caseId];
   return verdict === "passed" || verdict === "failed" ? verdict : undefined;
+}
+
+export function getManualUtteranceVerdicts(job: Pick<JobMeta, "manualUtteranceVerdicts">, caseId: string) {
+  const verdicts = job.manualUtteranceVerdicts;
+  return verdicts && Object.hasOwn(verdicts, caseId) ? verdicts[caseId] : undefined;
+}
+
+export function storedCaseSteps(data: { steps?: {text: string; wait_sec?: number}[]; rounds?: {utterances?: string[]}[] } | null) {
+  if (Array.isArray(data?.steps) && data.steps.length) return data.steps;
+  if (!Array.isArray(data?.rounds)) return [];
+  return data.rounds.flatMap(row => Array.isArray(row?.utterances)
+    ? row.utterances.filter(text => typeof text === "string" && text.trim()).map(text => ({ text })) : []);
 }
 
 /** A pending rerun or a recorded attempt without a capture supersedes older evidence. */

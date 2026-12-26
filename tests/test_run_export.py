@@ -385,3 +385,31 @@ def test_manual_case_verdict_takes_precedence_over_automatic_round_results(tmp_p
     with output.open(encoding="utf-8-sig", newline="") as file:
         rows = list(csv.reader(file))
     assert [row[6:8] for row in rows[1:]] == [[expected, f"整例手工标记：{expected}"]] * 2
+
+
+def test_export_applies_utterance_marks_to_their_original_rows(tmp_path):
+    source = tmp_path / "dataset.csv"
+    output = tmp_path / "result.csv"
+    with source.open("w", encoding="utf-8", newline="") as file:
+        csv.writer(file).writerows([
+            SOURCE_HEADERS,
+            ("SYS-1", "多轮用例", 1, "打开设置\n点击显示", "1、打开设置页\n2、打开显示页", "快路径"),
+            ("SYS-1", "多轮用例", 2, "返回", "回到设置页", "慢路径"),
+        ])
+    artifacts = tmp_path / "artifacts"
+    capture = artifacts / "capture"
+    capture.mkdir(parents=True)
+    _write_json(capture, "evaluation.json", {"result_parsed": [
+        {"round": 1, "expectation": "打开设置页", "result": "success", "reason": "已打开设置"},
+        {"round": 1, "expectation": "打开显示页", "result": "failed", "reason": "未打开显示页"},
+        {"round": 2, "result": "failed", "reason": "未返回"},
+    ]})
+    export_results(source, output, [{
+        "case_id": "SYS-1", "status": "failed", "run_dir": str(capture),
+        "manual_utterance_verdicts": {"2": "passed"},
+    }], artifacts)
+    with output.open(encoding="utf-8-sig", newline="") as file:
+        _, compound, sibling = list(csv.reader(file))
+    assert compound[6] == "通过"
+    assert compound[7] == "第2句手工标记：通过\n原始评判摘要：已打开设置\n未打开显示页"
+    assert sibling[6:8] == ["失败", "未返回"]

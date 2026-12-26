@@ -240,7 +240,7 @@ def test_matching_asr_execution_errors_require_a_confirmed_utterance(tmp_path):
     assert counts["asr_match"]["slow"] == {"passed": 0, "count": 0}
 
 
-def _rate_case(tmp_path, steps, *, status="failed", manual=None, obj="系统操控"):
+def _rate_case(tmp_path, steps, *, status="failed", manual=None, manual_steps=None, obj="系统操控"):
     folder = tmp_path / "sample"
     _write_json(folder, "case.json", {"case_id": "C", "object": obj, "rounds": [
         {"round_index": i, "source_row": i + 1, "category": category,
@@ -258,8 +258,19 @@ def _rate_case(tmp_path, steps, *, status="failed", manual=None, obj="系统操�
     _write_json(folder, "timeline.json", {"steps": [
         {"index": i, "text": text} for i, (text, *_) in enumerate(steps, 1)
     ]})
-    case = {"case_id": "C", "status": status, "manual_verdict": manual, "run_dir": str(folder)}
+    case = {"case_id": "C", "status": status, "manual_verdict": manual, "run_dir": str(folder),
+            "manual_utterance_verdicts": manual_steps}
     return job_path_success({"job": {"cases": [case]}}, tmp_path, include_verdicts=True)["job"]
+
+
+def test_single_manual_verdict_in_a_case_without_automatic_judgment(tmp_path):
+    metrics = _rate_case(tmp_path, [
+        ("打开设置", "快路径", None, True),
+        ("点击显示", "慢路径", None, True),
+    ], status="skipped", manual_steps={"2": "failed"})
+    assert metrics["verdicts"]["C"] == [None, "failed"]
+    assert metrics["overall"] == {"passed": 0, "count": 1}
+    assert metrics["control_excluded"]["C"] == [2]
 
 
 def test_standalone_wake_is_not_scored_or_renumbered(tmp_path):

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { JobMeta } from "./jobs";
-import { currentCaseDirectory, getJobCaseStatus, getManualCaseVerdict, type UtteranceVerdict } from "./job-case-status";
+import { currentCaseDirectory, getJobCaseStatus, getManualCaseVerdict, getManualUtteranceVerdicts, type UtteranceVerdict } from "./job-case-status";
 import { readJobUtteranceStatistics } from "./job-path-success";
 import { completedMetricKey, readJobMetric, saveJobMetric } from "./job-metric-snapshots";
 import { latencyStatistics } from "./latency-statistics";
@@ -229,14 +229,15 @@ async function calculateLatency(job: JobMeta) {
     const dir = currentCaseDirectory(result, current);
     if (!dir) continue;
     const manual = getManualCaseVerdict(job, id);
+    const manualSteps = getManualUtteranceVerdicts(job, id);
     const status = getJobCaseStatus(result, current, job.status, manual);
     // Older captures may have just a case verdict. Never infer a pass for
     // an unjudged step when per-utterance results are available.
     captures.push({
       dir,
-      verdicts: manual ? undefined : byCase?.[id],
+      verdicts: manual && !manualSteps ? undefined : byCase?.[id],
       excluded: stats?.control_excluded[id],
-      passed: status === "passed" && (!!manual || !!byCase),
+      passed: status === "passed" && (!!byCase || (!!manual && !manualSteps)),
       judgeSkipped: status === "skipped" && (current ? current.device_status === "done" : !!result?.judge_skip_reason),
     });
   }

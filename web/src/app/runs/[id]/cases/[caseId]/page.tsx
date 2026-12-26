@@ -45,10 +45,11 @@ export default async function CaseDetailPage({
   const detail = await readReviewedCaseDetail(id, caseId, job);
   if (!detail) notFound();
   const progress = detail.job.progress?.cases.find((row) => row.case_id === detail.result.case_id);
-  const { automaticStatus, manualVerdict, utteranceVerdicts } = detail;
+  const { automaticStatus, manualVerdict, manualUtteranceVerdicts, utteranceVerdicts } = detail;
   const status = manualVerdict ?? automaticStatus;
   const active = detail.job.status === "queued" || detail.job.status === "running";
-  const canMark = !detail.job.demo && !active;
+  const canMark = !detail.job.demo && !active && detail.job.status !== "scheduled" && !detail.job.remote?.forceStopPending;
+  const manualSteps = utteranceVerdicts.map((_, i) => Boolean(manualVerdict || manualUtteranceVerdicts?.[i + 1]));
   const pathLabels = progress?.path_labels ?? detail.result.path_labels
     ?? (await loadJobPathLabels(detail.job)).get(detail.result.case_id);
 
@@ -138,9 +139,14 @@ export default async function CaseDetailPage({
             {steps.length ? (
               <ol className="divide-y rounded-lg border bg-muted/40 text-sm">
                 {steps.map((s, i) => (
-                  <li key={i} className="flex flex-wrap items-baseline gap-x-2 gap-y-1 px-3 py-2.5">
+                  <li key={i} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2.5">
                     <span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{i + 1}. {s.text}</span>
-                    <UtteranceVerdictBadge verdict={utteranceVerdicts[i]} manual={!!manualVerdict} />
+                    <UtteranceVerdictBadge verdict={utteranceVerdicts[i]} manual={manualSteps[i]} />
+                    {canMark && s.text?.trim() && (
+                      <CaseVerdictControl jobId={id} caseId={detail.result.case_id}
+                        verdict={manualUtteranceVerdicts?.[i + 1]}
+                        utterance={{ index: i + 1, captureKey: detail.captureKey, inherits: !!manualVerdict }} />
+                    )}
                     {textMode ? (
                       <div className="shrink-0" title="评测集标注的路径">
                         <span className="sr-only">语料分类 </span>
@@ -167,7 +173,10 @@ export default async function CaseDetailPage({
       <Card>
         <h2 className="flex items-center gap-2 px-5 pb-3 pt-5 text-base font-semibold"><ClipboardCheck className="size-4 text-primary" aria-hidden="true" />{badgeLabel} 评判</h2>
         <CardContent>
-          {manualVerdict && <p className="mb-2 text-sm">本例全部语料已手工标记为{manualVerdict === "passed" ? "通过" : "失败"}。恢复自动判定后将按原始结果重新统计。</p>}
+          {(manualVerdict || manualUtteranceVerdicts) && <p className="mb-2 text-sm">
+            {manualVerdict && <>整例标记为{manualVerdict === "passed" ? "通过" : "失败"}。</>}
+            {manualUtteranceVerdicts && <>单句标记见测试步骤。下方显示原始自动评判。</>}
+          </p>}
           <ul className={parsed.length ? "divide-y rounded-lg border bg-muted/40" : undefined}>
             {parsed.length ? (
               parsed.map((p, i) => (
@@ -176,16 +185,16 @@ export default async function CaseDetailPage({
                     <span className="font-medium [overflow-wrap:anywhere]">{p.expectation || "预期结果"}</span>
                     {p.result ? (
                       <Badge variant={p.result === "success" ? "pass" : p.result === "failed" ? "fail" : "secondary"}>
-                        {manualVerdict && "手工"}
+                        {manualVerdict && !manualUtteranceVerdicts && "手工"}
                         {p.result === "success" ? "通过" : p.result === "failed" ? "失败" : p.result === "needs_review" ? "需复核" : p.result}
                       </Badge>
                     ) : null}
                   </div>
-                  {!manualVerdict && <div className="mt-1.5 text-muted-foreground [overflow-wrap:anywhere]">{p.reason}</div>}
+                  {(!manualVerdict || manualUtteranceVerdicts) && <div className="mt-1.5 text-muted-foreground [overflow-wrap:anywhere]">{p.reason}</div>}
                 </li>
               ))
             ) : (
-              !manualVerdict && <li className="text-sm text-muted-foreground">无解析结果</li>
+              (!manualVerdict || manualUtteranceVerdicts) && <li className="text-sm text-muted-foreground">无解析结果</li>
             )}
           </ul>
           {Array.isArray(original) && original.length > 0 && <details className="mt-3 text-sm text-muted-foreground">
@@ -201,7 +210,7 @@ export default async function CaseDetailPage({
 
       <CaseMetricsPanels
         utteranceVerdicts={utteranceVerdicts}
-        manual={!!manualVerdict}
+        manualSteps={manualSteps}
         asr={detail.asr as never}
         latency={detail.latency as never}
         mos={detail.mos as never}
