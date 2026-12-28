@@ -14,6 +14,7 @@ const hook = registerHooks({
 const { readDialogueDashboardMetrics, readDisplayMetrics, voiceCaseDir } = await import("../src/lib/cloud-voice-reports.ts");
 const { readVoiceCase, readCaptureSummary } = await import("../src/lib/cloud-voice-turns.ts");
 const { bargeBreakdown, readDialogueMetrics } = await import("../src/lib/dialogue-metrics.ts");
+const { readDialogueDiagnostics } = await import("../src/lib/dialogue-diagnostics.ts");
 hook.deregister();
 
 const asr = "ASR 首字时延（ms）", audio = "端到端首音时延（ms）";
@@ -29,6 +30,25 @@ async function report(t, extra = {}) {
   await writeFile(path.join(quality,"summary.json"),JSON.stringify(summary));
   return {dir,csv:path.join(quality,"turns.csv")};
 }
+
+test("diagnostics separate resume points, affected questions and early finals within each attempt", async t => {
+  const {dir, csv} = await report(t, {state:"completed",processed_rounds:3,asr_tail:{early:2},
+    interaction:{reasons:{"原会话已中断，新会话补播":2}}});
+  const resume = {case_id:"14",turn:2,reason:"ERROR",kind:"resume_turn"};
+  await writeFile(path.join(dir,"batch","summary.json"), JSON.stringify({recovery_events:[
+    resume, resume, {...resume,kind:"idle_probe"}, {...resume,kind:"caption_warning"},
+    {...resume,turn:4,reason:"IDLE_TIMEOUT"}]}));
+  const rows = ["用例 ID,轮次,正文已播放,交互说明,ASR 尾字判定,疑似截断",
+    "14,1,是,,提前终稿,否", "14,2,是,原会话已中断，新会话补播,提前终稿,是",
+    "14,3,是,原会话已中断，新会话补播,有效,否"];
+  for (const data of [rows.slice(0,3),[...rows.slice(0,3),rows[2]]]) {
+    await writeFile(csv, data.join("\n"));
+    assert.equal(readDialogueDiagnostics(dir), undefined);
+  }
+  await writeFile(csv, rows.join("\n"));
+  assert.deepEqual(readDialogueDiagnostics(dir),{starts:["14/2"],cases:1,errors:1,idle:0,resumed:2,
+    early:2,truncated:1,alsoResumed:1,warnings:["14/2"]});
+});
 
 test("main dialogue uses new latency summaries even when no CSV remains", async t => {
   const {dir} = await report(t, {asr_first_ms_p50:60,asr_first_ms_p90:204,first_audio_ms_p50:1400,first_audio_ms_p90:1480});

@@ -2,6 +2,7 @@ import { AudioLines, Camera, FileText, ListChecks, MessageSquareText } from "luc
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { DialogueOverview, TurnTimeline } from "@/components/dialogue-overview";
+import { readDialogueDiagnostics } from "@/lib/dialogue-diagnostics";
 import { readBargeSummary, verdicts, type BargeAttempt } from "@/lib/dialogue-barge";
 import { bargeBreakdown, readDialogueMetrics, segmentColumns } from "@/lib/dialogue-metrics";
 import fs from "node:fs";
@@ -117,6 +118,23 @@ function InterruptionSummary({ dir, job }: { dir: string; job: JobMeta }) {
   </section>;
 }
 
+function DialogueDiagnostics({ dir }: { dir: string }) {
+  const d = readDialogueDiagnostics(dir);
+  if (!d) return null;
+  return <div className="space-y-2 rounded-lg border bg-muted/30 p-3 text-sm tabular-nums">
+    <h4 className="font-semibold">本次执行诊断</h4>
+    {d.resumed > 0 && <p>换会话补播 {d.resumed} 轮。
+      {d.starts.length > 0 && <>其中 {d.cases} 例能核对到 {d.starts.length} 个续测起点，含 ERROR {d.errors} 次、空闲超时 {d.idle} 次。</>}
+    </p>}
+    {d.early > 0 && <p>提前终稿 {d.early} 轮，其中 {d.truncated} 轮标记为疑似截断，{d.alsoResumed} 轮属于补播。各组可能重叠。</p>}
+    {d.warnings.length > 0 && <p>连续有完整字幕但未见首播的提醒（用例 / 轮次） · {d.warnings.join("、")}</p>}
+    {d.starts.length > 0 && <details className="text-xs text-muted-foreground">
+      <summary className="cursor-pointer text-primary">查看续测起点（用例 / 轮次）</summary>
+      <p className="mt-2 break-words">{d.starts.join("、")}</p>
+    </details>}
+  </div>;
+}
+
 function CaptureSummary({ dir }: { dir: string }) {
   const data = readCaptureSummary(dir);
   if (!data || (!data.compact && !data.missing)) return null;
@@ -171,6 +189,7 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
               <VoiceScoringProgress status={scoring} />
             </div>
             {attempt !== latest.attempt && <CaptureSummary dir={dir} />}
+            <DialogueDiagnostics dir={dir} />
             <InterruptionSummary dir={dir} job={job} />
             {!overview &&
               (metrics.length > 0 ? (

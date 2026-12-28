@@ -150,6 +150,30 @@ def _states(events, wake, output):
     return sorted(states, key=lambda s: s[0])
 
 
+def _player_trace(data, states, origin, until, basis):
+    trace = [dict(relative_ms=t-origin, **{k: s[k] for k in (
+        "stage", "epoch", "playback", "playedFrames", "lifecycle", "admitted") if k in s})
+        for t, s in states if t <= until]
+    data["player_trace_basis"] = basis
+    data["player_trace"] = trace if len(trace) <= 128 else trace[:64] + trace[-64:]
+    if len(trace) > 128:
+        data["player_trace_truncated"] = True
+
+
+def _pending_trace(data, output, wake, events, until):
+    """Without a verified onset, retain device samples relative to first output only."""
+    start = device_ms(output)
+    if (start is None or type(until) is not int or until < start or type(wake.get("device_pid")) is not int
+            or type(output.get("output_epoch")) is not int or None in scope(output)
+            or any(wake.get(k) != output[k] for k in ("request_id", "generation", "run"))
+            or wake.get("session_id") not in (None, output["session_id"])
+            or output.get("device_pid", wake["device_pid"]) != wake["device_pid"]):
+        return data
+    data.update(output_ms=start, output_epoch=output["output_epoch"])
+    _player_trace(data, _states(events, wake, output), start, until, "first_output")
+    return data
+
+
 def judge(output, wake, events, onset, tail, window_ms, observed_until, uncertainty=0):
     """Measure local flush evidence, never infer an acoustic end from a command."""
     data = dict(onset_ms=onset, tail_ms=tail, output_epoch=output.get("output_epoch"),
@@ -165,17 +189,13 @@ def judge(output, wake, events, onset, tail, window_ms, observed_until, uncertai
             or None in scope(output) or type(wake.get("device_pid")) is not int
             or any(wake.get(k) not in (None, output.get(k)) for k in ("request_id", "generation", "session_id", "run"))
             or not data["output_ms"] <= lo <= hi < tail <= observed_until):
-        return verdict("uncertain", "插话与采集的设备时钟范围不一致")
+        return _pending_trace(verdict("uncertain", "插话与采集的设备时钟范围不一致"),
+                              output, wake, events, observed_until)
     data["onset_delay_ms"] = onset - data["output_ms"]
     states = _states(events, wake, output)
     # Retain the nearby player samples even when the outcome is uncertain.
     # The generic per-turn timeline omits interaction/IDLE transitions.
-    trace = [dict(relative_ms=t-onset, **{k: s[k] for k in (
-        "stage", "epoch", "playback", "playedFrames", "lifecycle", "admitted") if k in s})
-        for t, s in states if t <= min(observed_until, end + uncertainty)]
-    data["player_trace"] = trace if len(trace) <= 128 else trace[:64] + trace[-64:]
-    if len(trace) > 128:
-        data["player_trace_truncated"] = True
+    _player_trace(data, states, onset, min(observed_until, end + uncertainty), "onset")
     prior = [(t, f) for t, f in states if t <= lo]
     if not prior:
         return verdict("uncertain", "缺少插话前的播放器状态")
@@ -319,7 +339,9 @@ def _measure(previous, row, path, events, plan):
     if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
             or not all(type(x) in (float, int) and math.isfinite(x) for x in bounds)
             or not 0 <= bounds[1] - bounds[0] <= 250 or type(row.get("barge_observed_until_ms")) is not int):
-        return dict(outcome="uncertain", reason="录音与设备时钟无法对齐")
+        return _pending_trace(dict(outcome="uncertain", reason="录音与设备时钟无法对齐"),
+                              output, previous.get("wake_event") or {}, events, row.get("barge_observed_until_ms"))
+    uncertainty = math.ceil((bounds[1] - bounds[0]) / 2) + 10
     try:
         finding = json.loads((path / "first_sound.json").read_text("utf8"))
         start = float(row["speech_onset_ms"])
@@ -335,7 +357,9 @@ def _measure(previous, row, path, events, plan):
         # Retain a second estimate without promoting a cut to confirmed overlap.
         import wave
         from echo_eval.judge.dialogue_waveform import locate
-        pending = dict(outcome="uncertain", reason="未能对齐插话录音与素材人声标注")
+        pending = dict(outcome="uncertain", reason="未能对齐插话录音与素材人声标注",
+                       clock_error_ms=uncertainty)
+        _pending_trace(pending, output, previous.get("wake_event") or {}, events, row["barge_observed_until_ms"])
         try:
             mark = locate(path/"steps", row)
             delay = round(sum(bounds)/2 + mark["question_onset_ms"] - device_ms(output))
@@ -345,7 +369,7 @@ def _measure(previous, row, path, events, plan):
             pass
         return pending
     attempt = judge(output, previous["wake_event"], events, onset, tail, plan["windowMs"],
-                    row["barge_observed_until_ms"], math.ceil((bounds[1]-bounds[0])/2) + 10)
+                    row["barge_observed_until_ms"], uncertainty)
     if attempt.get("overlap"):
         attempt["acoustic_note"] = "停播归属或回执未确认，无法定位实际停声"
     if attempt["outcome"] == "passed":

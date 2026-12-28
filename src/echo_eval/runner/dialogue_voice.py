@@ -1629,6 +1629,8 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                 signal = dialogue_health.signal(result, events, barge=bool(joining))
                 if signal:
                     result["health_signal"] = signal
+                    if signal == dialogue_health.CAPTION:
+                        result["complete_caption_without_output"] = dialogue_health.complete_caption_without_output(result, events)
             if diagnostic["asr_log"] == dialogue_diagnostics.PARTIAL and not result.get("asr_text"):
                 action("本轮部分 ASR 终稿缺少正文，保留已取得的文本供复核")
             elif diagnostic["asr_log"] == dialogue_diagnostics.MISSING:

@@ -6,6 +6,7 @@ import subprocess
 from echo_eval.desktop_session import check_stop
 from echo_eval.device.logs import PACKAGE
 from echo_eval.runner import progress
+from echo_eval.runner.dialogue_text import IDENTITY, joined_parts
 from echo_eval.s50_local.device import Bridge, SERVICE
 
 
@@ -59,6 +60,38 @@ def signal(row, events, *, barge=False):
             and row.get("recording_end_reason") == "session_finished"):
         return SILENT
     return None
+
+
+def complete_caption_without_output(row, events):
+    """Require intact final text and a complete observation window for this request."""
+    wake = row.get("wake_event") or {}
+    start = row.get("question_event_index")
+    if (row.get("health_signal") != CAPTION or not row.get("question_playback_completed")
+            or row.get("recording_end_reason") not in ("session_finished", "no_progress_timeout")
+            or (row.get("window_diagnostics") or {}).get("timing_log_setup") not in ("enabled", "already_enabled")
+            or not row.get("asr_text") or row.get("tts_first_output") or row.get("audio_in_window")
+            or row.get("planned_interruption") or row.get("barge_output") or row.get("barge_delay_actual_ms") is not None
+            or not all(wake.get(k) for k in ("device_pid", "run", "request_id")) or wake.get("generation") is None
+            or type(start) is not int or not 0 <= start < len(events)
+            or any(e.get("event") in ("TTS_FIRST_AUDIO", "TTS_FIRST_OUTPUT") for e in events)):
+        return False
+    groups = {}
+    for e in events[start:]:
+        if (e.get("event") not in ("ASR_FINAL", "TTS_TEXT") or e.get("complete") is not True
+                or e.get("interrupted") is not False or e.get("gap") or e.get("suppressed")
+                or any(e.get(k) != wake[k] for k in ("run", "generation", "request_id"))
+                or e.get("device_pid", wake["device_pid"]) != wake["device_pid"]
+                or not e.get("session_id") or wake.get("session_id") not in (None, e["session_id"])):
+            continue
+        identity = tuple(e.get(k) for k in IDENTITY)
+        if any(type(value) not in (str, int, type(None)) for value in identity):
+            return False
+        groups.setdefault(identity, []).append(e)
+    sessions = {}
+    for parts in groups.values():
+        if (joined_parts(parts) or "").strip():
+            sessions.setdefault(parts[0]["session_id"], set()).add(parts[0]["event"])
+    return any(kinds == {"ASR_FINAL", "TTS_TEXT"} for kinds in sessions.values())
 
 
 def stalled_pair(rows):
@@ -123,6 +156,9 @@ class BatchHealth:
     def __init__(self, recovery):
         self.recovery = recovery
         self.silent = deque(maxlen=3)
+        self.caption_seen = set()
+        self.caption_process = self.caption_request = None
+        self.caption_streak = 0
         self.level = self.pending = self.restarts = 0
         self.stop = ""
         self.verifying = False
@@ -151,11 +187,37 @@ class BatchHealth:
         self.recovery.log(case, "health_restart_failed", action=ACTIONS[level], reason=str(exc))
         self.request(case, level + 1, "重启后未确认待唤醒状态")
 
+    def observe_caption(self, case, row):
+        # This warning is independent of the recovery ladder, including during a resume.
+        key = case.case_id, row.get("turn")
+        if key in self.caption_seen:
+            return
+        self.caption_seen.add(key)
+        wake = row.get("wake_event") or {}
+        process = wake.get("device_pid"), wake.get("run")
+        eligible = (row.get("complete_caption_without_output") is True
+                    and row.get("health_signal") == CAPTION and not row.get("tts_first_output")
+                    and not row.get("planned_interruption") and not row.get("barge_output")
+                    and row.get("barge_delay_actual_ms") is None and all(process) and wake.get("request_id"))
+        if not eligible or process != self.caption_process:
+            self.caption_streak = 0
+            self.caption_request = None
+        self.caption_process = process
+        if not eligible or self.caption_request == wake["request_id"]:
+            return
+        self.caption_request = wake["request_id"]
+        self.caption_streak += 1
+        if self.caption_streak == 2:
+            message = "连续两个请求有完整字幕，未见音频首包或首播，请核对设备播报和连接状态"
+            self.recovery.log(case, "caption_warning", turn=row.get("turn"), reason=message)
+            print(f"用例 {case.case_id} 第 {row.get('turn')} 轮提醒 · {message}", flush=True)
+
     def observe(self, case, segment):
         rows = segment.get("rounds") or [segment]
         for i, row in enumerate(rows):
             if not row.get("question_playback_completed"):
                 continue
+            self.observe_caption(case, row)
             value = row.get("health_signal")
             turn = row.get("turn")
             if self.verifying:

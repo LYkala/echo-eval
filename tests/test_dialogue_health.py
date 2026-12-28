@@ -145,3 +145,53 @@ def test_actual_continuous_cut_stays_protected_even_with_zero_delay():
     assert health.signal(cut, events(cut,"ASR_FINAL")) is None
     assert not health.stalled_pair([row, cut])
     assert not health.stalled_pair([dict(row, barge_output={"turn": "b"}), row])
+
+
+def caption(i, **changes):
+    row = dict(sample(i), asr_text="问题", question_event_index=0, health_signal=health.CAPTION)
+    row.update(changes)
+    timeline = [dict(e, session_id="s", complete=True, text="正文", interrupted=False)
+                for e in events(row, "ASR_FINAL", "TTS_TEXT")]
+    row["complete_caption_without_output"] = health.complete_caption_without_output(row, timeline)
+    return row, timeline
+
+
+def test_caption_warning_crosses_segments_but_does_not_escalate_or_repeat():
+    log, case = Mock(), SimpleNamespace(case_id="14")
+    state = health.BatchHealth(log)
+    first, _ = caption(1)
+    state.observe(case, first)
+    state.observe(case, dict(rounds=[first, dict(first, turn=2)]))
+    assert all(c.args[1] != "caption_warning" for c in log.log.call_args_list)
+    state.observe(case, dict(rounds=[caption(3)[0], caption(4)[0]]))
+    state.observe(case, dict(sample(5), health_signal=health.HEALTHY, tts_first_output=True, asr_text="好"))
+    state.observe(case, caption(6)[0])
+    state.observe(SimpleNamespace(case_id="418"), caption(1)[0])
+    assert [c.kwargs["turn"] for c in log.log.call_args_list if c.args[1] == "caption_warning"] == [3, 1]
+    assert not state.pending and not state.stop and not state.restarts
+
+
+def test_only_complete_same_session_text_with_no_audio_qualifies():
+    row, (final, subtitle) = caption(1)
+    assert row["complete_caption_without_output"]
+    parts = [dict(subtitle, parts=2, part=n) for n in [1, 2]]
+    assert health.complete_caption_without_output(row, [final, *parts])
+    for invalid in ([final], [subtitle], [final, parts[0]], [final, dict(subtitle, session_id="old")],
+                    [final, dict(subtitle, run="other")], [final, dict(subtitle, interrupted=True)],
+                    [final, dict(subtitle, text_id=[])], [final, dict(subtitle, gap=True)],
+                    [final, subtitle, dict(event="TTS_FIRST_AUDIO")],
+                    [final, subtitle, dict(event="TTS_FIRST_OUTPUT")]):
+        assert not health.complete_caption_without_output(row, invalid)
+    for overrides in (dict(question_event_index=1), dict(barge_delay_actual_ms=0), dict(window_diagnostics={}),
+                      dict(recording_end_reason="playback_timeout"), dict(planned_interruption=2)):
+        assert not caption(1, **overrides)[0]["complete_caption_without_output"]
+
+
+def test_caption_warning_resets_on_unknown_evidence_or_changed_process():
+    for middle in [caption(2, window_diagnostics={})[0], caption(2, barge_delay_actual_ms=0)[0],
+                   caption(2, wake_event=dict(sample(2)["wake_event"], device_pid=99))[0],
+                   caption(2, wake_event=dict(sample(2)["wake_event"], run="other"))[0]]:
+        log = Mock()
+        state = health.BatchHealth(log)
+        state.observe(SimpleNamespace(case_id="14"), dict(rounds=[caption(1)[0], middle, caption(3)[0]]))
+        assert all(c.args[1] != "caption_warning" for c in log.log.call_args_list)

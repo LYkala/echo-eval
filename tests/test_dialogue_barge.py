@@ -336,3 +336,28 @@ def test_never_reports_invalid_pair_during_teardown(bad):
     assert row["outcome"] == "uncertain" and not row.get("stop_pair_verified")
     assert "stop_ms" not in row and "flush_ms" not in row
     assert barge.metrics([row])["paired_latency"]["stop_ms"]["count"] == 0
+
+
+@pytest.mark.parametrize("candidate", [False, True])
+def test_unaligned_recording_retains_bounded_trace_without_grading(tmp_path, monkeypatch, candidate):
+    from echo_eval.judge import dialogue_waveform
+    monkeypatch.setattr(dialogue_waveform, "locate", lambda *_: {"question_onset_ms": 200} if candidate else {})
+    previous = dict(barge_output=OUTPUT, wake_event=WAKE, match_status="matched", asr_turn="u1")
+    row = dict(question_playback_completed=True, mic_start_device_bounds_ms=[5950, 6050],
+               barge_observed_until_ms=7000)
+    samples = [state(4000+i, i, private_field="text") for i in range(130)]
+    data = [state(2990, 0), dict(PLAY, device_pid=49), state(6900, 3, generation="2"), *samples,
+            STOP, ACK, state(7001, 9)]
+    result = barge._measure(previous, row, tmp_path, data, PLAN)
+    assert result["outcome"] == "uncertain" and result["player_trace_basis"] == "first_output"
+    assert result["clock_error_ms"] == 60 and result["player_trace_truncated"]
+    trace = result["player_trace"]
+    assert len(trace) == 128 and (trace[0]["relative_ms"], trace[-1]["relative_ms"]) == (1000, 1129)
+    assert not any("private_field" in e for e in trace)
+    assert result.get("onset_candidate_ms") == (3200 if candidate else None)
+    assert {"onset_ms", "overlap", "stop_pair_verified", "stop_ms", "onset_delay_ms"}.isdisjoint(result)
+    assert barge.metrics([result])["decided"] == 0
+    row["mic_start_device_bounds_ms"] = None
+    assert barge._measure(previous, row, tmp_path, data, PLAN)["player_trace"] == trace
+    previous["wake_event"] = dict(WAKE, generation=3)
+    assert "player_trace" not in barge._measure(previous, row, tmp_path, data, PLAN)
