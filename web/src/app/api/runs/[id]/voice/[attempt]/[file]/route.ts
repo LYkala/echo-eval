@@ -11,7 +11,7 @@ export async function GET(req:Request, ctx:{params:Promise<{id:string;attempt:st
   if(!dir) return new Response(null,{status:404});
   const q=new URL(req.url).searchParams;
   let target:string;
-  if(file==="microphone.wav" && q.get("case") && q.get("case")!.length<=250 && /^(?:|turn-\d+)$/.test(q.get("turn")||"")) {
+  if((file==="microphone.wav" || file==="question.wav") && q.get("case") && q.get("case")!.length<=250 && /^(?:|turn-\d+)$/.test(q.get("turn")||"")) {
     target=path.join(voiceCaseDir(dir,q.get("case")!),q.get("turn")||"","steps",file);
   } else if(file==="capture.mp4" && q.get("case") && q.get("case")!.length<=250 && !q.has("turn")) {
     target=path.join(voiceCaseDir(dir,q.get("case")!), file);
@@ -20,10 +20,10 @@ export async function GET(req:Request, ctx:{params:Promise<{id:string;attempt:st
   } else return new Response(null,{status:404});
   const stat=await fs.promises.stat(target).catch(()=>null);
   if(!stat?.isFile()) return new Response(null,{status:404});
-  if (file === "capture.mp4" || file === "microphone.wav") {
+  if (file === "capture.mp4" || file === "microphone.wav" || file === "question.wav") {
     const requested = req.headers.get("range");
     const range = parseRange(requested, stat.size);
-    const headers = new Headers({"Content-Type":file === "microphone.wav" ? "audio/wav" : "video/mp4","Cache-Control":"private, no-store",
+    const headers = new Headers({"Content-Type":file === "capture.mp4" ? "video/mp4" : "audio/wav","Cache-Control":"private, no-store",
       "X-Content-Type-Options":"nosniff","Accept-Ranges":"bytes"});
     if (requested && !range) {
       headers.set("Content-Range", "bytes */" + stat.size);

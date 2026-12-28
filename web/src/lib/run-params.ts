@@ -1,3 +1,4 @@
+import { validNoisePlan, type NoisePlan } from "./dialogue-noise";
 import { spawnSync } from "child_process";
 import path from "path";
 import { pythonChildEnv } from "./python-env";
@@ -24,6 +25,7 @@ export type CaptureBackend = "scrcpy" | "screenrecord";
 
 /** Flat overrides the console can pass for a single job (not written to device.yaml). */
 export type RunParamOverrides = {
+  dialogue_noise?: NoisePlan;
   dialogue_barge?: BargePlan;
   dialogue_environment?: string;
   dialogue_voiceprint?: boolean;
@@ -221,6 +223,10 @@ export function sanitizeOverrides(input: RunParamOverrides | null | undefined): 
   if (typeof input.dialogue_case_video === "boolean") out.dialogue_case_video = input.dialogue_case_video;
   if (typeof input.dialogue_environment === "string" && /^(?:builtin|[0-9a-f]{64})$/.test(input.dialogue_environment))
     out.dialogue_environment = input.dialogue_environment;
+  if (validNoisePlan(input.dialogue_noise)) {
+    const {kind, language, snrDb, numbers} = input.dialogue_noise;
+    out.dialogue_noise = {kind, language, snrDb, numbers: [...numbers].sort((a,b) => a-b)};
+  }
   if (validBargePlan(input.dialogue_barge)) {
     const {policy, turns, delayMs, windowMs} = input.dialogue_barge;
     out.dialogue_barge = {policy, turns, delayMs, windowMs};

@@ -15,6 +15,7 @@ class DialogueRound:
     input_text: str
     source_row: int
     metadata: dict[str, Any]
+    noise_mix: dict[str, Any] | None = None
 
 
 @dataclass

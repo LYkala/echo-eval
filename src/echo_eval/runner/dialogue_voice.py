@@ -21,6 +21,7 @@ from echo_eval.runner.dialogue_text import (compact, joined_parts, merge_final_p
                                             text_events, utf16_length)
 from echo_eval.runner.voice_clock import device_event_ms
 
+from echo_eval.cases import dialogue_noise
 from echo_eval.cases.dialogue_cases import load_dialogue_cases
 from echo_eval.cases.voice_assets import audio_file, validate_assets
 from echo_eval.config import load_config, REPO_ROOT
@@ -1248,6 +1249,8 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                   acoustic_review="pending", actions=[])
     if before_question:
         result["stage_timings_ms"] = timings
+    if getattr(row, "noise_mix", None):
+        result["noise_mix"] = row.noise_mix
     result["language"] = row.metadata.get("language") or "zh"
     result["speech_onset_ms"] = row.metadata.get("speechOnsetMs")
     result["speech_annotation_method"] = row.metadata.get("speechAnnotationMethod")
@@ -2931,6 +2934,9 @@ def write_results_csv(batch, cases, records, stopped):
 
 def load_batch(args):
     cases = load_dialogue_cases(args.excel)
+    noise = getattr(args, "noise", None)
+    if noise:
+        assignment = dialogue_noise.allocate(cases, noise)
     if args.case_id:
         ids = {v.strip() for v in args.case_id.split(",") if v.strip()}
         missing = ids.difference(c.case_id for c in cases)
@@ -2948,6 +2954,12 @@ def load_batch(args):
     if plan and not any(dialogue_barge.targets(case, plan) for case in cases):
         raise ValueError("所选用例无可插话轮次，请选择多轮用例并核对打断设置")
     validate_assets(cases, args.audio_dir or args.excel.parent)
+    if noise:
+        print(f"问句混噪 · {noise['kind']} · {noise['snrDb']} dB · 正在准备音频", flush=True)
+        mixed = args.mixed_dir
+        dialogue_noise.prepare_questions(cases, assignment, noise, args.audio_dir or args.excel.parent,
+                                         args.noise_cache, mixed)
+        args.audio_dir = mixed
     return cases
 
 

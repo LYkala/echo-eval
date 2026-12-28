@@ -1449,12 +1449,13 @@ export function createAndStartJob(opts: {
     delete params.asr_semantic_enabled;
   }
   if (taskType !== "dialogue-voice") {
+    if (params.dialogue_noise) throw new Error("问句混噪仅适用于主对话语音任务");
     if (params.dialogue_barge) throw new Error("端侧打断仅适用于主对话语音任务");
     delete params.dialogue_voiceprint;
     delete params.voiceprint_grouping;
   }
   const targetAgentId = cloudMode()
-    ? selectReadyCloudAgent(opts.agentId, { s50Environment: !!params.dialogue_environment, dialogueBarge: !!params.dialogue_barge, voiceprintBatch: params.dialogue_voiceprint === true,
+    ? selectReadyCloudAgent(opts.agentId, { s50Environment: !!params.dialogue_environment, dialogueBarge: !!params.dialogue_barge, dialogueNoise: !!params.dialogue_noise, voiceprintBatch: params.dialogue_voiceprint === true,
         wakeCheckControl: needsWakeCheckControl({ taskType, backend, params }) })
     : undefined;
   if (opts.background && !supportsBackgroundPlan(opts.background, targetAgentId ? getAgentState(targetAgentId) : undefined)) {
@@ -1645,12 +1646,14 @@ function rerunTargetAgent(job: JobMeta): string {
   const wakeCheckControl = needsWakeCheckControl(job);
   const voiceprintBatch = job.params?.dialogue_voiceprint === true;
   const dialogueBarge = !!job.params?.dialogue_barge;
+  const dialogueNoise = !!job.params?.dialogue_noise;
   if (job.params?.dialogue_environment) {
     requireRelease(job.params.dialogue_environment);
-    return selectReadyCloudAgent(agentId,{s50Environment:true, wakeCheckControl, voiceprintBatch, dialogueBarge});
+    return selectReadyCloudAgent(agentId,{s50Environment:true, wakeCheckControl, voiceprintBatch, dialogueBarge, dialogueNoise});
   }
-  if (!agentId) return selectReadyCloudAgent(undefined, { wakeCheckControl, voiceprintBatch, dialogueBarge });
-  const state = wakeCheckControl || voiceprintBatch || dialogueBarge ? getAgentState(agentId) : null;
+  if (!agentId) return selectReadyCloudAgent(undefined, { wakeCheckControl, voiceprintBatch, dialogueBarge, dialogueNoise });
+  const state = wakeCheckControl || voiceprintBatch || dialogueBarge || dialogueNoise ? getAgentState(agentId) : null;
+  if (dialogueNoise && !state?.dialogueNoise) throw new Error("重跑混噪任务前请连接支持此功能的新版 Agent");
   if (dialogueBarge && !state?.dialogueBarge) throw new Error("重跑端侧打断前请连接支持此功能的新版 Agent");
   if (voiceprintBatch && state && !state.voiceprintBatch) {
     throw new Error("重跑前请更新现场 Agent 并准备声纹注册音频");

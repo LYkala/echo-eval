@@ -1,3 +1,4 @@
+import { describeNoise } from "@/lib/dialogue-noise";
 import { AudioLines, Camera, FileText, ListChecks, MessageSquareText } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -190,6 +191,10 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
             </div>
             {attempt !== latest.attempt && <CaptureSummary dir={dir} />}
             <DialogueDiagnostics dir={dir} />
+            {job.params?.dialogue_noise && <section className="rounded-lg border bg-muted/30 p-3 text-sm">
+              <h4 className="font-semibold">问句混噪 · {describeNoise(job.params.dialogue_noise)}</h4>
+              <p>信噪比按合成音频计算。逐轮可回听实际送播问句和现场录音。</p>
+            </section>}
             <InterruptionSummary dir={dir} job={job} />
             {!overview &&
               (metrics.length > 0 ? (
@@ -339,6 +344,13 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                     {reason && <p>问答 · {reason}</p>}
                   </div>
                 )}
+                {turn.noise && <div className="space-y-2 rounded-lg border p-3 text-sm">
+                  <p>问句混噪 · {turn.noise.assetName} · 合成信噪比 {turn.noise.measuredSnrDb} dB · 整体增益 {turn.noise.gainDb} dB
+                    {" · "}{turn.noise.region === "annotated_speech" ? "按人声标注计量" : "按整段计量"}</p>
+                  {turn.mixed !== undefined && <audio controls preload="none" className="h-10 w-full"
+                    aria-label={`第 ${turn.n} 轮混噪问句`}
+                    src={base + "question.wav?" + new URLSearchParams({case: caseId, turn: turn.mixed})} />}
+                </div>}
                 {turn.barge && <Interruption row={turn.barge} />}
                 {turn.asrState && (
                   <p className="text-sm text-muted-foreground">

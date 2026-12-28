@@ -1,6 +1,8 @@
 "use client";
 
 import { DialogueSequencePicker, SequenceLinks, languageNames } from "@/components/dialogue-sequence";
+import { DialogueNoisePicker } from "@/components/dialogue-noise-picker";
+import { validNoisePlan, type NoisePlan } from "@/lib/dialogue-noise";
 import type { DialogueStep } from "@/lib/dialogue-sequence";
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -337,6 +339,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
   const [voiceVideo, setVoiceVideo] = useState("agent");
   const [voiceprintGrouping, setVoiceprintGrouping] = useState("auto");
   const [voiceprint, setVoiceprint] = useState(false);
+  const [noise, setNoise] = useState<NoisePlan>();
   const [bargePolicy, setBargePolicy] = useState("off");
   const [bargeTurns, setBargeTurns] = useState("2");
   const [bargeDelay, setBargeDelay] = useState("3000");
@@ -1371,6 +1374,11 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
       setMsg("请确认新版 Agent 已在线，启用 ADB 唤醒并关闭声纹注册，或关闭自动切换。");
       return;
     }
+    const mix = !demo && cloud && voiceSelected ? noise : undefined;
+    if (mix && (!validNoisePlan(mix) || !selectedAgent?.dialogueNoise)) {
+      setMsg("请检查混噪信噪比并选择支持问句混噪的新版 Agent。");
+      return;
+    }
     const barge = !demo && cloud && voiceSelected && bargePolicy !== "off" ? {
       policy: bargePolicy, delayMs: Number(bargeDelay), windowMs: Number(bargeWindow),
       turns: bargePolicy === "specified" ? bargeTurns.trim().split(/[，,\s]+/).map(Number) : [],
@@ -1429,6 +1437,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                   ...(!voiceSelected && !params.use_text_interface ? { wake_enabled: params.wake_enabled } : {}),
                   ...(!voiceSelected && wakeActive ? { wake_check_enabled: params.recording_enabled && params.wake_check_enabled } : {}),
                   ...(cloud && voiceSelected && !byLanguage && voiceprint ? {dialogue_voiceprint: true, voiceprint_grouping: voiceprintGrouping} : {}),
+                  ...(mix ? {dialogue_noise: mix} : {}),
                   ...(barge ? {dialogue_barge: barge} : {}),
                   ...(cloud && voiceSelected && !byLanguage && environment ? {dialogue_environment:environment} : {}),
                   ...(cloud && voiceSelected ? {dialogue_adb_wake: byLanguage || dialogueAdbWake} : {}),
@@ -2159,7 +2168,7 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                 />
               </div>}
               {voiceSelected ? <div className={byLanguage ? "space-y-2 sm:col-span-2" : "space-y-2"}>
-                <p className="text-sm">主对话语音批测使用数据集原声。现场 Agent 录音并评分，数据按轮回传。</p>
+                <p className="text-sm">默认播放数据集原声。可按问句叠加背景噪声，现场 Agent 录音并逐轮回传结果。</p>
                 {cloud && <>
                   <label className="flex items-center gap-2 text-sm font-medium">
                     <input type="checkbox" role="switch" checked={byLanguage || dialogueAdbWake} disabled={byLanguage}
@@ -2186,6 +2195,9 @@ export function ConsoleClient({ section, cloud = false }: { section: ConsoleSect
                       : environment ? "仅限授权测试机和单语集。开测前按需换包、切语言、自动同意已核验的首次提示并试唤醒。任务后尝试恢复原包和语言，保留协议选择。需 ADB 唤醒，暂不与声纹注册同开。"
                       : "默认保留原流程。中文用中国包，英语和埃及阿语共用埃及包。"}</p>
                   </div>}
+                  <DialogueNoisePicker plan={noise} change={setNoise} supported={selectedAgent?.dialogueNoise}
+                    datasetId={byLanguage ? languageSteps[0]?.datasetId || "" : datasetId}
+                    caseId={byLanguage ? languageSteps[0]?.caseId || "" : caseId} busy={!!busy} />
                   <fieldset className="space-y-2 rounded-lg border bg-muted/30 p-3">
                     <Label htmlFor="barge-policy">端侧打断测试</Label>
                     <select id="barge-policy" className="w-full rounded border bg-background p-2" value={bargePolicy}

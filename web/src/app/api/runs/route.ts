@@ -1,3 +1,4 @@
+import { validNoisePlan } from "@/lib/dialogue-noise";
 import { validateDialogueSequence } from "@/lib/dialogue-sequence";
 import { NextResponse } from "next/server";
 import { validAgentId } from "@/lib/cloud-agent-config";
@@ -133,6 +134,9 @@ export async function POST(req: Request) {
   }
   if (body.params?.dialogue_voiceprint !== undefined && typeof body.params.dialogue_voiceprint !== "boolean") {
     return NextResponse.json({error: "无效的声纹注册开关"}, {status: 400});
+  }
+  if (body.params?.dialogue_noise !== undefined && (body.demo || !cloudMode() || !validNoisePlan(body.params.dialogue_noise))) {
+    return NextResponse.json({error: "请检查混噪类型、素材编号和信噪比（-20 至 40 dB）"}, {status: 400});
   }
   if (body.params?.dialogue_barge !== undefined && !validBargePlan(body.params.dialogue_barge)) {
     return NextResponse.json({error: "打断设置无效，请检查轮次、插话延时和判定窗口"}, {status: 400});

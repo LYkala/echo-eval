@@ -1,8 +1,11 @@
 """Run the existing voice capture and score engines on the assigned Windows desktop."""
 import argparse
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 import sys
 from pathlib import Path
 
+from echo_eval.cases import dialogue_noise
 from echo_eval.config import REPO_ROOT, load_config
 from echo_eval.judge.dialogue_quality import default_config
 from echo_eval.judge.model_config import find_model_config_path
@@ -22,7 +25,11 @@ def main():
     # Tasks queued before the wake switch used voice with an ADB fallback.
     parser.add_argument("--wake-mode", choices=("adb", "voice", "auto"), default="auto")
     parser.add_argument("--barge", type=parse_plan, help="端侧主动打断任务参数")
+    parser.add_argument("--noise", type=dialogue_noise.parse_plan)
+    parser.add_argument("--noise-cache", type=Path)
     args = parser.parse_args()
+    if args.noise and not args.noise_cache:
+        parser.error("混噪缺少素材目录")
     args.voiceprint_dir = REPO_ROOT / "artifacts" / "voiceprints" if args.voiceprint else None
     cfg = load_config(args.config)
     args.serial, args.adb = cfg.adb.resolved_serial, cfg.adb.adb_path
@@ -43,7 +50,9 @@ def main():
     args.turn_wait_seconds = TURN_WAIT_SECONDS
     args.wait_for_quality = True
     args.quality_model_config = find_model_config_path() or default_config()
-    with voice_serial_lock(args.serial):
+    with voice_serial_lock(args.serial), ExitStack() as resources:
+        if args.noise:
+            args.mixed_dir = Path(resources.enter_context(TemporaryDirectory(prefix="mixed-", dir=args.output.parent)))
         return run(args)
 
 

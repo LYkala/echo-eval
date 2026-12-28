@@ -124,6 +124,22 @@ def verify():
             dialogue_stop.stop_kind(close, events[:-1]) != "interrupted"):
         raise RuntimeError("会话收尾与中途打断的区分失败")
     print("混合批次恢复与自然收尾检查通过，已核对插话保护和中途打断。")
+    from array import array
+    import wave
+    from tempfile import TemporaryDirectory
+    from echo_eval.cases import dialogue_noise
+    from echo_eval.runner.noise_mix import mix, read_pcm
+    with TemporaryDirectory() as folder:
+        source, target = Path(folder)/"input.wav", Path(folder)/"mixed.wav"
+        with wave.open(str(source), "wb") as audio:
+            audio.setparams((1, 2, 24000, 0, "NONE", ""))
+            audio.writeframes(array("h", [3000,-3000]*1200).tobytes())
+        noise = mix(source, target, array("h", [200,500,-450]), {}, 5)
+        pcm, rate = read_pcm(target)
+        if (len(dialogue_noise.catalog()["assets"]) != 62 or rate != 24000 or len(pcm) != 2400
+                or abs(noise["measuredSnrDb"] - 5) > .01):
+            raise RuntimeError("问句混噪检查失败")
+    print("问句混噪自检通过，已核对 62 条素材清单、24 kHz 问句时长与合成信噪比。")
     from echo_eval.s50_local.__main__ import check as check_environment
     from echo_eval.s50_local.releases import available
     from echo_eval.s50_local.cloud import pending

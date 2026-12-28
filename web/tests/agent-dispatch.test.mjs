@@ -61,6 +61,8 @@ async function connect(agentId) {
   await post("heartbeat");
   post.apk = (job, claim) => download(new Request("http://localhost/api/agent?" +
     new URLSearchParams({ kind: "assistant-apk", job, claim }), { headers }));
+  post.noise = (job, name) => download(new Request("http://localhost/api/agent?" +
+    new URLSearchParams({kind:"dialogue-noise",job:job.id,claim:job.claimId,name}),{headers}));
   post.fixture = (job, claim, name) => download(new Request("http://localhost/api/agent?" +
     new URLSearchParams({kind:"s50-release",job,claim,name}),{headers}));
   return post;
@@ -982,3 +984,38 @@ test("English closing receipt controls Arabic handover even with all results pre
     else {assert.equal(next.caseId,"ar1");await finishLanguage(a,next)}
   }
 })
+
+test("noise requires capable Agent and current claim, including reruns and manual selections", async t => {
+  const {a,b} = await devices(t);
+  await dataset("dialogue-voice");
+  await dataset("sec-control");
+  const root = process.env.ECHO_EVAL_ROOT;
+  process.env.S50_NOISE_DIR = root;
+  await writeFile(path.join(root,"en-female-speech-03.wav"),"noise");
+  const send = (plan, datasetId="dialogue-voice") => runs.POST(request({
+    agentId:"s50-a", datasetId, backend:"mock", params:{dialogue_noise:plan},
+  }));
+  const plan = {kind:"opposite", language:"en", numbers:[3,7], snrDb:0};
+  for (const invalid of [null,{},true,{...plan,numbers:[0]}, {...plan,numbers:[3,3]}, {...plan,language:"cn"},
+    {...plan,kind:"vacuum-cleaner"},{...plan,snrDb:"0"},{...plan,snrDb:41},{...plan,kind:"../x"}]) {
+    assert.equal((await send(invalid)).status,400);
+  }
+  assert.equal((await send(plan)).status,409);
+  const caps = {dialogueNoise:true};
+  await a("heartbeat",caps);
+  assert.equal((await send(plan,"sec-control")).status,409);
+  assert.equal((await send({...plan,numbers:[7,3]})).status,200);
+  assert.equal((await a("claim")).job,null);
+  const {job} = await a("claim",caps);
+  assert.deepEqual(job.params.dialogue_noise,plan);
+  const name = "en-female-speech-03";
+  assert.equal(await (await a.noise(job,name)).text(),"noise");
+  assert.notEqual((await b.noise(job,name)).status,200);
+  for (const wrong of ["../"+name,"en-male-speech","male-speech-03","kitchen-sink","en-female-speech-05"]) {
+    assert.equal((await a.noise(job,wrong)).status,404);
+  }
+  await a("finish",{id:job.id,claimId:job.claimId,stopped:true});
+  assert.notEqual((await a.noise(job,name)).status,200);
+  await a("heartbeat");
+  assert.match((await (await rerun(job.id)).json()).error,/混噪/);
+});

@@ -43,6 +43,8 @@ def note_for(record):
             notes.append(f"端侧日志 {label} {timing[key]} ms")
     if asr.get("status")=="scored":
         notes.append("ASR 推定归属" if asr.get("ownership") else "ASR 正文终稿")
+    if mix := record.get("noise_mix"):
+        notes.append(f"问句混噪 {mix['assetName']}，合成信噪比 {mix['measuredSnrDb']} dB，增益 {mix['gainDb']} dB")
     if record.get("reply_anomaly"):
         notes.append("回复异常 · " + record["reply_anomaly"])
     if record.get("reply_basis"):
@@ -156,6 +158,11 @@ def write_table(out, records, summary):
     counts = [character_counts(record) for record in records]
     rows = [cells(record, pair) for record, pair in zip(records, counts)]
     wave_fields = WAVE_COLUMNS if summary.get("waveform_candidates") else {}
+    noise_fields = {}
+    if any(r.get("noise_mix") for r in records):
+        noise_fields = {"assetName": "干扰素材", "assetId": "干扰素材编号", "snrDb": "目标信噪比(dB)",
+                        "measuredSnrDb": "合成信噪比(dB)", "gainDb": "整体增益(dB)",
+                        "region": "信噪比计量区间", "mixedSha256": "混音SHA256"}
     barge_fields = {}
     barge_details = {}
     if any(r.get("barge") for r in records):
@@ -175,7 +182,7 @@ def write_table(out, records, summary):
                          *(f"端侧日志 {label}（ms）" for label in SDK_INTERVALS.values()), *barge_fields.values(),
                          *(dialogue_qa.VERDICT_COLUMNS if verdicts else ()),
                          *(dialogue_asr_tail.COLUMNS if asr_tail else ()), *barge_details.values(),
-                         *(f"波形候选 {name}(ms)" for name in wave_fields.values())])
+                         *(f"波形候选 {name}(ms)" for name in wave_fields.values()), *noise_fields.values()])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
             basis = ("推定·"+asr["ownership"]["basis"] if asr.get("ownership") else "本轮正文终稿") if asr["status"]=="scored" else ""
@@ -188,7 +195,8 @@ def write_table(out, records, summary):
                                if verdicts),
                              *(dialogue_asr_tail.cells(record) if asr_tail else ()),
                              *(record.get("barge", {}).get(key) for key in barge_details),
-                             *((record["timing"].get("waveform_review") or {}).get(key) for key in wave_fields)])
+                             *((record["timing"].get("waveform_review") or {}).get(key) for key in wave_fields),
+                             *(record.get("noise_mix", {}).get(k) for k in noise_fields)])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""

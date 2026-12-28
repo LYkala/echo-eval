@@ -231,6 +231,9 @@ def case_rows(client: CloudClient, job: dict, folder: Path, progress: dict, done
                     len(rel.parts) == 2 and rel.parts[0] in MEDIA_DIRS and file.suffix.lower() in {".jpg", ".jpeg", ".png", ".wav"}
                 ) or re.fullmatch(r"utterance_logs/step-[1-9][0-9]*\.log", rel.as_posix()) is not None
                 allowed = TURN_FILE.fullmatch(rel.as_posix()) if job.get("taskType") == "dialogue-voice" else legacy
+                if (job.get("taskType") == "dialogue-voice" and (job.get("params") or {}).get("dialogue_noise")
+                        and re.fullmatch(r"(?:turn-\d+/)?steps/question\.wav", rel.as_posix())):
+                    allowed = True
                 upload_name = rel.as_posix()
                 # A case-level voice.json marks a started case on the server.
                 # Keep preflight evidence under turn-1, including single-turn cases.
@@ -366,6 +369,14 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
             args.append("--voiceprint")
             if grouping := job["params"].get("voiceprint_grouping"):
                 args.extend(["--voiceprint-grouping", grouping])
+        noise = (job.get("params") or {}).get("dialogue_noise")
+        if noise is not None:
+            from echo_eval.cases.dialogue_noise import fetch_assets, parse_plan
+            plan = parse_plan(noise)
+            cache = folder.parent.parent / "noise-assets"
+            agent_log("正在校验本次问句的背景噪声。")
+            fetch_assets(client, job, dataset, cache, plan)
+            args.extend(["--noise", json.dumps(plan, separators=(",", ":")), "--noise-cache", str(cache)])
         barge = (job.get("params") or {}).get("dialogue_barge")
         if barge is not None:
             args.extend(["--barge", json.dumps(barge, separators=(",", ":"))])
@@ -1063,6 +1074,7 @@ def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_i
     return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None,
                        **({"s50Environment": True} if available() else {}),
                        envCheckSupported=True, voiceBatch=os.name == "nt", dialogueBarge=os.name == "nt",
+                       dialogueNoise=os.name == "nt",
                        voiceprintBatch=os.name == "nt" and (REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                        agentTask=True, agentTaskCoverage=True, agentTaskOptions=True,
                        wakeCheckControl=True, resumableRun=True, liveExperience=True, assistantUpdateSupported=True,

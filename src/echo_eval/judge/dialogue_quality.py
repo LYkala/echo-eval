@@ -493,6 +493,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             inferred_snapshot = True
                             r.update(reply=reply, reply_basis="推定·播放器排空、录音尾静音与末次非终稿字幕")
                             audio_caption = ""
+                    if meta.get("noise_mix"):
+                        r["noise_mix"] = meta["noise_mix"]
                     if meta.get("barge"):
                         r["barge"] = meta["barge"]
                     if with_qa:

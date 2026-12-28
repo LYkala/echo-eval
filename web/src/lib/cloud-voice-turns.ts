@@ -51,6 +51,7 @@ type Capture = LogMeta & {
   question_device_start_ms?: number; speech_offset_ms?: string | number;
   window_diagnostics?: {asr_log?: string; timing_log_setup?: string};
   barge?: unknown;
+  noise_mix?: {assetName?: string; measuredSnrDb?: number; gainDb?: number; region?: string};
   rounds?: Capture[]; question_event_index?: number; question_playback_completed?: boolean;
   note?: string; match_status?: string;
 };
@@ -142,6 +143,9 @@ export function readVoiceCase(attemptDir: string, caseId: string) {
       captions: !reply && !reviewReply && !interruptedCaption && turnDir && typeof meta?.question_event_index === "number" && meta?.question_playback_completed !== false
         ? finalWindowCaption(logEvents, meta.question_event_index) : "",
       score, note: score?.["备注"] || row?.["说明"] || meta?.note,
+      noise: typeof meta?.noise_mix?.assetName === "string" && Number.isFinite(meta.noise_mix.measuredSnrDb)
+        && Number.isFinite(meta.noise_mix.gainDb) ? meta.noise_mix : undefined,
+      mixed: turnDir && fs.existsSync(path.join(turnDir, "steps", "question.wav")) ? folder : undefined,
       status: row?.["测试执行"] || row?.["执行状态"], audio: turnDir && fs.existsSync(path.join(turnDir, "steps", "microphone.wav")) ? folder : undefined,
     };
   });

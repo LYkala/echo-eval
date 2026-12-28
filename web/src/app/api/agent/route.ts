@@ -21,6 +21,7 @@ import { agentHasActiveJob, confirmResumableRun, jobDir, listActiveRemoteJobs, m
 import { repoRoot, webDataRoot } from "@/lib/paths";
 import { runPythonSettings } from "@/lib/python-settings";
 import { needsWakeCheckControl } from "@/lib/run-wake-check";
+import { permitsNoise } from "@/lib/dialogue-noise";
 import { asset as releaseAsset, builtinAsset } from "@/lib/s50-releases";
 import { scoringSignal } from "@/lib/voice-scoring";
 
@@ -45,7 +46,7 @@ function agentFor(req: Request): string | null {
 function queuedForAgent(
   job: JobMeta,
   agentId: string,
-  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "s50Environment" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate">,
+  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "dialogueNoise" | "s50Environment" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate">,
 ): boolean {
   const { status, remote, taskType, agentTask } = job;
   const due = status === "scheduled" && remote?.targetAgentId === agentId && startWindow(job.scheduledAt) === "due";
@@ -53,6 +54,7 @@ function queuedForAgent(
     (taskType !== "agent-task" || (capabilities.agentTask === true && (!agentTask?.selection || capabilities.agentTaskCoverage === true))) &&
     (!(agentTask?.options?.goal || agentTask?.options?.useTextInterface === false) || capabilities.agentTaskOptions === true) &&
     (!job.params?.dialogue_environment || capabilities.s50Environment === true) &&
+    (!job.params?.dialogue_noise || capabilities.dialogueNoise === true) &&
     (!job.params?.dialogue_barge || capabilities.dialogueBarge === true) &&
     (!job.params?.dialogue_voiceprint || capabilities.voiceprintBatch === true) &&
     (!needsWakeCheckControl(job) || capabilities.wakeCheckControl === true) &&
@@ -255,6 +257,7 @@ export async function POST(req: Request) {
     const deviceOk = body.deviceOk === true;
     const capabilities = {
       s50Environment: body.voiceBatch === true && body.s50Environment === true,
+      dialogueNoise: body.voiceBatch === true && body.dialogueNoise === true,
       dialogueBarge: body.voiceBatch === true && body.dialogueBarge === true,
       voiceprintBatch: body.voiceBatch === true && body.voiceprintBatch === true,
       agentTask: body.agentTask === true,
@@ -496,7 +499,14 @@ export async function GET(req: Request) {
     return json({ error: "任务式评测没有该资源" }, 404);
   }
   let file: string;
-  if (kind === "s50-release") {
+  if (kind === "dialogue-noise") {
+    const plan = job.params?.dialogue_noise;
+    if (job.taskType !== "dialogue-voice" || !plan || !name || !permitsNoise(plan, name))
+      return json({error: "本任务未绑定该背景噪声"}, 404);
+    const root = process.env.S50_NOISE_DIR || "/opt/VoxTest/voxtest/household_noise";
+    file = path.join(root, name + ".wav");
+    if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) return json({error: "噪声素材不可用"}, 404);
+  } else if (kind === "s50-release") {
     const version = job.params?.dialogue_environment;
     const item = job.taskType === "dialogue-voice" && version && (name?.startsWith("builtin-")
       ? builtinAsset(name) : releaseAsset(version, name));
@@ -530,7 +540,7 @@ export async function PUT(req: Request) {
   const taskImage = agentTask && caseId === "agent-task" ? agentTaskImagePath(job, name) : null;
   const batchFile = voice && /^batch\/(?:summary\.json|turn_results\.csv|batch_results\.csv|quality\/(?:turns\.csv|turns\.html|ASR待复核\.csv|summary\.json))$/.test(name);
   const permitted = agentTask ? taskImage !== null && !empty
-    : voice ? name === "capture.mp4" || name === "capture-status.json" || batchFile || /^(?:turn-\d+\/)?(?:voice\.json|timeline\.json|s50-events\.log|steps\/microphone\.wav)$/.test(name)
+    : voice ? (!!job.params?.dialogue_noise && /^(?:turn-\d+\/)?steps\/question\.wav$/.test(name)) || name === "capture.mp4" || name === "capture-status.json" || batchFile || /^(?:turn-\d+\/)?(?:voice\.json|timeline\.json|s50-events\.log|steps\/microphone\.wav)$/.test(name)
     : evidenceNames.test(name);
   if (!caseId || caseId.length > 250 || !permitted || name.includes("..") ||
       (!req.body && !empty) || !/^[a-f0-9]{64}$/.test(sha)) {
