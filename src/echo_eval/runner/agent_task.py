@@ -287,7 +287,8 @@ def _ask_vision(
 
     content = [{"type": "text", "text": json.dumps(context, ensure_ascii=False)}]
     content.extend(
-        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encode_image(str(path))}"}}
+        {"type": "image_url", "image_url": {"url": "data:image/" +
+            ("jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "png") + f";base64,{encode_image(str(path))}"}}
         for path in images
     )
     timeout = min(120.0, max(5.0, float(config.get("timeout_sec") or config.get("timeout") or 75)))

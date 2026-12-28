@@ -19,6 +19,7 @@ from echo_eval.judge.model_config import find_model_config_path
 from echo_eval.judge.service import JudgeError, judge_images, resolve_backend
 from echo_eval.precondition import CalibrateError, calibrate_dataset
 from echo_eval.runner.excel_runner import run_excel
+from echo_eval.runner.module_realtime import run_module_realtime
 from echo_eval.stimulus.audio import AudioPlayError, _resolve_ffplay
 from echo_eval.stimulus.tts import TtsError
 
@@ -239,6 +240,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         f"backend={args.backend} fail_fast={args.fail_fast}"
     )
     try:
+        if getattr(args, "module_realtime", False):
+            return run_module_realtime(args.excel, args.config, case_id)
         summary = run_excel(
             args.excel,
             config_path=args.config,
@@ -477,6 +480,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="不抽帧（仍会录屏；评判需要帧时不要加）",
     )
+    p_run.add_argument("--module-realtime", action="store_true", help="用视觉 Agent 实时执行模块测试集")
     p_run.set_defaults(func=cmd_run)
 
     return parser

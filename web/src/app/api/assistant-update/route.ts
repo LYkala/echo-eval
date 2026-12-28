@@ -10,6 +10,7 @@ import { rejectCloudAdmin } from "@/lib/cloud-admin";
 import { validAgentId } from "@/lib/cloud-agent-config";
 import { cloudMode } from "@/lib/cloud-mode";
 import { agentHasActiveJob } from "@/lib/jobs";
+import { activeModuleScan } from "@/lib/module-scan-store";
 import { liveBusy } from "@/lib/live-session";
 
 export const runtime = "nodejs";
@@ -22,7 +23,7 @@ function available(agentId: string, ip: string | null) {
   if (!state.assistantUpdateSupported) return error("请先更新并重启笔记本 Agent");
   if ((state.s50Ip ?? null) !== ip) return error("S50 地址已变化，请刷新后重新确认设备");
   if (pendingUpdate(agentId)) return error("该设备已有语音助手更新进行中");
-  if (agentHasActiveJob(agentId, true) || liveBusy(agentId) || pendingAgentEnvCheck(agentId, state.connectionId)) {
+  if (agentHasActiveJob(agentId, true) || liveBusy(agentId) || pendingAgentEnvCheck(agentId, state.connectionId) || activeModuleScan(agentId)) {
     return error("该设备有测试任务、实时体验或环境检查，请结束后再更新");
   }
   return state.connectionId;

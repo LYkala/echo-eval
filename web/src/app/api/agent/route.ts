@@ -21,6 +21,8 @@ import { agentHasActiveJob, confirmResumableRun, jobDir, listActiveRemoteJobs, m
 import { repoRoot, webDataRoot } from "@/lib/paths";
 import { runPythonSettings } from "@/lib/python-settings";
 import { needsWakeCheckControl } from "@/lib/run-wake-check";
+import { acceptModuleFrame, activeModuleScan, interruptModuleScan, modulePackageValid, saveModuleScan } from "@/lib/module-scan-store";
+import { generateModuleRun } from "@/lib/module-testing";
 import { permitsNoise } from "@/lib/dialogue-noise";
 import { asset as releaseAsset, builtinAsset } from "@/lib/s50-releases";
 import { scoringSignal } from "@/lib/voice-scoring";
@@ -46,13 +48,14 @@ function agentFor(req: Request): string | null {
 function queuedForAgent(
   job: JobMeta,
   agentId: string,
-  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "dialogueNoise" | "s50Environment" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate">,
+  capabilities: Pick<AgentState, "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "dialogueNoise" | "s50Environment" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate" | "moduleRealtimeSupported">,
 ): boolean {
   const { status, remote, taskType, agentTask } = job;
   const due = status === "scheduled" && remote?.targetAgentId === agentId && startWindow(job.scheduledAt) === "due";
   return (status === "queued" || due) && !!remote && !remote.command &&
     (taskType !== "agent-task" || (capabilities.agentTask === true && (!agentTask?.selection || capabilities.agentTaskCoverage === true))) &&
     (!(agentTask?.options?.goal || agentTask?.options?.useTextInterface === false) || capabilities.agentTaskOptions === true) &&
+    (!job.moduleRealtime || capabilities.moduleRealtimeSupported === true) &&
     (!job.params?.dialogue_environment || capabilities.s50Environment === true) &&
     (!job.params?.dialogue_noise || capabilities.dialogueNoise === true) &&
     (!job.params?.dialogue_barge || capabilities.dialogueBarge === true) &&
@@ -183,6 +186,7 @@ export async function POST(req: Request) {
     disconnectAgentState(agentId, connectionId);
     interruptAgentEnvCheck(agentId, connectionId);
     interruptUpdate(agentId, connectionId);
+    interruptModuleScan(agentId, connectionId);
     return json({ ok: true });
   }
   if (body.action === "confirm-run") {
@@ -207,6 +211,11 @@ export async function POST(req: Request) {
       assistantUpdateId: update.status === "queued" && update.connectionId === connectionId &&
         state.assistantUpdateSupported && state.deviceOk ? update.id : undefined,
     });
+    const moduleScan = activeModuleScan(agentId);
+    if (moduleScan) return json({ ready: false, command: null,
+      moduleScanId: moduleScan.status === "queued" && moduleScan.connectionId === connectionId &&
+        state.moduleScanSupported && state.moduleRealtimeSupported && state.deviceOk ? moduleScan.id : undefined,
+    });
     const jobs = listActiveRemoteJobs(agentId);
     const active = jobs.find((job) => job.status === "running" || job.remote?.forceStopPending);
     const ownJob = active?.remote?.agentId === agentId ? active : undefined;
@@ -218,6 +227,38 @@ export async function POST(req: Request) {
       envCheckId: !ownJob && check?.status === "queued" ? check.id : undefined,
     });
   }
+  if (["module-claim", "module-frame", "module-finish"].includes(body.action)) {
+    const state = getAgentState(agentId);
+    const scan = activeModuleScan(agentId);
+    if (state?.connectionId !== connectionId || !state.moduleScanSupported || !scan || scan.id !== body.id || scan.connectionId !== connectionId) {
+      return lostClaim();
+    }
+    if (body.action === "module-claim") {
+      if (scan.status !== "queued" || !state.deviceOk || agentHasActiveJob(agentId) || liveBusy(agentId) ||
+          pendingUpdate(agentId) || pendingAgentEnvCheck(agentId, connectionId)) return lostClaim();
+      scan.status = "scanning";
+      saveModuleScan(scan, 90_000);
+      return json({ scan: { id: scan.id, app: scan.app, tab: scan.tab, packageName: scan.packageName, maxFrames: scan.maxFrames } });
+    }
+    if (scan.status !== "scanning") return lostClaim();
+    updateAgentState({ agentId, connectionId, onlineAt });
+    if (body.action === "module-frame") {
+      return acceptModuleFrame(scan, body.frame, body.image) ? json({ ok: true }) : json({ error: "模块截图格式或顺序无效" }, 400);
+    }
+    const error = typeof body.error === "string" && body.error.trim() ? body.error.trim().slice(0, 500) : undefined;
+    if (error || !scan.frameCount || !modulePackageValid(body.packageName) || (scan.packageName && scan.packageName !== body.packageName)) {
+      scan.status = "error";
+      scan.error = error || "未取得有效的模块截图或应用包名";
+      saveModuleScan(scan);
+    } else {
+      scan.packageName = body.packageName;
+      scan.complete = body.complete === true;
+      scan.status = "recognizing";
+      saveModuleScan(scan, 150_000);
+      void generateModuleRun(scan.id);
+    }
+    return json({ ok: true });
+  }
   if (["assistant-claim", "assistant-install", "assistant-finish"].includes(body.action)) {
     const state = getAgentState(agentId);
     if (state?.connectionId !== connectionId) return staleConnection();
@@ -225,7 +266,7 @@ export async function POST(req: Request) {
     if (body.action === "assistant-finish") {
       return json({ ok: finishUpdate(agentId, id, claimId, body.status, body.message) });
     }
-    if (!state.assistantUpdateSupported || !state.deviceOk || agentHasActiveJob(agentId, true) ||
+    if (!state.assistantUpdateSupported || !state.deviceOk || agentHasActiveJob(agentId, true) || activeModuleScan(agentId) ||
         liveBusy(agentId) || pendingAgentEnvCheck(agentId, connectionId)) return json({ ok: false });
     if (body.action === "assistant-claim") {
       return json({ update: claimUpdate(agentId, connectionId, id) });
@@ -239,7 +280,7 @@ export async function POST(req: Request) {
       return json({ ok: false });
     }
     if (body.action === "env-check-claim") {
-      const ok = !pendingUpdate(agentId) && !liveBusy(agentId) && !agentHasActiveJob(agentId) && claimAgentEnvCheck(agentId, connectionId, checkId);
+      const ok = !pendingUpdate(agentId) && !liveBusy(agentId) && !agentHasActiveJob(agentId) && !activeModuleScan(agentId) && claimAgentEnvCheck(agentId, connectionId, checkId);
       if (ok) console.info("[cloud-agent] environment check claimed", { at: onlineAt, agentId, checkId });
       return json({ ok });
     }
@@ -263,6 +304,8 @@ export async function POST(req: Request) {
       agentTask: body.agentTask === true,
       agentTaskCoverage: body.agentTask === true && body.agentTaskCoverage === true,
       agentTaskOptions: body.agentTaskCoverage === true && body.agentTaskOptions === true,
+      moduleScanSupported: body.moduleScanSupported === true,
+      moduleRealtimeSupported: body.moduleRealtimeSupported === true,
       wakeCheckControl: body.wakeCheckControl === true,
       backgroundS50: body.backgroundS50 === true,
       backgroundS50FixedRate: body.backgroundS50FixedRate === true,
@@ -279,7 +322,7 @@ export async function POST(req: Request) {
     if (!deviceOk) endDeviceLive(agentId, connectionId);
     if (previousDeviceOk !== deviceOk) console.info("[cloud-agent] S50 state changed", { at: onlineAt, agentId, deviceOk });
     if (body.action === "heartbeat") return json({ ok: true });
-    if (liveBusy(agentId) || pendingUpdate(agentId) || pendingAgentEnvCheck(agentId, connectionId)) return json({ job: null });
+    if (liveBusy(agentId) || pendingUpdate(agentId) || pendingAgentEnvCheck(agentId, connectionId) || activeModuleScan(agentId)) return json({ job: null });
     const jobs = listActiveRemoteJobs(agentId);
     const active = jobs.find((job) => job.status === "running" || job.remote?.forceStopPending);
     if (active) return json({ job: null, blocked: active.id });
@@ -310,6 +353,7 @@ export async function POST(req: Request) {
       id: job.id, taskType: job.taskType, datasetSha256: job.datasetSha256, caseId: job.caseId, caseIds: job.remote.caseIds, params: agentParams,
       backend: job.backend === "mock" ? "mock" : "vl", attempt: job.remote.attempt,
       claimId: job.remote.claimId,
+      ...(job.moduleRealtime ? { moduleRealtime: true } : {}),
       ...(job.background?.engine === "s50-batch" ? { background: job.background } : {}),
       ...(resumableRun ? { resumableRun: true } : {}),
       ...(job.taskType === "agent-task"

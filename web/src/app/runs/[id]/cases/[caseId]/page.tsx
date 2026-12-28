@@ -59,6 +59,7 @@ export default async function CaseDetailPage({
     input_mode?: string;
     expected?: string;
     exceptions?: string[];
+    module_view?: { format?: string; target?: string };
   } | null;
   const steps = storedCase?.steps || [];
   const textMode = storedCase?.input_mode === "text";
@@ -76,6 +77,22 @@ export default async function CaseDetailPage({
   const original = (detail.originalEvaluation as typeof evaluation)?.result_parsed;
   const mode = evaluation?.mode;
   const badgeLabel = mode === "adb_system_settings" ? "ADB" : mode === "adb_and_gui" ? "ADB / GUI" : "GUI";
+  const moduleTimeline = detail.timeline?.mode === "module_realtime" ? detail.timeline as {
+    frames: { second: number; file: string | null; requested_ms: number }[];
+    actual_title?: string;
+    navigation?: { utterance: string; file?: string }[];
+    return?: { status: string; error?: string; attempts?: { number: number; returned: boolean; file?: string; reason?: string }[] };
+  } : null;
+  const moduleFrameLabels = moduleTimeline ? Object.fromEntries([
+    ["00-before.png", "点击前"], ["99-return.png", "返回指令后"],
+    ...moduleTimeline.frames.flatMap(({ second, file, requested_ms }) => file
+      ? [[file, `点击后第 ${second} 秒（${(requested_ms / 1000).toFixed(2)} 秒发起截图）`]] : []),
+    ...(moduleTimeline.navigation ?? []).flatMap(({ utterance, file }) => file
+      ? [[file, file === "00-before.png" ? `${utterance}后找到用例` : `${utterance}后`]] : []),
+    ...(moduleTimeline.return?.attempts ?? []).flatMap(({ number, file, returned }) => file
+      ? [[file, `第 ${number} 次返回 · ${returned ? "已确认" : "未确认"}`]] : []),
+  ]) : undefined;
+  const moduleVerifyFrames = moduleTimeline?.return?.attempts?.flatMap(({ file, reason }) => file && reason ? [file] : []);
 
   return (
     <div className="animate-rise space-y-6">
@@ -121,13 +138,30 @@ export default async function CaseDetailPage({
       <Card>
         <h2 className="flex items-center gap-2 px-5 pb-3 pt-5 text-base font-semibold"><Camera className="size-4 text-primary" aria-hidden="true" />执行证据</h2>
         <CardContent>
+          {moduleTimeline && <div className="mb-4 flex flex-wrap gap-x-5 gap-y-2 text-sm">
+            {storedCase?.module_view?.format === "video" && <>
+              <span>目标视频 {storedCase.module_view.target || "—"}</span>
+              <span>实际播放 {moduleTimeline.actual_title || "未确认"}</span>
+            </>}
+            {moduleTimeline.return?.status === "returned" && <span>已返回上一级</span>}
+            {moduleTimeline.return?.status === "unconfirmed" && <span>未确认返回，已停止执行后续用例</span>}
+            {moduleTimeline.return?.status === "restore_next_case" && <span>下一条用例执行前重新定位</span>}
+            {!!moduleTimeline.navigation?.length && <span>查找用例滑动 {moduleTimeline.navigation.length} 次</span>}
+          </div>}
+          {!!moduleTimeline?.return?.attempts?.length && <ol className="mb-4 space-y-1 text-sm text-muted-foreground">
+            {moduleTimeline.return.attempts.map(({ number, returned, reason }) => <li key={number}>
+              第 {number} 次返回 · {returned ? "已确认" : "未确认"}{reason ? ` · ${reason}` : ""}
+            </li>)}
+          </ol>}
           {detail.job.mediaPurged && !detail.video && !(detail.frames || []).length ? (
             <p className="rounded-lg border bg-muted px-4 py-3 text-sm text-muted-foreground">
               已清理录屏、截帧和步骤音频。评判文字结果仍可查看。
             </p>
           ) : (
             <CaseMedia audios={detail.audios} frames={detail.frames} video={detail.video}
-              modelFrames={evaluation?.backend === "vl" && Array.isArray(evaluation.images) ? evaluation.images : undefined} />
+              frameLabels={moduleFrameLabels}
+              modelFrames={evaluation?.backend === "vl" && Array.isArray(evaluation.images)
+                ? [...new Set([...evaluation.images, ...(moduleVerifyFrames ?? [])])] : moduleVerifyFrames} />
           )}
         </CardContent>
       </Card>

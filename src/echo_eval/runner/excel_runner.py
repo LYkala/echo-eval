@@ -515,8 +515,12 @@ def _prepare_wake_attempts(
     wake_wav = steps_dir / "wake.wav"
     fallback = cache.fallback if cache is not None else None
     if fallback is not None:
+        source = Path(fallback.path)
         try:
-            shutil.copyfile(fallback.path, wake_wav)
+            if source.resolve() != wake_wav.resolve():
+                shutil.copyfile(source, wake_wav)
+            elif not wake_wav.is_file():
+                fallback = None
         except FileNotFoundError:
             fallback = None
     if fallback is None:
@@ -764,8 +768,9 @@ def _capture_one_case(
             or launch_packages.get(player_app) == mango_package
         ):
             playback_steps.add(i)
-        elif not (launch_name and launch_name == player_app) and is_video_step(
-            step.text, expected or (case.expected if i == len(case.steps) else ""), player_app
+        elif not (launch_name and launch_name == player_app) and (
+            (case.module_view is not None and case.module_view.get("format") == "video")
+            or is_video_step(step.text, expected or (case.expected if i == len(case.steps) else ""), player_app)
         ):
             video_packages[i] = launch_packages.get(player_app) or pre_info.get("opened_package") or ""
         app_package = launch_packages.get(launch_name, "")

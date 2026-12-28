@@ -9,11 +9,13 @@ export function CaseMedia({
   frames,
   video,
   modelFrames,
+  frameLabels,
 }: {
   audios: { name: string; url: string }[];
   frames: string[];
   video?: { name: string; url: string } | null;
   modelFrames?: string[];
+  frameLabels?: Record<string, string>;
 }) {
   const [idx, setIdx] = useState(0);
   const frame = frames[idx] || frames[0];
@@ -44,6 +46,7 @@ export function CaseMedia({
             <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <span className="inline-flex items-center gap-2 font-medium"><Images className="size-4 text-primary" aria-hidden="true" />截帧</span>
+                {frameName && frameLabels?.[frameName] && <span className="text-xs text-muted-foreground">{frameLabels[frameName]}</span>}
                 {modelFrames && <span className="text-xs text-muted-foreground">送模 {modelFrames.length}/{frames.length} 张</span>}
                 {submittedFrame && <span className="text-xs font-medium text-primary">当前帧已送模</span>}
               </div>

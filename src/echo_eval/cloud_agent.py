@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import hashlib
 import ipaddress
@@ -31,6 +32,7 @@ from echo_eval.desktop_session import SESSION_ENV, check_stop, publish_status, w
 from echo_eval.device.adb import AdbClient, AdbError
 from echo_eval.cloud_voice_assets import dataset_dir, scoring_progress, upload_reports, TURN_FILE
 from echo_eval.device.app_cleanup import cleanup_interrupted_job
+from echo_eval.device.module_scan import ModuleScanError, scan_module
 from echo_eval.live_agent import run_live_session, valid_session
 from echo_eval.windows_paths import extend_windows_tool_path
 from echo_eval.worker_lifetime import bind_windows_children
@@ -385,6 +387,8 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
             args.extend(["--wake-mode", "adb" if adb_wake else "voice"])
     else:
         args.extend(["run", "--config", str(device), "--excel", str(dataset), "--backend", job["backend"]])
+        if job.get("moduleRealtime"):
+            args.append("--module-realtime")
     if case_ids := job.get("caseIds"):
         selection = folder / "case-ids.json"
         selection.write_text(json.dumps(case_ids, ensure_ascii=False), encoding="utf-8")
@@ -1073,7 +1077,8 @@ def report_device(client: CloudClient, action: str, ok: bool, detail: str, s50_i
     from echo_eval.s50_local.releases import available
     return client.post(action, deviceOk=ok, detail=detail, s50Ip=s50_ip if ok else None,
                        **({"s50Environment": True} if available() else {}),
-                       envCheckSupported=True, voiceBatch=os.name == "nt", dialogueBarge=os.name == "nt",
+                       envCheckSupported=True, moduleScanSupported=True, moduleRealtimeSupported=True,
+                       voiceBatch=os.name == "nt", dialogueBarge=os.name == "nt",
                        dialogueNoise=os.name == "nt",
                        voiceprintBatch=os.name == "nt" and (REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                        agentTask=True, agentTaskCoverage=True, agentTaskOptions=True,
@@ -1152,6 +1157,35 @@ def run_environment_check(client: CloudClient, config: Path, check_id: str) -> t
     return ok, detail
 
 
+def run_module_scan(client: CloudClient, config: Path, scan_id: str) -> None:
+    task = client.post("module-claim", id=scan_id).get("scan")
+    if not isinstance(task, dict) or task.get("id") != scan_id:
+        return
+    agent_log(f"模块测试 {scan_id}：开始采集 {task['app']} / {task['tab']}。")
+
+    def send_frame(image: bytes, frame: dict):
+        if len(image) > 12 * 1024 * 1024:
+            raise ModuleScanError("单张模块截图超过 12 MiB")
+        if not client.post("module-frame", id=scan_id, frame=frame, image=base64.b64encode(image).decode("ascii")).get("ok"):
+            raise ModuleScanError("云端未接收模块截图")
+        agent_log(f"模块测试 {scan_id}：已上传第 {frame['index'] + 1} 屏。")
+
+    try:
+        cfg = load_config(config)
+        adb = AdbClient(cfg.adb.resolved_serial, adb_path=cfg.adb.adb_path)
+        package, complete = scan_module(adb, cfg, task["app"], task["tab"], task["packageName"],
+                                        task["maxFrames"], send_frame, check_stop)
+    except (HTTPError, URLError, TimeoutError):
+        raise
+    except Exception as error:
+        message = str(error) if isinstance(error, (AdbError, ModuleScanError)) else f"采集失败（{type(error).__name__}）"
+        agent_log(f"模块测试 {scan_id}：{message}", level="WARN")
+        client.post("module-finish", id=scan_id, error=message)
+        return
+    client.post("module-finish", id=scan_id, packageName=package, complete=complete)
+    agent_log(f"模块测试 {scan_id}：采集结束，等待云端识别并下发评测。")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Echo Eval 现场执行 Agent")
     parser.add_argument("--cloud", default=os.environ.get("ECHO_EVAL_CLOUD_URL", ""),
@@ -1204,6 +1238,7 @@ def main() -> None:
         next_heartbeat = 0.0
         last_env_check = None
         last_assistant_update = None
+        last_module_scan = None
         last_live_id = None
         last_cloud_error = None
         ok = False
@@ -1248,6 +1283,12 @@ def main() -> None:
                         run_assistant_update(client, args.config, update_id)
                         next_heartbeat = 0.0
                         continue
+                    scan_id = state.get("moduleScanId")
+                    if isinstance(scan_id, str) and scan_id and scan_id != last_module_scan:
+                        last_module_scan = scan_id
+                        run_module_scan(client, args.config, scan_id)
+                        next_heartbeat = 0.0
+                        continue
                     check_id = state.get("envCheckId")
                     if isinstance(check_id, str) and check_id and check_id != last_env_check:
                         last_env_check = check_id
@@ -1269,6 +1310,8 @@ def main() -> None:
                             if valid_session(state.get("liveSession")):
                                 continue
                             if state.get("assistantUpdateId") and state["assistantUpdateId"] != last_assistant_update:
+                                continue
+                            if state.get("moduleScanId") and state["moduleScanId"] != last_module_scan:
                                 continue
                             check_id = state.get("envCheckId")
                             if isinstance(check_id, str) and check_id and check_id != last_env_check:

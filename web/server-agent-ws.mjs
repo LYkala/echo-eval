@@ -11,6 +11,7 @@ const agentIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const modelPath = /^\/api\/agent\/model\/job_[0-9a-zA-Z_-]+\/[0-9a-zA-Z_-]+\/chat\/completions$/;
 const actions = new Set([
   "assistant-claim", "assistant-install", "assistant-finish",
+  "module-claim", "module-frame", "module-finish",
   "background-begin", "background-result", "background-error", "background-tick",
   "heartbeat", "claim", "recover", "confirm-run", "progress", "finish", "env-check-claim", "env-check-finish",
 ]);

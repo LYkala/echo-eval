@@ -9,6 +9,7 @@ from echo_eval.config import AppConfig, load_object_packages, load_packages_map
 from echo_eval.device.adb import AdbClient, AdbError
 from echo_eval.device.app_cleanup import CaseAppCleanup
 from echo_eval.device.launch_ads import launch_app_name, skip_launch_ad
+from echo_eval.device.module_scan import ModuleScanError, restore_module
 from echo_eval.precondition.cache import PreconditionCache, StepCacheEntry
 from echo_eval.precondition.commands import run_cached_step_commands
 from echo_eval.precondition.deterministic import plan_deterministic_step, resolve_package
@@ -83,6 +84,16 @@ def prepare_case_precondition(
         "steps": [],
         "opened_package": "",
     }
+    if case.module_view is not None:
+        try:
+            restore_module(adb, case.module_view)
+        except (AdbError, ModuleScanError) as error:
+            raise PreconditionSkip(f"模块位置恢复失败：{error}") from error
+        package = case.module_view["package"]
+        if app_cleanup is not None:
+            app_cleanup.remember(package)
+        info.update(enabled=True, opened_package=package, module_view=case.module_view)
+        return info
     if not pre.enabled:
         print(
             f"[echo-eval] precondition disabled; skip setup case={case.case_id}",

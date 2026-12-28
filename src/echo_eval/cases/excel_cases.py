@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,6 +47,7 @@ class EvalCase:
     precondition_steps: list[str] = field(default_factory=list)
     # v0.29: ordered rounds after merging same-ID rows (top → bottom)
     rounds: list[CaseRound] = field(default_factory=list)
+    module_view: dict[str, Any] | None = None
 
     def exceptions(self) -> list[str]:
         lines = _parse_numbered_lines(self.expected)
@@ -147,6 +149,8 @@ def _header_map(headers: Sequence[Any]) -> dict[str, Any]:
             col["object"] = i
         elif n == "场景":
             col["scene"] = i
+        elif n == "模块定位":
+            col["module_view"] = i
         elif "优先级" in n:
             col["priority"] = i
         elif "预置条件" in n:
@@ -344,6 +348,14 @@ def _parse_rows(
         last_id = case_id
 
         if case_id not in drafts:
+            module_view = _col_str(row, col, "module_view")
+            if module_view:
+                try:
+                    module_view = json.loads(module_view)
+                except ValueError as error:
+                    raise ValueError(f"用例 {case_id} 的模块定位格式无效") from error
+                if not isinstance(module_view, dict):
+                    raise ValueError(f"用例 {case_id} 的模块定位格式无效")
             order.append(case_id)
             drafts[case_id] = {
                 "case_id": case_id,
@@ -359,6 +371,7 @@ def _parse_rows(
                 "rounds": [],
                 "steps": [],
                 "expected_chunks": [],
+                "module_view": module_view or None,
             }
         draft = drafts[case_id]
         # Prefer first non-empty metadata / precondition
@@ -416,6 +429,7 @@ def _parse_rows(
                 exec_notes=d["exec_notes"],
                 precondition_steps=list(d["precondition_steps"]),
                 rounds=list(d["rounds"]),
+                module_view=d["module_view"],
             )
         )
     return cases

@@ -6,6 +6,7 @@ import path from "path";
 import { createHash, randomUUID } from "node:crypto";
 import { notifyAgentGateway } from "./agent-bridge";
 import { pendingAgentEnvCheck } from "./agent-env-check";
+import { activeModuleScan } from "./module-scan-store";
 import { pendingUpdate } from "./assistant-update";
 import { scheduleAsrReviews, type AsrReview } from "./asr-semantic";
 import { readDialogueMetrics } from "./dialogue-metrics";
@@ -124,6 +125,7 @@ export type JobMeta = {
   };
   voiceScoringByAttempt?: Record<number, VoiceScoringSignal>;
   taskType?: "sec-control" | "dialogue-voice" | "agent-task";
+  moduleRealtime?: boolean;
   evaluationLabel?: EvaluationLabel;
   agentTask?: { task: string; selection?: AgentTaskSelection; options?: AgentTaskOptions; events: AgentEvent[]; manualVerdicts?: Record<number, AgentStepVerdict> };
   datasetSha256?: string;
@@ -1035,7 +1037,9 @@ export function agentHasActiveJob(agentId: string, includeQueued = false): boole
   return false;
 }
 
-function otherDeviceActivity(agentId: string): string | undefined {
+function otherDeviceActivity(agentId: string, moduleScanId?: string): string | undefined {
+  const scan = activeModuleScan(agentId);
+  if (scan && !(moduleScanId === scan.id && scan.status === "recognizing")) return "该设备正在采集或识别模块页面，请稍后再试。";
   if (pendingUpdate(agentId)) return "该设备正在更新语音助手，请等待更新结束或选择其他设备。";
   if (liveBusy(agentId)) return "该设备正在实时体验，请结束体验或选择其他设备。";
   const connection = getAgentState(agentId)?.connectionId;
@@ -1046,14 +1050,14 @@ export class DeviceBusyError extends Error {}
 
 // Keep the check and the first queued write synchronous in the single cloud
 // process. This also covers two tabs submitting before the first Agent claim.
-function assertDeviceAvailable(agentId: string): void {
+function assertDeviceAvailable(agentId: string, moduleScanId?: string): void {
   for (const job of activeRunJobs(agentId)) {
     if (job.remote?.forceStopPending) {
       throw new DeviceBusyError(`设备 ${agentId} 仍待确认现场已停止，请到任务详情确认或选择其他设备。`);
     }
     throw new DeviceBusyError(`设备 ${agentId} 已有排队或运行中的任务，请等待任务结束或选择其他设备。`);
   }
-  const reason = otherDeviceActivity(agentId);
+  const reason = otherDeviceActivity(agentId, moduleScanId);
   if (reason) throw new DeviceBusyError(reason);
 }
 
@@ -1405,6 +1409,7 @@ export function createAndStartJob(opts: {
   sequence?: DialogueSelection[];
   scheduledAt?: string;
   datasetId: string;
+  moduleScanId?: string;
   agentId?: string;
   background?: BackgroundPlan;
   caseId?: string | null;
@@ -1432,18 +1437,20 @@ export function createAndStartJob(opts: {
 
   const { meta: ds, absolutePath: datasetPath } = resolveDownload(opts.datasetId);
   const taskType = ds.kind || "sec-control";
+  const moduleRealtime = ds.moduleRealtime === true || Boolean(opts.moduleScanId);
   if (opts.background) {
+    if (moduleRealtime) throw Error("模块实时评测暂不支持背景流");
     if (taskType !== "sec-control") throw Error("背景流仅支持秒控任务");
     validateBackgroundPlan(opts.background);
   }
-  const backend = opts.backend || "auto";
+  const backend = moduleRealtime ? "vl" : opts.backend || "auto";
   const params = sanitizeOverrides(opts.params);
   if (params.dialogue_environment) {
     if (!cloudMode() || taskType !== "dialogue-voice" || params.dialogue_adb_wake === false ||
         params.dialogue_voiceprint || opts.background) throw Error("环境切换仅支持无声纹注册的云端 ADB 主对话");
     requireRelease(params.dialogue_environment);
   }
-  if (cloudMode() && taskType === "sec-control" && !params.use_text_interface) {
+  if (cloudMode() && taskType === "sec-control" && !moduleRealtime && !params.use_text_interface) {
     params.asr_semantic_enabled = params.recording_enabled !== false && params.asr_semantic_enabled !== false;
   } else {
     delete params.asr_semantic_enabled;
@@ -1456,7 +1463,7 @@ export function createAndStartJob(opts: {
   }
   const targetAgentId = cloudMode()
     ? selectReadyCloudAgent(opts.agentId, { s50Environment: !!params.dialogue_environment, dialogueBarge: !!params.dialogue_barge, dialogueNoise: !!params.dialogue_noise, voiceprintBatch: params.dialogue_voiceprint === true,
-        wakeCheckControl: needsWakeCheckControl({ taskType, backend, params }) })
+        wakeCheckControl: needsWakeCheckControl({ taskType, backend, params }), moduleRealtime })
     : undefined;
   if (opts.background && !supportsBackgroundPlan(opts.background, targetAgentId ? getAgentState(targetAgentId) : undefined)) {
     throw Error("所选现场 Agent 未准备固定频率版已签名 S50 背景包，请配置后重启 Agent");
@@ -1469,7 +1476,7 @@ export function createAndStartJob(opts: {
         throw new DeviceBusyError("这台设备在该时间已有预约，请在任务管理中查看");
       }
     }
-  } else if (targetAgentId) assertDeviceAvailable(targetAgentId);
+  } else if (targetAgentId) assertDeviceAvailable(targetAgentId, opts.moduleScanId);
   const id = newJobId();
   const dir = jobDir(id);
   const datasetSourcePath = path.join(dir, `dataset${path.extname(datasetPath).toLowerCase()}`);
@@ -1484,6 +1491,7 @@ export function createAndStartJob(opts: {
     id,
     datasetId: ds.id,
     taskType,
+    ...(moduleRealtime ? { moduleRealtime } : {}),
     ...(opts.background ? {background: opts.background} : {}),
     evaluationLabel: isEvaluationLabel(ds.label) ? ds.label : undefined,
     datasetSha256: ds.sha256,
@@ -1534,6 +1542,7 @@ export function createAndStartJob(opts: {
     "--backend",
     job.backend,
   ];
+  if (job.moduleRealtime) args.push("--module-realtime");
   if (job.caseId) {
     args.push("--case-id", job.caseId);
   }
@@ -1651,8 +1660,11 @@ function rerunTargetAgent(job: JobMeta): string {
     requireRelease(job.params.dialogue_environment);
     return selectReadyCloudAgent(agentId,{s50Environment:true, wakeCheckControl, voiceprintBatch, dialogueBarge, dialogueNoise});
   }
-  if (!agentId) return selectReadyCloudAgent(undefined, { wakeCheckControl, voiceprintBatch, dialogueBarge, dialogueNoise });
-  const state = wakeCheckControl || voiceprintBatch || dialogueBarge || dialogueNoise ? getAgentState(agentId) : null;
+  if (!agentId) return selectReadyCloudAgent(undefined, { wakeCheckControl, voiceprintBatch, dialogueBarge, dialogueNoise, moduleRealtime: job.moduleRealtime });
+  const state = wakeCheckControl || voiceprintBatch || dialogueBarge || dialogueNoise || job.moduleRealtime ? getAgentState(agentId) : null;
+  if (state && job.moduleRealtime && !state.moduleRealtimeSupported) {
+    throw new Error("原任务的现场 Agent 不支持实时模块评测，请更新 Agent");
+  }
   if (dialogueNoise && !state?.dialogueNoise) throw new Error("重跑混噪任务前请连接支持此功能的新版 Agent");
   if (dialogueBarge && !state?.dialogueBarge) throw new Error("重跑端侧打断前请连接支持此功能的新版 Agent");
   if (voiceprintBatch && state && !state.voiceprintBatch) {
@@ -1850,6 +1862,7 @@ export function rerunJobOverwrite(
     "--case-ids-file",
     selectionPath,
   ];
+  if (job.moduleRealtime) args.push("--module-realtime");
 
   const logFd = fs.openSync(logPath, "a");
   const child = spawn(pythonBin(), args, {

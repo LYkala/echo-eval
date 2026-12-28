@@ -10,6 +10,8 @@ export type AgentState = {
   onlineAt: string;
   deviceOk: boolean;
   envCheckSupported?: boolean;
+  moduleScanSupported?: boolean;
+  moduleRealtimeSupported?: boolean;
   assistantUpdateSupported?: boolean;
   liveExperience?: boolean;
   agentTask?: boolean;
@@ -29,7 +31,7 @@ export type AgentState = {
 
 type StoredAgentState = AgentState & { disconnected?: boolean; disconnectedAt?: string };
 type AgentStateUpdate = Pick<AgentState, "agentId" | "onlineAt" | "connectionId"> &
-  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "assistantUpdateSupported" | "liveExperience" | "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "dialogueNoise" | "s50Environment" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate" | "s50Ip" | "detail">>;
+  Partial<Pick<AgentState, "deviceOk" | "envCheckSupported" | "moduleScanSupported" | "moduleRealtimeSupported" | "assistantUpdateSupported" | "liveExperience" | "agentTask" | "agentTaskCoverage" | "agentTaskOptions" | "dialogueBarge" | "dialogueNoise" | "s50Environment" | "voiceprintBatch" | "wakeCheckControl" | "backgroundS50" | "backgroundS50FixedRate" | "s50Ip" | "detail">>;
 type DeviceWithCapabilities = CloudAgentDevice & { agentTask: boolean };
 const statePath = () => path.join(webDataRoot(), "agent.json");
 const heartbeatTimeoutMs = 60_000;
@@ -48,6 +50,8 @@ function isState(value: unknown): value is StoredAgentState {
   return validAgentId(state.agentId) && typeof state.onlineAt === "string" && Number.isFinite(Date.parse(state.onlineAt)) &&
     typeof state.deviceOk === "boolean" && typeof state.detail === "string" &&
     (state.envCheckSupported === undefined || typeof state.envCheckSupported === "boolean") &&
+    (state.moduleScanSupported === undefined || typeof state.moduleScanSupported === "boolean") &&
+    (state.moduleRealtimeSupported === undefined || typeof state.moduleRealtimeSupported === "boolean") &&
     (state.assistantUpdateSupported === undefined || typeof state.assistantUpdateSupported === "boolean") &&
     (state.liveExperience === undefined || typeof state.liveExperience === "boolean") &&
     (state.agentTask === undefined || typeof state.agentTask === "boolean") &&
@@ -103,6 +107,8 @@ export function updateAgentState(state: AgentStateUpdate): boolean {
   states.set(state.agentId, {
     ...state, deviceOk, s50Ip, detail: state.detail ?? previous?.detail ?? "",
     envCheckSupported: state.envCheckSupported ?? previous?.envCheckSupported,
+    moduleScanSupported: state.moduleScanSupported ?? previous?.moduleScanSupported,
+    moduleRealtimeSupported: state.moduleRealtimeSupported ?? previous?.moduleRealtimeSupported,
     assistantUpdateSupported: state.assistantUpdateSupported ?? previous?.assistantUpdateSupported,
     liveExperience: state.liveExperience ?? previous?.liveExperience,
     agentTask: state.agentTask ?? previous?.agentTask,
@@ -165,6 +171,8 @@ function toDevice(agent: CloudAgentRegistration, previous?: StoredAgentState): D
     online,
     deviceOk: state?.deviceOk ?? null,
     envCheckSupported: online && state?.envCheckSupported === true,
+    moduleScanSupported: online && state?.moduleScanSupported === true,
+    moduleRealtimeSupported: online && state?.moduleRealtimeSupported === true,
     assistantUpdateSupported: online && state?.assistantUpdateSupported === true,
     liveExperience: online && state?.liveExperience === true,
     liveBusy: liveBusy(agent.agentId),
@@ -194,7 +202,7 @@ export function listCloudAgentDevices(): DeviceWithCapabilities[] {
 
 export function selectReadyCloudAgent(
   agentId?: string,
-  { agentTask = false, agentTaskCoverage = false, agentTaskOptions = false, voiceprintBatch = false, dialogueBarge = false, dialogueNoise = false, s50Environment = false, wakeCheckControl = false } = {},
+  { agentTask = false, agentTaskCoverage = false, agentTaskOptions = false, voiceprintBatch = false, dialogueBarge = false, dialogueNoise = false, s50Environment = false, wakeCheckControl = false, moduleRealtime = false } = {},
 ): string {
   const online = listCloudAgentDevices().filter((agent) => agent.enabled && agent.online && agent.deviceOk);
   const connected = online.filter((agent) => !agent.liveBusy);
@@ -207,10 +215,14 @@ export function selectReadyCloudAgent(
     (!dialogueBarge || agent.dialogueBarge) &&
     (!voiceprintBatch || agent.voiceprintBatch) &&
     (!agentTask || agent.agentTask) && (!agentTaskCoverage || agent.agentTaskCoverage) &&
-    (!wakeCheckControl || agent.wakeCheckControl) && (!agentTaskOptions || agent.agentTaskOptions),
+    (!wakeCheckControl || agent.wakeCheckControl) && (!agentTaskOptions || agent.agentTaskOptions) &&
+    (!moduleRealtime || agent.moduleRealtimeSupported),
   );
   if (agentId) {
     if (ready.some((agent) => agent.agentId === agentId)) return agentId;
+    if (moduleRealtime && connected.some((agent) => agent.agentId === agentId && !agent.moduleRealtimeSupported)) {
+      throw new Error("选定的现场 Agent 不支持实时模块评测，请更新 Agent");
+    }
     if (s50Environment && connected.some(a => a.agentId === agentId && !a.s50Environment)) {
       throw new Error("自动切换需要支持三语环境的新版 Agent");
     }

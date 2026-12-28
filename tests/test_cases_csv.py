@@ -39,7 +39,7 @@ def test_run_reads_selected_case_ids_from_file(tmp_path, monkeypatch):
 
     def fake_run(path, *, case_id, **kwargs):
         assert [case.case_id for case in load_cases(path, case_id=case_id)] == ["case,one"]
-        return SimpleNamespace(results=[], passed_count=1, failed_count=0, error_count=0, summary_path=None)
+        return SimpleNamespace(results=[], passed_count=1, failed_count=0, error_count=0, judge_skipped_count=0, summary_path=None)
 
     monkeypatch.setattr(cli, "run_excel", fake_run)
     assert cli.main(["run", "--excel", str(dataset), "--case-ids-file", str(selection)]) == 0
