@@ -10,6 +10,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { DialogueKeyLog } from "./dialogue-key-log";
 import { VoiceScoringProgress } from "./voice-scoring-progress";
+import { VoiceReplayPanel } from "./voice-replay-panel";
+import { cloudMode } from "@/lib/cloud-mode";
+import { hasReplayEvidence, listReplays } from "@/lib/voice-replay";
 import {
   readCoverage,
   readDisplayMetrics,
@@ -250,11 +253,22 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
             {fs.existsSync(path.join(dir, "batch", "turn_results.csv")) && (
               <a className="text-sm text-primary hover:underline" href={base + "turn_results.csv"}>下载逐轮采集与时延明细</a>
             )}
+            {cloudMode() && ["passed","failed","cancelled","error"].includes(job.status) &&
+              !job.remote?.forceStopPending && fs.existsSync(dir) &&
+              <ReplaySection url={base + "replay"} dir={dir} purged={job.mediaPurged} />}
           </Card>
         );
       })}
     </section>
   );
+}
+
+function ReplaySection({url, dir, purged}: {url:string; dir:string; purged?:boolean}) {
+  try {
+    return <VoiceReplayPanel url={url} initial={listReplays(dir)} available={!purged && hasReplayEvidence(dir)} />;
+  } catch {
+    return <p className="text-sm text-destructive">复算记录暂不可读，请检查服务器任务目录。</p>;
+  }
 }
 
 function videoWarning(directory: string): string | undefined {

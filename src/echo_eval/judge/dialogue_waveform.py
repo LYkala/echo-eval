@@ -27,11 +27,13 @@ def _pcm(path, limit, read_ms=None):
     return [b-a for a, b in zip(bins, bins[1:])]
 
 
-def _peak(ref, mic, lo, hi):
+def _peak(ref, mic, lo, hi, *, minimum=.09):
     # Predicted device time only limits the search. Locate each speech section
     # independently, then verify the best and competing peaks at full resolution.
     dot = getattr(math, "sumprod", None) or (lambda a, b: sum(map(mul, a, b)))
-    stride = max(1, len(ref)//1600)
+    # A narrow shortlist is cheap to check without decimation, which can
+    # otherwise select a neighbouring echo in a strongly filtered room.
+    stride = 1 if hi-lo <= 64 else max(1, len(ref)//1600)
     template = ref[::stride]
     if len(template) < 400:
         raise ValueError("问句有效语音过短")
@@ -48,9 +50,110 @@ def _peak(ref, mic, lo, hi):
     power = dot(ref, ref)
     peak = score(lag, 1, ref, power)
     rival = score(other, 1, ref, power) if other is not None else 0
-    if peak < .09 or peak < 2*rival:
+    if peak < minimum or peak < 2*rival:
         raise ValueError("波形相关峰过弱或多处匹配")
     return lag, peak
+
+
+def _sign_lags(samples, recording, limit):
+    """Shortlist offsets without a device clock. Verify amplitudes separately.
+
+    One bit per 4 kHz first difference keeps a full search affordable on the
+    portable runtime. Padding and near-zero samples vote for neither polarity.
+    """
+    def bits(values, threshold):
+        return int("".join("1" if v > threshold else "0" for v in reversed(values)), 2)
+
+    n = len(samples)
+    gate = math.sqrt(sum(x*x for x in samples)/n) * .12
+    mask = bits([abs(v) for v in samples], gate)
+    count = getattr(int, "bit_count", lambda x: bin(x).count("1"))
+    active = count(mask)
+    if active < 360:
+        raise ValueError("有效问句波形过短")
+    sign = bits(samples, 0)
+    # Bound the integer size even for recordings with a long reply.
+    scores = []
+    for i in range(0, limit+1, 8192):
+        chunk = bits(recording[i:i+n+8192], 0)
+        scores.extend(abs(active - 2*count(((chunk >> j) ^ sign) & mask))
+                      for j in range(min(8192, limit+1-i)))
+    best = scores.index(max(scores))
+    rival = max((i for i in range(len(scores)) if abs(i-best) > 400),
+                key=scores.__getitem__, default=None)
+    return best, rival
+
+
+def _spectral_match(ref, mic):
+    """Compare changing speech spectra, independent of gain and room colour.
+
+    A shared noise track (e.g. a vacuum cleaner) can reproduce both PCM
+    peaks for a different question. Subtract frame and frequency means so
+    neither AGC nor stationary interference can dominate this check.
+    """
+    window = [.5-.5*math.cos(2*math.pi*i/128) for i in range(128)]
+    coeff = [2*math.cos(2*math.pi*i/128) for i in range(3,27)]
+    def features(values):
+        rows = []
+        # 32 ms Hann windows, normally 20 ms apart. Bound long prompts.
+        for i in range(0,len(values)-127,max(80,len(values)//400)):
+            samples = [x*w for x,w in zip(values[i:i+128],window)]
+            row = []
+            for c in coeff:
+                u = v = 0.
+                for x in samples:
+                    u,v = x+c*u-v,u
+                row.append(math.log1p(u*u+v*v-c*u*v))
+            avg = sum(row)/len(row)
+            rows.append([x-avg for x in row])
+        means = [sum(column)/len(rows) for column in zip(*rows)]
+        return [x-m for row in rows for x,m in zip(row,means)]
+    a,b = features(ref),features(mic)
+    return sum(x*y for x,y in zip(a,b))/math.sqrt(max(1.,sum(x*x for x in a)*sum(x*x for x in b)))
+
+
+def acoustic_lag(media, first, last):
+    """Align actual playback to the microphone, independently at both ends.
+
+    This fallback uses neither RMS modulation (weak for stationary mixtures)
+    nor SDK timestamps. A sign match alone never authorizes a measurement.
+    """
+    ref = _pcm(media/"question.wav", 32)
+    mic = _pcm(media/"microphone.wav", 240)
+    limit = len(mic)-len(ref)
+    if limit < 0:
+        raise ValueError("录音长度不足或超出独立波形定位范围")
+    left, right = first*40, min(last*40, len(ref))
+    width = min((right-left)*2//5, 12000)
+    if width < 400:
+        raise ValueError("问句首尾可核验波形不足")
+    peaks = []
+    for offset in (left, right-width):
+        section = ref[offset:offset+width]
+        best, rival = _sign_lags(section, mic[offset:], limit)
+        def verify(lag):
+            return _peak(section, mic, offset+max(0, lag-24), offset+min(limit, lag+24), minimum=0)
+        pos, score = verify(best)
+        if rival is not None:
+            _, other = verify(rival)
+            if score < 1.6*other:
+                raise ValueError("录音中多处匹配同一问句")
+        peaks.append((pos-offset, score))
+    mismatch = abs(peaks[0][0]-peaks[1][0])
+    if 8*4 < mismatch <= 32*4:
+        # Reflections can outrank the direct path in the sign shortlist.
+        # Only replace a peak with a *stronger* full-precision match.
+        for index,offset in enumerate((left,right-width)):
+            other = peaks[1-index][0]
+            pos,score = _peak(ref[offset:offset+width],mic,offset+max(0,other-32),
+                              offset+min(limit,other+32),minimum=0)
+            if score > peaks[index][1]:
+                peaks[index] = pos-offset,score
+    if abs(peaks[0][0]-peaks[1][0]) > 8*4:
+        raise ValueError("录音中问句首尾波形偏移不一致")
+    lag = round(sum(p for p,_ in peaks)/2)
+    spectral = _spectral_match(ref[left:right], mic[lag+left:lag+right])
+    return round(lag/4), min(s for _,s in peaks), spectral
 
 
 def locate(media, meta):

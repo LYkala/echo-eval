@@ -368,6 +368,18 @@ def test_asr_tail_needs_no_reply_and_keeps_signed_value(tail, status, raw):
     assert (result["status"], result["raw_ms"], result["clock_error_ms"]) == (status, raw, 10)
 
 
+def test_tail_uses_verified_waveform_and_spectrum_without_waiving_clock_or_scope():
+    meta, final, _ = tail_case()
+    timing = dict(question_tail_ms=500, alignment=.27, pcm_alignment=.17, spectral_alignment=.46)
+    measure = qa.dialogue_asr_tail.measure
+    assert measure(meta, [final], timing)["status"] == "缺证据"
+    timing["pcm_verified"] = True
+    assert measure(meta, [final], timing)["raw_ms"] == 400
+    assert measure(meta, [final], dict(timing, spectral_alignment=None))["status"] == "缺证据"
+    assert measure(meta, [dict(final, session_id="other")], timing)["status"] == "缺证据"
+    assert measure(dict(meta, mic_start_device_bounds_ms=None), [final], timing)["status"] == "缺证据"
+
+
 def test_latest_complete_revision_is_independent_of_pre_output_segment():
     meta, final, output = tail_case()
     newer = dict(final, revision="10", text_id=2, record_seq=3, time="1970-01-01 00:00:04.000 +0000")

@@ -40,13 +40,18 @@ def note_for(record):
     notes = []
     if timing.get("status") == "error":
         notes.append(timing["reason"])
+    if timing.get("acoustic_reason"):
+        notes.append("录音复核：" + timing["acoustic_reason"])
+    for metric, label in (("text", "文本"), ("mos", "播报 MOS"), ("e2e_mos", "整场 MOS")):
+        if record.get(metric, {}).get("reused_from_report"):
+            notes.append(label + " 沿用历史评分")
     for key, label in SDK_INTERVALS.items():
         if timing.get(key) is not None:
             notes.append(f"端侧日志 {label} {timing[key]} ms")
     if asr.get("status")=="scored":
         notes.append("ASR 推定归属" if asr.get("ownership") else "ASR 正文终稿")
     if mix := record.get("noise_mix"):
-        notes.append(f"问句混噪 {mix['assetName']}，合成信噪比 {mix['measuredSnrDb']} dB，增益 {mix['gainDb']} dB")
+        notes.append(f"问句混噪 {mix.get('assetName','未知')}，合成信噪比 {mix.get('measuredSnrDb','—')} dB，增益 {mix.get('gainDb','—')} dB")
     if record.get("reply_anomaly"):
         notes.append("回复异常 · " + record["reply_anomaly"])
     if record.get("reply_basis"):
@@ -97,7 +102,7 @@ def note_for(record):
     if timing.get("asr_high_pass"):
         notes.append("ASR 首文本使用 80 Hz 高通复核的问句起点")
     pickup_failed = (asr.get("note") or "").startswith("拾音失败")
-    if timing.get("first_audio_ms") is None and not pickup_failed and "first_audio_ms" not in review:
+    if timing.get("first_audio_ms") is None and not timing.get("acoustic_reason") and not pickup_failed and "first_audio_ms" not in review:
         notes.append("首音缺有效配对")
     if timing.get("asr_first_ms") is None and not pickup_failed and "asr_first_ms" not in review:
         notes.append("首文本缺事件或校时")
@@ -229,6 +234,13 @@ def write_table(out, records, summary):
             diagnostics.append(f"{label}平均 {sum(samples)/len(samples):.1f} ms（{len(samples)} 轮）")
     sdk = ("<p>端侧日志校验通过的样本中，" + "，".join(diagnostics)
            + "。首次终稿可能早于后续修订，播放输出时间也可能早于实际可听首音。</p>") if diagnostics else ""
+    recording = summary.get("recording")
+    if recording and recording["played"]:
+        reasons = "，".join(f"{escape(str(reason))} {n} 轮" for reason, n in
+                            sorted(recording["missing"].items(), key=lambda pair: -pair[1])[:3])
+        sdk += (f'<p>首音可测 {recording["measured"]}/{recording["played"]} 已播放轮。本次切分播报音频 '
+                f'{recording["isolated"]} 轮，沿用播报 MOS {recording["reused_mos"]} 轮。'
+                '切分成功不代表已获得模型评分。' + (f'首音缺失的主要原因有{reasons}。' if reasons else '') + '</p>')
     if qa:
         for row, record in zip(rows, records):
             row[9] = "；".join(filter(None,(record["qa"]["status"],record["qa"]["reason"],row[9])))
@@ -293,6 +305,10 @@ def write_table(out, records, summary):
                 observed = (f'请求 {a["request_ms"]} ms，确认 {a["stop_ms"]} ms，清队列 {a["flush_ms"]} ms（事件配对）'
                             if a.get("stop_pair_verified") else "")
                 row[9] = " · ".join(filter(None, (row[9], "端侧打断", a["reason"], observed)))
+    mode = summary.get("report_mode")
+    if mode:
+        label = {"offline": "离线复算，未调用模型", "missing": "补算缺失指标", "full": "重新评分"}[mode]
+        sdk = f"<p><strong>{label}</strong>。本次复算独立保存，未修改原报告。</p>" + sdk
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>S50 主对话逐轮评测</title><style>body{font:15px/1.55 system-ui,'Microsoft YaHei',sans-serif;color:#20313b;margin:2rem 3vw}section{overflow:auto}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{padding:.65em;border-bottom:1px solid #d5dfe3;text-align:left}

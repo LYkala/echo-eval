@@ -219,10 +219,20 @@ def reply_clip(directory: Path, meta):
 
 
 def scored_clip(directory, meta, timing):
-    """Use the legacy path for linked outputs, otherwise require isolated local speech."""
+    """Use only measured local speech or a verified linked output."""
     start = timing.get("acoustic_onset_ms")
     basis = "推定·录音独立切分"
+    if meta.get("noise_mix") and not timing.get("pcm_alignment"):
+        raise ValueError(timing.get("acoustic_reason") or "无法验证本轮混噪问句与录音的对应关系")
     if meta.get("match_status")=="matched" and meta.get("tts_first_output"):
+        if any(o.get("source_turn",meta.get("turn"))!=meta.get("turn")
+               for o in (meta.get("attribution") or {}).get("outputs", [])):
+            raise ValueError("正文输出跨采集窗口，当前录音无法独立评判")
+        if meta.get("noise_mix"):
+            if (meta.get("planned_interruption") or meta.get("reply_interrupted")
+                    or meta.get("barge_output") or meta.get("context_reset_at")):
+                raise ValueError("录音中有打断或上下文切换")
+            return _local_clip(directory, start, timing.get("linked_clip_end_ms"), "推定·混噪波形定位与同轮首播切分")
         try:
             return reply_clip(directory,meta)
         except ValueError:
@@ -235,9 +245,19 @@ def scored_clip(directory, meta, timing):
                         or meta.get("reply_interrupted") or meta.get("planned_interruption")):
                     raise
                 basis = "推定·波形复核与录音静音切分"
+    elif timing.get("acoustic_clip_ready"):
+        if (meta.get("planned_interruption") or meta.get("reply_interrupted")
+                or meta.get("barge_output") or meta.get("context_reset_at")):
+            raise ValueError("录音中有打断或上下文切换")
+        end = timing.get("acoustic_end_ms")
+        basis = "推定·问句对齐与录音静音独立切分"
     else:
         end = timing.get("acoustic_end_ms") if meta.get("independent_reply") else None
-    if start is None or end is None or end<=start:
+    return _local_clip(directory, start, end, basis)
+
+
+def _local_clip(directory, start, end, basis):
+    if start is None or end is None or start<0 or end<=start:
         raise ValueError("缺少可独立分离的本轮播报音频")
     media = directory/"steps" if (directory/"steps").is_dir() else directory
     buf = io.BytesIO()
@@ -245,8 +265,13 @@ def scored_clip(directory, meta, timing):
         if src.getnchannels()!=1 or src.getsampwidth()!=2:
             raise ValueError("需要单声道 PCM16 录音")
         rate = src.getframerate()
-        src.setpos(start*rate//1000)
-        raw = src.readframes(end*rate//1000-start*rate//1000)
+        first, last = start*rate//1000, end*rate//1000
+        if last>src.getnframes():
+            raise ValueError("回复尾界超出录音长度")
+        src.setpos(first)
+        raw = src.readframes(last-first)
+        if len(raw) != 2*(last-first):
+            raise ValueError("回复录音不完整")
     with wave.open(buf,"wb") as dst:
         dst.setparams((1,2,rate,0,"NONE",""))
         dst.writeframes(raw)

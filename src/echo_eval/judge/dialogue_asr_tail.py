@@ -91,9 +91,15 @@ def _measure(meta, events, timing):
     stamp, revision = final
     tail = timing.get("question_tail_ms")
     alignment = timing.get("alignment")
+    # Waveform peaks and normalized spectral similarity have different scales
+    # from the old envelope match. Only use a verified pair of measurements.
+    verified = timing.get("pcm_verified") is True and all(
+        type(v) in (int, float) and 0 < v <= 1
+        for v in (timing.get("pcm_alignment"), timing.get("spectral_alignment")))
     bounds = meta.get("mic_start_device_bounds_ms")
     if (type(tail) not in (int, float) or not isfinite(tail) or tail <= 0
-            or (alignment is not None and (type(alignment) not in (int, float) or not .58 <= alignment <= 1))):
+            or (not verified and alignment is not None
+                and (type(alignment) not in (int, float) or not .58 <= alignment <= 1))):
         return missing("录音未能定位问句尾音")
     if (not isinstance(bounds, list) or len(bounds) != 2
             or not all(type(x) in (int, float) and isfinite(x) for x in bounds)

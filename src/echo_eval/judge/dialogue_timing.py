@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+from functools import lru_cache
 from struct import Struct
 import wave
 
 from echo_eval.runner.voice_clock import device_event_ms
 
 from echo_eval.judge.dialogue_evidence import read_json
+from echo_eval.judge.dialogue_waveform import acoustic_lag
 from echo_eval.judge.voice_first_sound import (
     align_question, descriptor, microphone_tail, quantile, read_levels, recording_token, speech_bounds,
 )
@@ -63,9 +65,10 @@ def first_text(meta, events, earliest_ms):
     return min(candidates) if candidates else None
 
 
-def clear_speech_start(path, levels, start_ms, *, candidates=None):
+def clear_speech_start(path, levels, start_ms, *, candidates=None, gate=None):
     """Reject short impulses and narrow-band sounds before the first clear phrase."""
-    gate = max(18., quantile(levels, .15)*4)
+    if gate is None:
+        gate = max(18., quantile(levels, .15)*4)
     with wave.open(str(path), "rb") as wav:
         rate = wav.getframerate()
         if wav.getsampwidth() != 2 or wav.getnchannels() != 1 or rate % 100:
@@ -92,7 +95,10 @@ def clear_speech_start(path, levels, start_ms, *, candidates=None):
                     for x in samples:
                         u, v = x+c*u-v, u
                     bins.append(u*u+v*v-c*u*v)
-                cache[i] = min(sum(bins[:8]), sum(bins[8:])) > .04*max(1.,total)
+                # A single tone around 1 kHz leaks into both bands through
+                # the analysis window. Reject its concentrated main lobe.
+                cache[i] = (min(sum(bins[:8]), sum(bins[8:])) > .04*max(1.,total)
+                            and sum(sorted(bins)[-3:]) < .95*total)
             return cache[i]
 
         def find(factor):
@@ -158,8 +164,13 @@ def aligned_tail(ref,mic,first,last,lag,projected_ms,result):
 
 def _local_reply_allowed(meta):
     owner = meta.get("attribution") or {}
+    # A truly empty recognition does not preclude sound on the microphone.
+    # A transcript or linked output attached to an "empty" turn conflicts.
+    if meta.get("match_status") == "empty_asr" and (
+            meta.get("asr_text") or meta.get("tts_first_output")
+            or meta.get("independent_reply") or owner.get("outputs")):
+        return False
     return (meta.get("question_playback_completed")
-            and meta.get("match_status") != "empty_asr"
             and meta.get("match_exclusion") not in ("previous_turn_only", "mixed_final")
             and not owner.get("reply_reassigned") and not owner.get("reply_source_turns")
             and all(o.get("source_turn") == meta.get("turn") for o in owner.get("outputs", [])))
@@ -187,19 +198,36 @@ def _reply_search_start(result, ref, lag, tail, confidence, output_delta_ms):
     return end
 
 
-def _first_reply_onset(path, mic, tail, *, candidates=None, search_start=None):
+def _first_reply_onset(path, mic, tail, *, candidates=None, search_start=None, gate=None):
     """Search from the recorded tail, never from a projected device timestamp."""
     start = tail if search_start is None else search_start
-    onset = clear_speech_start(path, mic, start, candidates=candidates)
+    onset = clear_speech_start(path, mic, start, candidates=candidates, gate=gate)
     if onset is None or onset <= start or not 180 <= onset - tail <= 20000:
         return None
-    gate = max(18., quantile(mic, .15)*4)
+    if gate is None:
+        gate = max(18., quantile(mic, .15)*4)
     gap = mic[(tail if search_start is None else search_start)//10:onset//10]
     # Reject overlap and earlier sustained sounds instead of picking a later phrase.
     if max(gap[-12:]) >= gate or any(
             sum(x >= gate for x in gap[i:i+10]) >= 6 for i in range(len(gap))):
         return None
     return onset
+
+
+def _reply_window(result, ref, mic, lag, last, tail, confidence, hint):
+    gate = max(18., quantile(mic,.15)*4)
+    if "pcm_alignment" not in result:
+        return _reply_search_start(result, ref, lag, tail, confidence, hint), gate
+    # Speech annotations exclude trailing interference. Ignore only the
+    # sustained sound of the aligned file and decay, keeping speech time zero.
+    start = max(tail, lag+last*10)
+    if start > tail:
+        result["question_suffix_ms"] = start-tail
+    start += 50
+    after = mic[start//10:]
+    if len(after) < 20:
+        raise ValueError("问句结束后录音不足")
+    return start, max(18., min(gate, quantile(after,.15)*4))
 
 
 def _supported_onset(mic, tail, candidates, output_delta_ms, *, search_start=None):
@@ -213,6 +241,8 @@ def _supported_onset(mic, tail, candidates, output_delta_ms, *, search_start=Non
     if not near:
         return None
     onset = min(mid, *near)
+    if search_start is not None and onset <= search_start:
+        return None
     delta = onset-tail
     # The device's first output precedes acoustic playback. A late phrase
     # or earlier environmental sound must not be promoted to first response.
@@ -270,7 +300,7 @@ def reference_tail(mic, ref, first, last, lag, projected, result):
     return aligned_tail(ref,mic,first,last,lag,projected,result)
 
 
-def measure_owned_audio(directory, meta):
+def measure_owned_audio(directory, meta, *, pcm_lag=acoustic_lag):
     """Measure the question on its recording; an attributed S50 event can arrive in a later file."""
     result = {}
     if not meta.get("asr_text") or meta.get("match_status") in ("ambiguous", "empty_asr"):
@@ -284,7 +314,7 @@ def measure_owned_audio(directory, meta):
         ref, duration = read_levels(media/"question.wav")
         mic, _ = read_levels(media/"microphone.wav")
         first, last = speech_bounds(ref)
-        lag, confidence = align_question(ref, mic, first, last)
+        lag, confidence = _recording_lag(media, meta, ref, mic, first, last, result, pcm_lag)
     except (OSError, ValueError, EOFError, wave.Error):
         return result
     head, projected, source = question_bounds(meta, ref, duration, first, last, lag)
@@ -317,8 +347,8 @@ def measure_owned_audio(directory, meta):
     if not _local_reply_allowed(meta):
         return result
     try:
-        start = _reply_search_start(result, ref, lag, tail, confidence, result.get("first_output_from_tail_ms"))
-        onset = _first_reply_onset(media/"microphone.wav", mic, tail, search_start=start)
+        start, gate = _reply_window(result, ref, mic, lag, last, tail, confidence, result.get("first_output_from_tail_ms"))
+        onset = _first_reply_onset(media/"microphone.wav", mic, tail, search_start=start, gate=gate)
         if onset is not None:
             result.update(first_audio_ms=onset-tail, reply_onset_ms=onset)
     except (EOFError, ValueError, OSError, wave.Error):
@@ -326,13 +356,13 @@ def measure_owned_audio(directory, meta):
     return result
 
 
-def _linked_timing(directory, meta, events):
+def _linked_timing(directory, meta, events, pcm_lag):
     result = {"first_audio_ms":None, "asr_first_ms":None, "asr_event":None}
     if meta.get("match_status")=="empty_asr":
         return result
     metrics = meta.get("voice_metrics") or {}
     if meta.get("match_status") and metrics.get("version") != 2:
-        metrics = measure_owned_audio(directory,meta)
+        metrics = measure_owned_audio(directory,meta,pcm_lag=pcm_lag)
     if metrics:
         # Legacy capture estimates may start mid-utterance after a clock jump.
         # Recompute the acoustic latency from the recording even on report replay.
@@ -368,7 +398,9 @@ def _linked_timing(directory, meta, events):
                 result.update(first_audio_ms=mark["latency_ms"], audio_source="人工听标")
     except (KeyError, OSError, ValueError, EOFError, wave.Error):
         pass
-    if result.get("source") == "离线波形回算":
+    # For a mixed prompt, project ASR against the verified waveform below.
+    # A strong envelope alone may follow the interference instead of speech.
+    if result.get("source") == "离线波形回算" or meta.get("noise_mix"):
         return result
 
     media = directory/"steps" if (directory/"steps").is_dir() else directory
@@ -458,29 +490,103 @@ def _player_review(meta, events):
     return {"player_drained": True}
 
 
-def independent_audio(directory, meta, events, result, *, high_pass=False):
+def _recording_lag(media, meta, ref, mic, first, last, result, pcm_lag):
+    """Prefer the actual played waveform in noise, with a clock-free fallback."""
+    mixture = meta.get("noise_mix")
+    if mixture:
+        if not isinstance(mixture, dict):
+            raise ValueError("混噪元数据异常")
+        expected = mixture.get("mixedSha256")
+        if expected and hashlib.sha256((media/"question.wav").read_bytes()).hexdigest() != expected:
+            raise ValueError("保存的问句与本轮混噪播放文件不符")
+    try:
+        lag, confidence = align_question(ref, mic, first, last)
+    except ValueError:
+        lag, confidence = None, 0
+    if mixture or lag is None:
+        # Unlike a calibrated-clock candidate, both independent anchors must
+        # have a unique match over the whole recording.
+        position, peak, spectral = pcm_lag(media, first, last)
+        if not .09 <= peak <= 1:
+            raise ValueError("问句在现场录音中的波形相关过弱")
+        if not .25 <= spectral <= 1:
+            raise ValueError("问句频谱变化不匹配，可能仅对齐到相同背景音")
+        if lag is not None and confidence >= .75 and abs(position-lag) > 80:
+            raise ValueError("问句波形与包络位置冲突")
+        result.update(pcm_verified=True, pcm_alignment=round(peak,4), spectral_alignment=round(spectral,4))
+        # ASR-tail eligibility historically checks the envelope score. Keep
+        # it only when the two time bases agree, and report the PCM peak
+        # separately for the stricter audio-only clip decision.
+        return position, confidence if lag is not None and abs(position-lag)<=40 else result["pcm_alignment"]
+    return lag, confidence
+
+
+def _clean_phrase(result, mic, gate):
+    start, end = result.get("acoustic_onset_ms"), result.get("acoustic_end_ms")
+    if start is None or end is None or end-start < 350 or len(mic)*10-end < 600:
+        return False
+    active = [i for i in range(start//10,end//10) if mic[i] >= gate]
+    confident = (result.get("pcm_verified") and result.get("spectral_alignment",0) >= .35 if "pcm_alignment" in result
+                 else result.get("alignment", 0) >= .75)
+    # A short trailing click can change the boundary even after a full
+    # sentence. Require sustained activity near both ends.
+    if (not confident or len(active) < 30 or active[-1]-active[-6] > 15
+            or any(b-a > 100 for a,b in zip(active,active[1:]))):
+        return False
+    levels = [mic[i] for i in active]
+    return quantile(levels,.9) >= 2*max(gate, quantile(levels,.1))
+
+
+def _isolated_reply(meta, events, result, mic, gate):
+    """An audio-only clip is a measurement, never a QA or completion verdict."""
+    pos = meta.get("question_event_index")
+    if type(pos) is int and 0 <= pos <= len(events):
+        events = events[pos:]
+    if (meta.get("planned_interruption") or meta.get("reply_interrupted") or meta.get("barge")
+            or meta.get("barge_output")
+            or meta.get("context_reset_at") or meta.get("tts_first_output")
+            or (meta.get("attribution") or {}).get("outputs")
+            or meta.get("recording_end_reason") in ("interrupted_reply_ready","playback_timeout")
+            or meta.get("outcome") in ("capture_error", "interrupted", "boundary_unconfirmed", "wake_unconfirmed")
+            or any(e.get("event") in ("TTS_FIRST_OUTPUT","INTERRUPT_REQUESTED","INTERRUPT_STOPPED") for e in events)):
+        return False
+    return _clean_phrase(result, mic, gate)
+
+
+def independent_audio(directory, meta, events, result, *, high_pass=False, pcm_lag=acoustic_lag):
     """Use logs to reject conflicting ownership, not to place the acoustic onset."""
     from echo_eval.judge.dialogue_independent import window
     review = meta.get("attribution") or {}
-    if not _local_reply_allowed(meta):
+    if (not _local_reply_allowed(meta) or review.get("status") == "uncertain"
+            or review.get("mixed_finals") or meta.get("match_status") == "ambiguous"):
+        result["acoustic_reason"] = "问句未播完或本轮归属不明确"
         return
     rows = window(meta, events)
     owners = set(review.get("asr_turns",[]))
     if meta.get("asr_turn"):
         owners.add(meta["asr_turn"])
     outputs = [e for e in rows if e.get("event")=="TTS_FIRST_OUTPUT"]
-    if any(e.get("request_turn") and e["request_turn"] not in owners for e in outputs):
+    # A poor, discarded transcript can leave the sole response unlinked.
+    # It may corroborate audible sound only, never a transcript or MOS clip.
+    finals = [e for e in rows if e.get("event")=="ASR_FINAL" and e.get("complete") and e.get("text")]
+    single = (not owners and not review.get("outputs") and meta.get("match_status")=="no_asr"
+              and len(outputs)==len(finals)==1 and finals[0].get("turn")
+              and finals[0]["turn"]==outputs[0].get("request_turn"))
+    if not single and any(e.get("request_turn") and e["request_turn"] not in owners for e in outputs):
+        result["acoustic_reason"] = "录音窗口含其他请求的回复"
         return
     if any(e.get("event")=="ASR_FINAL" and normalized(e.get("text") or "") in WAKE_FORMS+CONFIRMED_WAKE_TRANSCRIPTS
            for e in rows):
+        result["acoustic_reason"] = "窗口内再次唤醒"
         return
-    if outputs and not meta.get("tts_first_output") and not meta.get("independent_reply"):
+    if outputs and not single and not meta.get("tts_first_output") and not meta.get("independent_reply"):
+        result["acoustic_reason"] = "窗口内的首播事件无法归属"
         return
     media = directory/"steps" if (directory/"steps").is_dir() else directory
     ref, duration = read_levels(media/"question.wav")
     mic, _ = read_levels(media/"microphone.wav", high_pass=high_pass)
     first,last = speech_bounds(ref)
-    lag, confidence = align_question(ref,mic,first,last)
+    lag, confidence = _recording_lag(media, meta, ref, mic, first, last, result, pcm_lag)
     head, projected, source = question_bounds(meta,ref,duration,first,last,lag)
     result.update(mark_source=source, question_onset_ms=head)
     tail = reference_tail(mic,ref,first,last,lag,projected,result)
@@ -490,42 +596,82 @@ def independent_audio(directory, meta, events, result, *, high_pass=False):
         return e.get("session_id"), e.get("record_seq"), e.get("output_epoch")
     owned = {token(o) for o in review.get("outputs", [])}
     linked = (meta.get("match_status") == "matched" and meta.get("tts_first_output")
-              and outputs and token(outputs[0]) in owned and confidence >= .65
+              and outputs and token(outputs[0]) in owned and (confidence >= .65 or "pcm_alignment" in result)
               and all(s and seq is not None for s,seq,_ in owned))
     source = "推定·录音独立定位"
+    if result.get("pcm_verified"):
+        source = "推定·问句首尾波形独立定位"
     hint = (meta.get("voice_metrics") or {}).get("first_output_from_tail_ms") if linked else None
-    if high_pass:
-        # Recalculate the cross-check on this alignment. A device time alone is never an onset.
-        bounds = meta.get("mic_start_device_bounds_ms")
-        if (not linked or not isinstance(bounds, list) or len(bounds) != 2
-                or not all(numeric(v) for v in bounds) or not 0 <= bounds[1] - bounds[0] <= 1000):
-            return
-        stamp = device_event_ms(outputs[0])
-        if stamp is None:
-            return
+    bounds = meta.get("mic_start_device_bounds_ms")
+    played = meta.get("question_device_start_ms")
+    stamp = device_event_ms(outputs[0]) if linked or single else None
+    # Only a clock consistent with actual playback may veto an independent
+    # onset. A clipped first answer cannot be replaced by the second one.
+    checked = (stamp is not None and isinstance(bounds,list) and len(bounds)==2
+               and all(numeric(v) for v in bounds) and 0 <= bounds[1]-bounds[0] <= 1000)
+    calibrated = checked and numeric(played) and abs(lag+sum(bounds)/2-played) <= 500
+    if calibrated or (high_pass and checked):
         hint = round(stamp - sum(bounds)/2 - tail)
-    start = _reply_search_start(result, ref, lag, tail, confidence, hint)
-    onset = _first_reply_onset(media/"microphone.wav", mic, tail, candidates=candidates, search_start=start)
+        if calibrated and hint < 0 and len(outputs)>1:
+            result["acoustic_reason"] = "首次输出与问句重叠，后续输出不能替代首音"
+            return
+    elif high_pass:
+        return
+    start, gate = _reply_window(result, ref, mic, lag, last, tail, confidence, hint)
+    unsupported = not meta.get("tts_first_output") and not meta.get("independent_reply")
+    filtered = False
+    if (not high_pass and (unsupported or calibrated) and gate >= 100
+            and (result.get("pcm_verified") or confidence >= .65)):
+        # Low-frequency rumble can hide a quieter first phrase or extend the
+        # clip. Keep the prompt location, raw spectra and original audio.
+        levels, _ = read_levels(media/"microphone.wav", high_pass=True)
+        _, lower = _reply_window(result, ref, levels, lag, last, tail, confidence, hint)
+        if lower <= gate/2:
+            mic, gate = levels, lower
+            filtered = True
+    onset = _first_reply_onset(media/"microphone.wav", mic, tail, candidates=candidates, search_start=start, gate=gate)
     if onset is None and linked:
         onset = _supported_onset(mic, tail, candidates, hint, search_start=start)
         if onset is not None:
             source = "推定·本轮首播佐证录音起音"
             result["onset_candidates_ms"] = candidates
     if onset is None:
+        result["acoustic_reason"] = "无持续回复、存在重叠或首音边界不稳定"
         return
-    if high_pass:
-        if not -250 <= onset-tail-hint <= 1500:
+    if unsupported:
+        # A broadband fan can pass the frequency test. For unsupported
+        # onsets require speech-like modulation in the first phrase itself.
+        phrase = [v for v in mic[onset//10:onset//10+70] if v >= gate]
+        if (len(phrase) < 12 or quantile(phrase,.9) < 1.45*quantile(phrase,.1)
+                or (filtered and (len(phrase)<18 or quantile(phrase,.9)<2*gate))
+                or ("pcm_alignment" in result and onset-start < 100)):
+            result["acoustic_reason"] = "声音过于平稳、过短或与播放尾音重叠"
+            return
+        source = "推定·问句后首段可分离语音"
+    active = [i for i in range(onset//10,len(mic)) if mic[i]>=gate]
+    if calibrated and onset-tail < hint-250:
+        result["acoustic_reason"] = "检测到的声音明显早于同轮首播，不能确认归属"
+        return
+    if unsupported and any(b-a>150 and a-onset//10<50 for a,b in zip(active,active[1:])):
+        result["acoustic_reason"] = "短促声音与后续回复相隔过久，无法确认首音"
+        return
+    if high_pass or filtered:
+        if (high_pass or calibrated) and not -250 <= onset-tail-hint <= 1500:
+            result["acoustic_reason"] = "高通复核的首音与输出时间不一致"
             return
         source += "（80 Hz 高通复核）"
-    gate = max(18.,quantile(mic,.15)*4)
+    result.pop("acoustic_reason", None)
     result.update(first_audio_ms=onset-tail, audio_source=source)
     result.update(acoustic_onset_ms=onset,question_tail_ms=tail,alignment=confidence)
     if onset >= tail:
         result.update(_player_review(meta, events))
-    active = [i for i in range(onset//10,len(mic)) if mic[i]>=gate]
     if (len(active)>=25 and len(mic)-active[-1]>=50
             and all(b-a<=150 for a,b in zip(active,active[1:]))):
         result["acoustic_end_ms"] = (active[-1]+1)*10
+        if _isolated_reply(meta, events, result, mic, gate):
+            result["acoustic_clip_ready"] = True
+    else:
+        result["acoustic_reason"] = "首音已定位，回复尾界缺少静音或存在多段歧义"
     if linked:
         # MOS needs a clean tail too. Do not use a second, unlinked output.
         if (owned == {token(o) for o in outputs}
@@ -534,10 +680,20 @@ def independent_audio(directory, meta, events, result, *, high_pass=False):
             end = _linked_tail(mic, active, onset, gate)
             stamps = [o.get("output_ms") for o in review["outputs"]]
             bounds = meta.get("mic_start_device_bounds_ms")
+            # One confirmed local output can corroborate a clean recording
+            # without a calibrated clock. Never infer player drain this way.
+            if (not bounds and len(outputs)==1 and len(stamps)==1
+                    and end is not None and end==result.get("acoustic_end_ms")
+                    and meta.get("playback_end_confirmed") and not meta.get("reply_interrupted")
+                    and not meta.get("planned_interruption") and not meta.get("context_reset_at")
+                    and not meta.get("barge_output") and _clean_phrase(result, mic, gate)):
+                result["linked_clip_end_ms"] = end
+                result.pop("acoustic_reason", None)
             if (end is not None and isinstance(bounds, list) and len(bounds)==2
                     and all(numeric(x) for x in bounds+stamps) and 0 <= bounds[1]-bounds[0] <= 1000
                     and end >= max(stamps)-bounds[1]-100):
                 result["linked_clip_end_ms"] = end
+                result.pop("acoustic_reason", None)
                 # Measure from the verified phrase end only for a single near-gate
                 # 10 ms tick followed by at least 200 ms of quiet. Keep the last
                 # active frame for stronger, repeated or possibly cut-off sounds.
@@ -608,7 +764,7 @@ def _waveform_review(directory, meta, events, result):
     need_marks = result.get("question_tail_ms") is None
     need_sound = (result.get("first_audio_ms") is None and meta.get("match_status") == "matched"
                   and meta.get("tts_first_output") and len(outputs) == 1)
-    if (not (need_marks or need_sound) or not _local_reply_allowed(meta)
+    if (not (need_marks or need_sound) or not _local_reply_allowed(meta) or meta.get("noise_mix")
             or not meta.get("asr_text") or meta.get("asr_ownership")
             or meta.get("match_status") not in ("matched", "no_linked_output")
             or owner.get("status") == "uncertain" or owner.get("mixed_finals")
@@ -669,7 +825,10 @@ def _waveform_review(directory, meta, events, result):
 
 
 def turn_timing(directory, meta, events):
-    result = _linked_timing(directory,meta,events)
+    # ASR, raw and high-pass checks share the exact same PCM for this turn.
+    # Never cache paths across replays: a recording may have been replaced.
+    pcm_lag = lru_cache(maxsize=1)(acoustic_lag)
+    result = _linked_timing(directory,meta,events,pcm_lag)
     result.update(device_intervals(meta, events))
     offsets = {e["clock_offset_ms"] for e in events if type(e.get("clock_offset_ms")) is int}
     if len(offsets) == 1:
@@ -679,19 +838,28 @@ def turn_timing(directory, meta, events):
     # Preserve a human mark or a digest-verified offline measurement only.
     if result.get("first_audio_ms") is None:
         try:
-            independent_audio(directory,meta,events,result)
-        except (OSError,ValueError,EOFError,wave.Error):
-            pass
+            independent_audio(directory,meta,events,result,pcm_lag=pcm_lag)
+        except (OSError,EOFError,wave.Error):
+            result["acoustic_reason"] = "问句或现场录音缺失或格式异常"
+        except ValueError as exc:
+            result["acoustic_reason"] = str(exc)
+        bounds = meta.get("mic_start_device_bounds_ms")
+        if (result.get("pcm_alignment") and meta.get("match_status") not in ("empty_asr","no_asr")
+                and result.get("asr_first_ms") is None
+                and isinstance(bounds, list) and len(bounds) == 2 and all(numeric(t) for t in bounds)
+                and 0 <= bounds[1]-bounds[0] <= 1000):
+            _measure_first_text(meta, events, result)
     if (result.get("first_audio_ms") is None and meta.get("match_status") == "matched"
             and meta.get("tts_first_output") and (meta.get("attribution") or {}).get("outputs")
             and (meta.get("attribution") or {}).get("status") != "uncertain"
             and not (meta.get("asr_ownership") or {}).get("inferred")):
         retry = {}
         try:
-            independent_audio(directory, meta, events, retry, high_pass=True)
+            independent_audio(directory, meta, events, retry, high_pass=True,pcm_lag=pcm_lag)
         except (OSError, ValueError, EOFError, wave.Error):
             pass
         if retry.get("first_audio_ms") is not None:
+            result.pop("acoustic_reason", None)
             result.update(retry)
             if result.get("asr_first_ms") is None:
                 _measure_first_text(meta, events, result)
