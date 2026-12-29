@@ -176,6 +176,98 @@ def test_model_inputs_do_not_require_asr_or_output(tmp_path,monkeypatch):
     assert summary["coverage"]["asr"]["scored"]==0
 
 
+def test_independent_metric_failures_keep_later_cases(tmp_path, monkeypatch):
+    for n in range(1, 5):
+        d = tmp_path / str(n)
+        d.mkdir()
+        audio(d)
+        (d/"voice.json").write_text(json.dumps(dict(row(), case_id=str(n))))
+        (d/"timeline.json").write_text(json.dumps([event(1,"今天晴天","TTS_TEXT","b")]))
+    original = quality.scored_clip
+    def clip(d, *args):
+        if d.name == "2":
+            raise RuntimeError("private")
+        return original(d, *args)
+    def score(kind, *args):
+        if kind == "text" and not args[1]["history"] and not calls:
+            calls.append(kind)
+            raise RuntimeError("private")
+        return dict(status="scored", score=4)
+    def session(dirs, *args):
+        if dirs[0].name == "3":
+            raise RuntimeError("private")
+        return dict(status="scored", score=4)
+    calls = []
+    monkeypatch.setattr(quality, "configured", lambda *args: {})
+    monkeypatch.setattr(quality, "evaluate", score)
+    monkeypatch.setattr(quality, "scored_clip", clip)
+    monkeypatch.setattr(quality, "score_session", session)
+    out = tmp_path/"quality"
+    report = quality.score_batch(tmp_path, out, None, "", "")
+    assert report["state"] == "completed" and report["processed_rounds"] == 4
+    assert report["metric_errors"] == {"text":1, "mos":1, "e2e_mos":1}
+    assert report["text_status"]["scored"] == report["mos_status"]["scored"] == 3
+    assert report["e2e_mos_status"]["scored"] == 3
+    assert "private" not in (out/"1"/"metrics.json").read_text(encoding="utf8")
+
+
+def test_verified_audio_without_caption_is_independent_of_qa(tmp_path, monkeypatch):
+    d = tmp_path/"1"
+    d.mkdir()
+    audio(d)
+    meta = dict(row(), match_status="matched", tts_first_output=True,
+                outcome="reply_output_logged", playback_end_confirmed=True)
+    (d/"voice.json").write_text(json.dumps(meta))
+    (d/"timeline.json").write_text("[]")
+    monkeypatch.setattr(quality, "configured", lambda *args: {})
+    monkeypatch.setattr(quality, "turn_timing", lambda *args: dict(first_audio_ms=500))
+    monkeypatch.setattr(quality, "score_session", lambda *args: dict(status="skipped"))
+    monkeypatch.setattr(quality, "scored_clip", lambda *args: (b"audio", dict(end_basis="verified")))
+    calls = []
+    def score(kind, model, data, old, audio=None):
+        calls.append(kind)
+        assert not data["subtitle"] and audio == b"audio"
+        return dict(status="scored",score=4)
+    monkeypatch.setattr(quality, "evaluate", score)
+    out = tmp_path/"quality"
+    report = quality.score_batch(tmp_path,out,None,"","")
+    assert report["qa"]["success"] == 0 and report["text_mean"] is None
+    assert report["mos_audio_only_count"] == 1 and calls == ["mos"]
+    replay = quality.score_batch(tmp_path,out,None,"","",report_only=True)
+    assert replay["mos_audio_only_count"] == 1 and calls == ["mos"]
+    for change in (dict(playback_end_confirmed=False), dict(planned_interruption=True),
+                   dict(attribution={"status":"uncertain"})):
+        (d/"voice.json").write_text(json.dumps(dict(meta, **change)))
+        assert quality.score_batch(tmp_path,out,None,"","")["mos_mean"] is None
+    assert calls == ["mos"]
+
+
+def test_scoring_interrupted_is_not_unplayed_and_faults_are_local(tmp_path, monkeypatch):
+    d = tmp_path/"1"
+    d.mkdir()
+    audio(d)
+    (d/"voice.json").write_text(json.dumps(dict(row(), outcome="reply_output_logged",
+        recording_end_reason="session_finished", match_status="matched", tts_first_output=True)))
+    (d/"timeline.json").write_text("[]")
+    def fail(*args):
+        raise RuntimeError("private")
+    monkeypatch.setattr(quality, "configured", lambda *args: {})
+    monkeypatch.setattr(quality, "asr_score", fail)
+    monkeypatch.setattr(quality, "turn_timing", fail)
+    monkeypatch.setattr(quality.dialogue_qa, "annotate", fail)
+    monkeypatch.setattr(quality, "final_reply", lambda *args: "回答")
+    monkeypatch.setattr(quality, "evaluate", lambda *args: dict(status="scored",score=75))
+    monkeypatch.setattr(quality, "score_session", lambda *args: dict(status="skipped"))
+    out = tmp_path/"quality"
+    report = quality.score_batch(tmp_path,out,None,"","")
+    assert report["text_mean"] == 75 and report["qa"]["pending"] == 1
+    assert report["metric_errors"] == {"asr":1,"timing":1,"qa_error":1}
+    record = json.loads((out/"1"/"metrics.json").read_text(encoding="utf8"))
+    report = quality.publish(out, [record], 3, "interrupted")
+    assert report["qa"]["not_run"] == report["execution"]["not_run"] == 0
+    assert report["unprocessed_rounds"] == 2
+
+
 def test_supported_onset_does_not_use_clock_as_latency():
     from echo_eval.judge.dialogue_timing import _supported_onset
     mic = [0]*200+[150]*70

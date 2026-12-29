@@ -241,7 +241,10 @@ def aggregate(summary, records, count_chars, percentile):
     planned = summary["planned_rounds"]
     interruptions = sum(r["qa"]["status"] == "计划打断" for r in records)
     reasons = Counter(r["qa"]["reason"] for r in records if not successful(r) and r["qa"]["status"] != "计划打断")
-    missing = max(0,planned-len(records)) if summary["state"] != "running" else 0
+    # Interrupted scoring cannot tell us whether the remaining prompts played.
+    if summary["state"] == "interrupted":
+        summary["unprocessed_rounds"] = max(0, planned-len(records))
+    missing = max(0,planned-len(records)) if summary["state"] == "completed" else 0
     if missing:
         reasons["未播放"] += missing
     if records and all("verdict" in r for r in records):
