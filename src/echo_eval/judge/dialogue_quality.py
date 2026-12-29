@@ -166,6 +166,20 @@ def missing(reason):
     return dict(status="skipped", reason=reason)
 
 
+def metric_error(name, exc):
+    # Model exceptions may contain credentials or raw request bodies.
+    return dict(status="error", reason=f"{name}计算异常（{type(exc).__name__}）")
+
+
+def evaluate_metric(kind, *args):
+    try:
+        return evaluate(kind, *args)
+    except MemoryError:
+        raise
+    except Exception as exc:
+        return metric_error(kind, exc)
+
+
 def score_session(directories, records, model, dest, cached):
     case = records[0]["case_id"]
     old = read_json(cached) if cached.is_file() else {}
@@ -189,7 +203,7 @@ def score_session(directories, records, model, dest, cached):
             info["audio_parts"] = len(transmitted)
         with open_report(dest/"session.wav", binary=True) as tmp:
             tmp.write(audio)
-        result = evaluate("e2e_mos", model, data, old, transmitted)
+        result = evaluate_metric("e2e_mos", model, data, old, transmitted)
         result.update(clip="session.wav", encoding=encoding, **info)
     except (ValueError, OSError, EOFError, wave.Error) as exc:
         result = missing(str(exc))
@@ -290,6 +304,11 @@ def recover_batch_sessions(batch, out, model):
 
 def publish(out, records, planned, state):
     summary = dict(state=state, planned_rounds=planned, processed_rounds=len(records), asr={})
+    summary["metric_errors"] = dict(Counter(
+        key for r in records for key in ("asr", "timing", "qa_error", "text", "mos", "e2e_mos")
+        if r.get(key, {}).get("status") == "error"))
+    summary["mos_audio_only_count"] = sum(r["mos"].get("caption_source") == "audio_only"
+                                           and r["mos"]["status"] == "scored" for r in records)
     summary["asr_ownership_status"] = dict(Counter(r["asr"]["ownership"]["status"] for r in records if r["asr"].get("ownership")))
     for r in records:
         a = r["asr"]
@@ -452,8 +471,10 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                                 asr["reason"] = "会话已结束，本轮未取得有效 ASR 终稿，未计入准确率"
                         elif meta.get("asr_recovered_sequences"):
                             asr["note"] = "；".join(filter(None, (asr.get("note"), "已核验并补齐本轮 ASR 终稿正文")))
-                    except (OSError,ValueError,TypeError,KeyError):
-                        asr = missing("无法解析本轮识别证据")
+                    except MemoryError:
+                        raise
+                    except Exception as exc:
+                        asr = metric_error("ASR", exc)
                     audio_caption = ""
                     inferred_snapshot = False
                     try:
@@ -486,7 +507,12 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     r = dict(case_id=case,turn=turn,question=meta.get("expected_text") or "",reply=reply,asr=asr)
                     r["played"] = bool(meta.get("question_playback_completed"))
                     r["reply_basis"] = reply_basis
-                    r["timing"] = turn_timing(d, meta, events)
+                    try:
+                        r["timing"] = turn_timing(d, meta, events)
+                    except MemoryError:
+                        raise
+                    except Exception as exc:
+                        r["timing"] = metric_error("时延", exc)
                     if not reply and r["timing"].get("local_drain_quiet_ms"):
                         reply = drained_caption(meta, extended, r["timing"])
                         if reply:
@@ -503,21 +529,36 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             meta["reply_interrupted"] = True
                         elif stop == "session_end":
                             meta["session_end_stop"] = True
-                        dialogue_qa.annotate(r,meta,events)
+                        try:
+                            dialogue_qa.annotate(r,meta,events)
+                        except MemoryError:
+                            raise
+                        except Exception as exc:
+                            r["qa_error"] = metric_error("问答判定", exc)
+                            reason = r["qa_error"]["reason"]
+                            r.setdefault("asr_tail", dict(status="缺证据", reason=reason))
+                            r["qa"] = dict(status="待确认", reason=reason, truncated=False)
+                            state, detail = dialogue_qa.execution(meta)
+                            r["verdict"] = dict(execution=state, execution_reason=detail,
+                                                interaction="待确认", interaction_reason=reason)
                     # Read-only case review after the playback and QA verdicts are final.
                     original_reply = reply
                     following = metas[i+1] if i+1 < len(metas) else None
                     later = captions[i+1] if following else ()
                     delayed = next_interrupted_caption(meta, extended, following, later)
                     r["interrupted_caption"] = delayed or interrupted_caption(meta, extended)
-                    pending_end = r.get("qa", {}).get("reason") == "播完未确认"
-                    if not reply and (dialogue_qa.successful(r) or pending_end):
+                    # Caption recovery depends on playback evidence, not ASR accuracy.
+                    playback, reason = ("", "")
+                    if with_qa and not r.get("qa_error"):
+                        playback, reason = dialogue_qa.reply_verdict(meta, r["timing"])
+                    pending_end = reason == "播完未确认"
+                    if not reply and (playback == "成功" or pending_end):
                         try:
                             candidate, detail = recovered_reply(meta, extended, following, later,
                                                                 directory=d, delayed_only=pending_end)
                         except (KeyError, TypeError, ValueError):
                             candidate, detail = "", ""
-                        if candidate and dialogue_qa.successful(r):
+                        if candidate and playback == "成功":
                             reply = candidate
                             r.update(reply=reply, reply_basis="推定·" + detail)
                         elif candidate and pending_end:
@@ -527,7 +568,7 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     elif not reply and r["interrupted_caption"]:
                         basis = f"第 {following['turn']} 轮回查到同一回复，" if delayed else ""
                         r["reply_anomaly"] = basis + "字幕带打断标记，不能证明播完，仅供复核"
-                    elif not reply and dialogue_qa.successful(r):
+                    elif not reply and playback == "成功":
                         r["reply_anomaly"] = "缺少可核实的完整字幕，跳过文本评分"
                     elif not reply and pending_end:
                         r["reply_anomaly"] = "播完未确认，未取得可评分的完整字幕"
@@ -539,8 +580,12 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                               and owner.get("status") != "uncertain" and not meta.get("reply_interrupted")
                               and meta.get("recording_end_reason") != "interrupted_reply_ready")
                     text_ok = bool(reply and r["question"] and ("qa" not in r or linked))
-                    mos_ok = bool((original_reply or audio_caption) and ("qa" not in r or
-                                  (linked and dialogue_qa.playback_confirmed(meta, r["timing"]))))
+                    audio_only = not (original_reply or audio_caption)
+                    if audio_only:
+                        # Never use an unowned recording or a planned interruption.
+                        mos_ok = bool(linked and playback == "成功" and not r["interrupted_caption"])
+                    else:
+                        mos_ok = not with_qa or (linked and dialogue_qa.playback_confirmed(meta, r["timing"]))
                     if report_only:
                         if old and (old.get("case_id"),old.get("turn")) != (case,turn):
                             raise ValueError(f"{d} 与已保存评分的轮次不符")
@@ -549,7 +594,9 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                                 r[name] = missing("缺少可归属的完整回复或问句" if name == "text" else "缺少播报字幕或播完证据")
                                 continue
                             same = old.get("question")==r["question"] and old.get("reply")==reply
-                            if name == "mos" and not original_reply:
+                            if name == "mos" and audio_only:
+                                same = same and (old.get("mos") or {}).get("caption_source") == "audio_only"
+                            elif name == "mos" and not original_reply:
                                 same = old.get("question")==r["question"] and bool(caption_hash) and (old.get("mos") or {}).get("caption_sha256")==caption_hash
                             r[name] = (old.get(name) if same else None) or missing("待评")
                         write_atomic(path, r)
@@ -562,7 +609,7 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                         data = {"question":r["question"],"answer":reply,"history":history}
                         if meta.get("expected_answer"):
                             data["expected_answer"] = meta["expected_answer"]
-                        r["text"] = evaluate("text",models["text"],data,old.get("text",{}))
+                        r["text"] = evaluate_metric("text",models["text"],data,old.get("text",{}))
                     else:
                         r["text"] = missing("缺少可归属的完整回复或问句")
                     write_atomic(path,dict(r,mos=old.get("mos",{})))
@@ -575,15 +622,23 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             with open_report(clip_path, binary=True) as tmp:
                                 tmp.write(wav)
                             payload = mos_input(original_reply or audio_caption,bounds)
-                            if audio_caption:
+                            if audio_only:
+                                payload["字幕说明"] = "无参考字幕。只评本轮录音中可听的清晰度、自然度和语调，不推测原文或按字幕缺失扣分。"
+                                bounds["caption_source"] = "audio_only"
+                                bounds["end_basis"] += " · 仅音频（无字幕）"
+                            elif audio_caption:
                                 payload["字幕说明"] = "仅有本轮最新非终稿字幕，仅作辅助。只评实际录音的清晰度、自然度及可核实的读音，字幕差异或缺失不扣分。"
                                 bounds["end_basis"] += " · 推定字幕（非终稿）"
                                 bounds["caption_source"] = "window_partial"
                                 bounds["caption_sha256"] = caption_hash
-                            r["mos"] = evaluate("mos",models["mos"],payload,old.get("mos",{}),wav)
+                            r["mos"] = evaluate_metric("mos",models["mos"],payload,old.get("mos",{}),wav)
                             r["mos"].update(clip="reply.wav",**bounds)
                         except (ValueError,OSError,EOFError,wave.Error) as exc:
                             r["mos"] = missing(str(exc))
+                        except MemoryError:
+                            raise
+                        except Exception as exc:
+                            r["mos"] = metric_error("播报切分", exc)
                     write_atomic(path,r)
                     history.append({"question":r["question"],"answer":reply or None})
                     records.append(r)
@@ -593,8 +648,18 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                 saved = case_out/"session.json"
                 if report_only and not saved.is_file():
                     saved = batch/"quality"/case_dir.name/"session.json"
-                case_records[0]["e2e_mos"] = score_session(
-                    directories, case_records, models.get("mos"), case_out, saved)
+                try:
+                    case_records[0]["e2e_mos"] = score_session(
+                        directories, case_records, models.get("mos"), case_out, saved)
+                except (MemoryError, OSError):
+                    raise
+                except Exception as exc:
+                    if report_only:
+                        raise
+                    result = metric_error("整场音质", exc)
+                    result.update(case_id=case_records[0]["case_id"], rounds=len(case_records))
+                    write_atomic(saved, result)
+                    case_records[0]["e2e_mos"] = result
                 if not report_only:
                     publish(out,records,planned,"running")
         except Exception:

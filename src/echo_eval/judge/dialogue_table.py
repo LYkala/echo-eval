@@ -38,6 +38,8 @@ def character_counts(record):
 def note_for(record):
     asr, mos, text, timing = (record[name] for name in ("asr", "mos", "text", "timing"))
     notes = []
+    if timing.get("status") == "error":
+        notes.append(timing["reason"])
     for key, label in SDK_INTERVALS.items():
         if timing.get(key) is not None:
             notes.append(f"端侧日志 {label} {timing[key]} ms")
