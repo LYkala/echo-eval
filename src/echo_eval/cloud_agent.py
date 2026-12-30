@@ -346,7 +346,7 @@ def start_worker(client: CloudClient, job: dict, folder: Path, config_path: Path
     cfg.capture.local_dir = str(folder / "captures")
     cfg.precondition.cache_dir = str(REPO_ROOT / "artifacts" / "precondition_cache")
     plays_voice = not voice and not cfg.run.use_text_interface
-    if plays_voice and cfg.run.wake_enabled:
+    if job.get("moduleRealtime") or (plays_voice and cfg.run.wake_enabled):
         agent_log(f"任务 {job['id']}：正在同步唤醒录音。")
         count = sync_assets(client, job, "wake", folder / "wake")
         agent_log(f"任务 {job['id']}：已同步唤醒录音 {count} 份。")

@@ -90,7 +90,13 @@ export function ModuleTestEvidence({ id, caseId, name }: { id: string; caseId: s
     {error ? <p role="alert" className="text-red-700">{error}</p> : !evidence ? <p role="status">正在读取评测证据…</p> : <>
       {evidence.reason && <p>{evidence.reason}</p>}
       {evidence.actualTitle && <p>实际播放 {evidence.actualTitle}</p>}
+      {(evidence.attempts?.length ?? 0) > 1 && <ol aria-label="用例执行记录" className="space-y-1 text-muted-foreground">
+        {evidence.attempts?.map(({ number, status, reason, dispatched }) => <li key={number}>
+          第 {number} 次尝试 · {dispatched === false ? "未下发点击" : caseLabel[status]}{reason ? ` · ${reason}` : ""}
+        </li>)}
+      </ol>}
       {back?.status === "returned" && <p>已确认返回模块页签</p>}
+      {back?.status === "already_on_module" && <p>已确认当前仍在模块页签</p>}
       {back?.status === "unconfirmed" && <p className="text-amber-800">未能确认返回模块页签，剩余用例未执行。</p>}
       {back?.attempts?.some(({ reason }) => reason) && <ul className="space-y-1 text-muted-foreground">
         {back.attempts.map(({ number, reason }) => reason && <li key={number}>第 {number} 次返回 · {reason}</li>)}

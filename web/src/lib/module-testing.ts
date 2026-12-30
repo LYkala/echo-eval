@@ -146,7 +146,7 @@ export async function generateModuleRun(id: string) {
       sha256: createHash("sha256").update(bytes).digest("hex") });
     scan.datasetId = id;
     const job = createAndStartJob({ datasetId: id, agentId: scan.agentId, backend: "vl", moduleScanId: id,
-      params: { use_text_interface: scan.textMode, wake_enabled: !scan.textMode, latency_enabled: true } });
+      params: { use_text_interface: scan.textMode, wake_enabled: true, latency_enabled: true } });
     scan.jobId = job.id;
     scan.status = "started";
     saveModuleScan(scan);

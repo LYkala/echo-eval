@@ -47,16 +47,20 @@ export function moduleCaseEvidence(job: JobMeta, caseId: string) {
   const timeline = detail.timeline as {
     actual_title?: string;
     frames?: Array<{ second: number; file: string }>;
-    return?: { status: string; attempts?: Array<{ number: number; file?: string; returned?: boolean; reason?: string }> };
+    attempts?: Array<{ number: number; status: JobCaseStatus; reason?: string; actual_title?: string; dispatched?: boolean }>;
+    return?: { status: string; before_back?: { file?: string; reason?: string };
+      attempts?: Array<{ number: number; file?: string; returned?: boolean; reason?: string }> };
   } | null;
   const verdict = (detail.evaluation as { result_parsed?: Array<{ reason?: string }> } | null)?.result_parsed?.[0];
   const labels = new Map<string, string>([["00-before.png", "下发前"]]);
   for (const frame of timeline?.frames ?? []) labels.set(frame.file, `点击后第 ${frame.second} 秒`);
+  const beforeBack = timeline?.return?.before_back?.file;
+  if (beforeBack) labels.set(beforeBack, "返回前核验");
   for (const attempt of timeline?.return?.attempts ?? []) {
     if (attempt.file) labels.set(attempt.file, `第 ${attempt.number} 次返回核验`);
   }
   return {
-    reason: verdict?.reason || detail.result.error, actualTitle: timeline?.actual_title, back: timeline?.return,
+    reason: verdict?.reason || detail.result.error, actualTitle: timeline?.actual_title, back: timeline?.return, attempts: timeline?.attempts,
     latency: detail.latency, utteranceLogs: detail.utteranceLogs,
     frames: detail.frames.map((url, index) => ({ url, label: labels.get(url.split("/").pop() ?? "") ?? `评测截图 ${index + 1}` })),
   };

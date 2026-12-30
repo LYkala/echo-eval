@@ -115,6 +115,7 @@ print(json.dumps({"elements": [
   assert.equal(claimed.id, scan.jobId);
   assert.equal(claimed.moduleRealtime, true);
   assert.equal(claimed.params.latency_enabled, true);
+  assert.equal(claimed.params.wake_enabled, true);
   assert.equal(claimed.extension, ".csv");
   const claim = { id: claimed.id, claimId: claimed.claimId };
   const targetCase = { case_id: "MOD-001", name: "点击测试节目", index: 1 };
@@ -134,6 +135,7 @@ print(json.dumps({"elements": [
     writeFile(path.join(caseDir, "evaluation.json"), JSON.stringify({ result_parsed: [{ reason: "片名一致" }] })),
     writeFile(path.join(caseDir, "latency_summary.json"), JSON.stringify({ mode: "secperf", enabled: true })),
     writeFile(path.join(caseDir, "timeline.json"), JSON.stringify({ actual_title: "测试节目", frames: [{ second: 1, file: "after-01.png" }],
+      attempts: [{ number: 1, status: "failed", reason: "片名不同", dispatched: true }, { number: 2, status: "passed", dispatched: true }],
       return: { status: "returned", attempts: [{ number: 1, file: "return-01.png", returned: true }] } })),
     ...["00-before.png", "after-01.png", "return-01.png"].map((file) => writeFile(path.join(caseDir, "frames", file), Buffer.from(image, "base64"))),
   ]);
@@ -149,6 +151,7 @@ print(json.dumps({"elements": [
   assert.equal(evidence.reason, "片名一致");
   assert.equal(evidence.actualTitle, "测试节目");
   assert.equal(evidence.back.status, "returned");
+  assert.deepEqual(evidence.attempts.map(({ status }) => status), ["failed", "passed"]);
   assert.equal(evidence.latency.mode, "secperf");
   assert.deepEqual(evidence.frames.map(({ label }) => label), ["下发前", "点击后第 1 秒", "第 1 次返回核验"]);
   assert.equal((await (await GET(new Request(url, { headers: admin }))).json()).items[0].evaluationStatus, "passed");

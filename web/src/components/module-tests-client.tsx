@@ -167,6 +167,7 @@ export function ModuleTestsClient() {
             value={textMode ? "text" : "voice"} onChange={(event) => setTextMode(event.target.value === "text")}>
             <option value="text">ADB 文字接口</option><option value="voice">真实语音链路（TTS 外放）</option>
           </select>
+          <p className="text-xs text-muted-foreground">每次点击前都播放唤醒词。查找用例时的滑动和返回由 ADB 执行。</p>
         </div>
         <div className="space-y-2">
           <Label htmlFor="module-limit">截图上限</Label>

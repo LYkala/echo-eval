@@ -96,7 +96,20 @@ def same_screen(before: bytes, after: bytes, row: int = 0) -> bool:
     return sorted(changes)[len(changes) // 2] < 4.0
 
 
-def _swipe(adb: AdbClient, width: int, height: int, direction: str, row: int = 0):
+def _send_input(adb: AdbClient, command: str, action: str) -> None:
+    result = adb.shell(command, check=False, timeout=10)
+    detail = "\n".join(filter(None, (result.stderr, result.stdout))).strip()
+    if "SecurityException" in detail or "INJECT_EVENTS" in detail:
+        raise ModuleScanError(f"S50 拒绝了 ADB {action}，请检查设备的远程输入授权。")
+    if result.returncode != 0:
+        raise ModuleScanError(f"ADB {action}失败（退出码 {result.returncode}）：{detail[:300]}")
+
+
+def module_back(adb: AdbClient) -> None:
+    _send_input(adb, "input keyevent KEYCODE_BACK", "返回")
+
+
+def module_swipe(adb: AdbClient, width: int, height: int, direction: str, row: int = 0) -> None:
     x, y = width // 2, height * row // 1000
     points = {
         "up": (x, height * 84 // 100, x, height * 49 // 100),
@@ -104,9 +117,7 @@ def _swipe(adb: AdbClient, width: int, height: int, direction: str, row: int = 0
         "left": (width * 79 // 100, y, width * 30 // 100, y),
         "right": (width * 30 // 100, y, width * 79 // 100, y),
     }[direction]
-    result = adb.shell(f"input swipe {' '.join(map(str, points))} 760", timeout=10)
-    if "SecurityException" in str(result.stderr) or "INJECT_EVENTS" in str(result.stderr):
-        raise ModuleScanError("S50 拒绝了 ADB 滑动，请检查设备的远程输入授权。")
+    _send_input(adb, f"input swipe {' '.join(map(str, points))} 760", "滑动")
     time.sleep(0.75)
 
 
@@ -139,7 +150,7 @@ def _open_tab(adb: AdbClient, package: str, tab: str) -> tuple[int, int]:
         # Only drag a declared horizontal navigation container near the top.
         rows = [row for row in _horizontal_rows(tree, width, height) if row < 230]
         if rows:
-            _swipe(adb, width, height, "left" if header_swipes < 3 else "right", rows[0])
+            module_swipe(adb, width, height, "left" if header_swipes < 3 else "right", rows[0])
             header_swipes += 1
         else:
             # A cold launch can expose a splash or an empty header before the tabs are loaded.
@@ -218,7 +229,7 @@ def scan_module(adb: AdbClient, cfg: AppConfig, app: str, tab: str, override: st
             moved = 0
             for horizontal in range(1, 9):
                 guard()
-                _swipe(adb, width, height, "left", row)
+                module_swipe(adb, width, height, "left", row)
                 image, current = _sample(adb, ffmpeg)
                 next_tree = read_tree(adb, package)
                 visible = visible_clicks(next_tree, package, height, row)
@@ -233,12 +244,12 @@ def scan_module(adb: AdbClient, cfg: AppConfig, app: str, tab: str, override: st
             else:
                 complete = False
             for _ in range(moved):
-                _swipe(adb, width, height, "right", row)
+                module_swipe(adb, width, height, "right", row)
         _, signature = _sample(adb, ffmpeg)
         clicks = visible_clicks(tree, package, height)
         for _ in range(2):
             guard()
-            _swipe(adb, width, height, "up")
+            module_swipe(adb, width, height, "up")
             base, current = _sample(adb, ffmpeg)
             if not same_screen(signature, current) or clicks != visible_clicks(read_tree(adb, package), package, height):
                 signature = current
@@ -257,9 +268,9 @@ def restore_module(adb: AdbClient, location: dict) -> None:
         raise ModuleScanError("模块定位中的滑动序号不正确。")
     width, height = _open_tab(adb, package, tab)
     for _ in range(vertical):
-        _swipe(adb, width, height, "up")
+        module_swipe(adb, width, height, "up")
     for _ in range(horizontal):
-        _swipe(adb, width, height, "left", row)
+        module_swipe(adb, width, height, "left", row)
     tree = read_tree(adb, package)
     anchor = location.get("anchor")
     if isinstance(anchor, str) and anchor and not any(normalized(anchor) in map(normalized, _labels(node))

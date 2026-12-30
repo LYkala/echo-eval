@@ -3,6 +3,8 @@ import json
 from types import SimpleNamespace
 from xml.etree.ElementTree import fromstring
 
+import pytest
+
 from echo_eval.cases.excel_cases import load_cases
 from echo_eval.device import module_scan
 from echo_eval.precondition import replay
@@ -43,8 +45,27 @@ def test_scan_continues_when_near_identical_images_have_different_click_targets(
     monkeypatch.setattr(module_scan, "resolve_ffmpeg", lambda *_args: "ffmpeg")
     monkeypatch.setattr(module_scan, "read_tree", read_tree)
     monkeypatch.setattr(module_scan, "_sample", lambda *_args: (b"same visual thumbnail", bytes(64 * 40)))
-    monkeypatch.setattr(module_scan, "_swipe", swipe)
+    monkeypatch.setattr(module_scan, "module_swipe", swipe)
     cfg = SimpleNamespace(capture=SimpleNamespace(ffmpeg_path=""),
                           precondition=SimpleNamespace(resolved_packages_path=lambda: None))
     assert module_scan.scan_module(object(), cfg, "测试 App", "热播", package, 4, lambda _, frame: frames.append(frame)) == (package, True)
     assert [frame["nodes"][0]["labels"] for frame in frames] == [["节目0"], ["节目1"]]
+
+
+def test_module_input_uses_adb_and_reports_permission_errors(monkeypatch):
+    commands = []
+    def shell(command, **kwargs):
+        commands.append((command, kwargs))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module_scan.time, "sleep", lambda _: None)
+    adb = SimpleNamespace(shell=shell)
+    module_scan.module_swipe(adb, 1280, 800, "up")
+    module_scan.module_swipe(adb, 1280, 800, "down")
+    module_scan.module_back(adb)
+    assert [command for command, _ in commands] == [
+        "input swipe 640 672 640 392 760", "input swipe 640 272 640 552 760", "input keyevent KEYCODE_BACK",
+    ]
+    adb.shell = lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stdout="", stderr="SecurityException: INJECT_EVENTS")
+    with pytest.raises(module_scan.ModuleScanError, match="拒绝了 ADB 返回"):
+        module_scan.module_back(adb)

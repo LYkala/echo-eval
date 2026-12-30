@@ -334,8 +334,10 @@ def test_resumable_worker_stops_when_claim_is_revoked(tmp_path, monkeypatch):
     assert (tmp_path / "pause").exists()
 
 
-@pytest.mark.parametrize(("negotiated", "command"), [(False, "pause"), (True, "pause"), (True, None)])
-def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch, negotiated, command):
+@pytest.mark.parametrize(("negotiated", "command", "module_task"), [
+    (False, "pause", False), (True, "pause", False), (True, None, False), (True, None, True),
+])
+def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch, negotiated, command, module_task):
     monkeypatch.setattr(cloud_agent, "AdbClient", lambda *a, **kw: pytest.fail("非主对话任务不应切换语音日志"))
     class Client:
         def download(self, job, kind, dest):
@@ -348,10 +350,15 @@ def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch, negotiat
 
     marker = tmp_path / "active.json"
     job = {"id": "job_test", "extension": ".csv", "claimId": "test", "backend": "mock",
-           "attempt": 1, "resumableRun": negotiated,
+           "attempt": 1, "resumableRun": negotiated, "moduleRealtime": module_task,
            "caseIds": ["含逗号,用例", "case-two"],
            "params": {"use_text_interface": True}}
     launched = object()
+    synced = []
+
+    def sync(_client, _job, kind, folder):
+        synced.append((kind, folder))
+        return 0
 
     def popen(args, *, env, **kwargs):
         assert (tmp_path / "pause").exists()
@@ -359,13 +366,16 @@ def test_worker_start_checks_pause_before_launch(tmp_path, monkeypatch, negotiat
         assert args[-2:] == ["--case-ids-file", str(tmp_path / "case-ids.json")]
         assert json.loads((tmp_path / "case-ids.json").read_text(encoding="utf-8")) == job["caseIds"]
         assert env["ECHO_EVAL_APP_CLEANUP_FILE"] == str(tmp_path / "case-apps.json")
+        assert ("--module-realtime" in args) is module_task
         return launched
 
     monkeypatch.setattr(cloud_agent, "background_runtime", lambda *_a, **_kw: pytest.fail("单路主测不应启动背景 APK"))
+    monkeypatch.setattr(cloud_agent, "sync_assets", sync)
     monkeypatch.setattr(cloud_agent.subprocess, "Popen", popen)
     config = cloud_agent.REPO_ROOT / "configs" / "device.yaml.example"
     with ExitStack() as resources:
         assert cloud_agent.start_worker(Client(), job, tmp_path, config, marker, resources=resources) is launched
+    assert synced == ([("wake", tmp_path / "wake")] if module_task else [])
 
 
 @pytest.mark.parametrize(("params", "uses_relay"), [
