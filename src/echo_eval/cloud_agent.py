@@ -189,14 +189,21 @@ def stopped_process(worker: subprocess.Popen) -> None:
 def cleanup_case_apps(folder: Path) -> None:
     for pending in (folder / "captures").glob("voice-*/voiceprint.pending"):
         from echo_eval.runner.voiceprint import restore_interrupted
+        from echo_eval.runner.voiceprint_diagnostics import record_cleanup
         from echo_eval.runner.pc2_local import voice_serial_lock
+        restore_error = None
         try:
             cfg = load_config(folder / "device.json")
             adb = AdbClient(cfg.adb.resolved_serial, cfg.adb.adb_path)
             with voice_serial_lock(adb.serial):
                 restore_interrupted(adb, pending)
-        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
-            agent_log(f"声纹开关恢复失败，请复查设备，{type(error).__name__}。", level="WARN")
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, KeyError, TypeError) as error:
+            restore_error = error
+            agent_log("声纹开关恢复失败，请复查设备。", level="WARN")
+        try:
+            record_cleanup(pending.parent, restore_error)
+        except (OSError, ValueError, TypeError, AttributeError):
+            agent_log("无法更新声纹恢复诊断，保留已有批次报告。", level="WARN")
     journal = folder / "case-apps.json"
     if journal.exists():
         try:

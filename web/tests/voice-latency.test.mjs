@@ -11,7 +11,7 @@ const hook = registerHooks({
       ? specifier + ".ts" : specifier, context);
   },
 });
-const { readDialogueDashboardMetrics, readDisplayMetrics, voiceCaseDir } = await import("../src/lib/cloud-voice-reports.ts");
+const { readAttemptCoverage, readCoverage, readDialogueDashboardMetrics, readDisplayMetrics, voiceCaseDir } = await import("../src/lib/cloud-voice-reports.ts");
 const { readVoiceCase, readCaptureSummary } = await import("../src/lib/cloud-voice-turns.ts");
 const { bargeBreakdown, readDialogueMetrics } = await import("../src/lib/dialogue-metrics.ts");
 const { readDialogueDiagnostics } = await import("../src/lib/dialogue-diagnostics.ts");
@@ -30,6 +30,44 @@ async function report(t, extra = {}) {
   await writeFile(path.join(quality,"summary.json"),JSON.stringify(summary));
   return {dir,csv:path.join(quality,"turns.csv")};
 }
+
+const independent = {
+  version: 1, played: 8,
+  text: {eligible: 6, scored: 4, inferred: 5, standalone: 3, without_output: 4},
+  recording: {speech: 3, no_speech: 2, uncertain: 2, unavailable: 1, clip_ready: 2},
+};
+
+test("each attempt separates text eligibility, inference, scoring and acoustic evidence", async t => {
+  const {dir} = await report(t, {independent: {...independent, extra: "private"}});
+  const {version, ...expected} = independent;
+  assert.deepEqual(readAttemptCoverage(dir), {coverage: [], independent: expected});
+  const silent = {...independent, text: {...independent.text, scored: 0, without_output: 6},
+    recording: {speech: 0, no_speech: 8, uncertain: 0, unavailable: 0, clip_ready: 0}};
+  const second = await report(t, {independent: silent});
+  assert.deepEqual(readAttemptCoverage(second.dir).independent, {played: 8, text: silent.text, recording: silent.recording});
+  assert.equal(readAttemptCoverage(dir).independent.text.scored, 4);
+});
+
+test("invalid independent counters never obscure an existing coverage report", async t => {
+  const coverage = {text: {scored: 4, total: 8, inferred: 2}};
+  const {dir} = await report(t, {coverage});
+  const original = readCoverage(dir);
+  assert.equal(original[0].percent, "50.0");
+  assert.deepEqual(readAttemptCoverage(dir), {coverage: original, independent: undefined});
+  const file = path.join(dir, "batch", "quality", "summary.json");
+  for (const data of [
+    null, {}, {...independent, version: 2}, {...independent, played: "8"}, {...independent, text: null},
+    ...[{eligible: 9}, {scored: 7}, {inferred: -1}, {standalone: 3.2}, {without_output: 7}]
+      .map(values => ({...independent, text: {...independent.text, ...values}})),
+    ...[{speech: 2}, {no_speech: 4}, {uncertain: null}, {unavailable: -1}, {clip_ready: 4}]
+      .map(values => ({...independent, recording: {...independent.recording, ...values}})),
+  ]) {
+    await writeFile(file, JSON.stringify({coverage, independent: data}));
+    assert.deepEqual(readAttemptCoverage(dir), {coverage: original, independent: undefined});
+  }
+  await writeFile(file, "{");
+  assert.deepEqual(readAttemptCoverage(dir), {coverage: [], independent: undefined});
+});
 
 test("diagnostics separate resume points, affected questions and early finals within each attempt", async t => {
   const {dir, csv} = await report(t, {state:"completed",processed_rounds:3,asr_tail:{early:2},

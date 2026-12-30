@@ -15,6 +15,7 @@ from zipfile import BadZipFile, ZipFile
 from echo_eval.cases.cloud_voice_dataset import archive_cases
 from echo_eval.cases.voice_archive import MAX_BYTES
 from echo_eval.judge.dialogue_evidence import read_json
+from echo_eval.judge.dialogue_independent import CONTEXT_SCOPE, STANDALONE_SCOPE
 from echo_eval.judge.dialogue_quality import default_config, score_batch, write_atomic
 from echo_eval.judge.dialogue_table import METRICS
 
@@ -207,11 +208,18 @@ class ArchivedRows:
 
     def for_turn(self, record):
         found = {}
+        evidence = record.get("text_evidence") or {}
+        scope = STANDALONE_SCOPE if evidence.get("standalone") else CONTEXT_SCOPE
         if record["played"]:
             for table in self.tables:
                 row = self.match(table, record)
                 if row:
                     for kind, field in (("text", 2), ("mos", 4)):
+                        # Legacy reports only evaluated with context. Do not
+                        # count or reuse them for a new three-dimension score.
+                        if kind == "text" and (not evidence.get("eligible", True)
+                                or row.get("文本评估范围", CONTEXT_SCOPE) != scope):
+                            continue
                         if kind not in found and (result := self.result(row, field)):
                             found[kind] = result
         return found

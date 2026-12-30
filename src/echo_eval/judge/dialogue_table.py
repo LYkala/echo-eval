@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from echo_eval.file_access import retry_windows_file_access
 from echo_eval.judge import dialogue_asr_tail, dialogue_qa, dialogue_mos_result as speech_mos
 from echo_eval.judge.dialogue_evidence import units
+from echo_eval.judge.dialogue_independent import CONTEXT_SCOPE, RECORDING_LABELS, STANDALONE_SCOPE
 from echo_eval.judge.dialogue_wer import edit_distance
 
 
@@ -56,6 +57,15 @@ def note_for(record):
         notes.append("回复异常 · " + record["reply_anomaly"])
     if record.get("reply_basis"):
         notes.append("回复依据 " + record["reply_basis"])
+    evidence = record.get("text_evidence") or {}
+    if evidence.get("eligible"):
+        if evidence.get("standalone"):
+            notes.append("会话重建，文本仅评当前轮，排除跨轮连贯性")
+        if evidence.get("without_output"):
+            notes.append("只评字幕内容，无本轮首播证据")
+    if timing.get("recording_status") in RECORDING_LABELS:
+        notes.append(RECORDING_LABELS[timing["recording_status"]] +
+                     (f'（观察 {timing["observed_ms"]} ms）' if timing.get("observed_ms") is not None else ""))
     if timing.get("clock_offset_ms"):
         notes.append(f'设备时钟已校准（估算偏移 {timing["clock_offset_ms"]:+d} ms）')
     if timing.get("question_suffix_ms"):
@@ -182,6 +192,9 @@ def write_table(out, records, summary):
                          "acoustic_note": "停声复核说明", "stop_pair_verified": "已核对停播事件对",
                          "request_seq": "请求记录号", "ack_seq": "确认记录号",
                          "onset_candidate_ms": "首播至插话开口候选(ms)"}
+    independent = summary.get("independent")
+    extra_headers = ("文本可评", "文本评估范围", "文本跳过原因", "录音观察结果", "录音观察时长(ms)",
+                     "录音判定依据", "独立切片就绪") if independent else ()
     with open_report(out / "turns.csv", encoding="utf-8-sig", newline="") as tmp:
         writer = csv.writer(tmp)
         writer.writerow([*HEADERS, "参考问句", "已归属回复原文", "ASR 中间文本（未评分）", "ASR 归属", "回复归属", "首音定位", "播报切分",
@@ -189,9 +202,16 @@ def write_table(out, records, summary):
                          *(f"端侧日志 {label}（ms）" for label in SDK_INTERVALS.values()), *barge_fields.values(),
                          *(dialogue_qa.VERDICT_COLUMNS if verdicts else ()),
                          *(dialogue_asr_tail.COLUMNS if asr_tail else ()), *barge_details.values(),
-                         *(f"波形候选 {name}(ms)" for name in wave_fields.values()), *noise_fields.values()])
+                         *(f"波形候选 {name}(ms)" for name in wave_fields.values()), *noise_fields.values(), *extra_headers])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
+            evidence = record.get("text_evidence") or {}
+            timing = record["timing"]
+            scope = STANDALONE_SCOPE if evidence.get("standalone") else CONTEXT_SCOPE
+            extra = (("是" if evidence.get("eligible") else "否") if evidence else "",
+                     scope if evidence.get("eligible") else "", evidence.get("reason"),
+                     RECORDING_LABELS.get(timing.get("recording_status")), timing.get("observed_ms"),
+                     timing.get("recording_reason"), "是" if timing.get("acoustic_clip_ready") else "否") if independent else ()
             basis = ("推定·"+asr["ownership"]["basis"] if asr.get("ownership") else "本轮正文终稿") if asr["status"]=="scored" else ""
             writer.writerow([*row, record.get("question"), record.get("reply"), asr.get("interim_text"), basis,
                              record.get("reply_basis"),record["timing"].get("audio_source"),record["mos"].get("end_basis"),
@@ -203,7 +223,7 @@ def write_table(out, records, summary):
                              *(dialogue_asr_tail.cells(record) if asr_tail else ()),
                              *(record.get("barge", {}).get(key) for key in barge_details),
                              *((record["timing"].get("waveform_review") or {}).get(key) for key in wave_fields),
-                             *(record.get("noise_mix", {}).get(k) for k in noise_fields)])
+                             *(record.get("noise_mix", {}).get(k) for k in noise_fields), *extra])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -235,6 +255,14 @@ def write_table(out, records, summary):
     sdk = ("<p>端侧日志校验通过的样本中，" + "，".join(diagnostics)
            + "。首次终稿可能早于后续修订，播放输出时间也可能早于实际可听首音。</p>") if diagnostics else ""
     recording = summary.get("recording")
+    if independent and independent["played"]:
+        text, audio = independent["text"], independent["recording"]
+        sdk += (f'<p>文本可评 {text["eligible"]} 轮，已有评分 {text["scored"]} 轮。可评样本中有 '
+                f'{text["standalone"]} 轮按重建后单轮评估，{text["without_output"]} 轮缺少本轮首播证据。'
+                '字幕得分不代表实际播报或问答成功。</p>'
+                f'<p>录音中检出语音候选 {audio["speech"]} 轮，观察窗内未检出持续回复音 {audio["no_speech"]} 轮，'
+                f'证据不确定 {audio["uncertain"]} 轮，不可用 {audio["unavailable"]} 轮。'
+                '录音观察结果不能单独证明设备状态。</p>')
     if recording and recording["played"]:
         reasons = "，".join(f"{escape(str(reason))} {n} 轮" for reason, n in
                             sorted(recording["missing"].items(), key=lambda pair: -pair[1])[:3])

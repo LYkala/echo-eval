@@ -10,6 +10,7 @@ import wave
 from echo_eval.runner.voice_clock import device_event_ms
 
 from echo_eval.judge.dialogue_evidence import read_json
+from echo_eval.judge.dialogue_recording import classify_quiet_window, clip_candidate, disrupted, reliable_alignment
 from echo_eval.judge.dialogue_waveform import acoustic_lag
 from echo_eval.judge.voice_first_sound import (
     align_question, descriptor, microphone_tail, quantile, read_levels, recording_token, speech_bounds,
@@ -526,11 +527,9 @@ def _clean_phrase(result, mic, gate):
     if start is None or end is None or end-start < 350 or len(mic)*10-end < 600:
         return False
     active = [i for i in range(start//10,end//10) if mic[i] >= gate]
-    confident = (result.get("pcm_verified") and result.get("spectral_alignment",0) >= .35 if "pcm_alignment" in result
-                 else result.get("alignment", 0) >= .75)
     # A short trailing click can change the boundary even after a full
     # sentence. Require sustained activity near both ends.
-    if (not confident or len(active) < 30 or active[-1]-active[-6] > 15
+    if (not reliable_alignment(result) or len(active) < 30 or active[-1]-active[-6] > 15
             or any(b-a > 100 for a,b in zip(active,active[1:]))):
         return False
     levels = [mic[i] for i in active]
@@ -542,12 +541,8 @@ def _isolated_reply(meta, events, result, mic, gate):
     pos = meta.get("question_event_index")
     if type(pos) is int and 0 <= pos <= len(events):
         events = events[pos:]
-    if (meta.get("planned_interruption") or meta.get("reply_interrupted") or meta.get("barge")
-            or meta.get("barge_output")
-            or meta.get("context_reset_at") or meta.get("tts_first_output")
+    if (disrupted(meta) or meta.get("context_reset_at") or meta.get("tts_first_output")
             or (meta.get("attribution") or {}).get("outputs")
-            or meta.get("recording_end_reason") in ("interrupted_reply_ready","playback_timeout")
-            or meta.get("outcome") in ("capture_error", "interrupted", "boundary_unconfirmed", "wake_unconfirmed")
             or any(e.get("event") in ("TTS_FIRST_OUTPUT","INTERRUPT_REQUESTED","INTERRUPT_STOPPED") for e in events)):
         return False
     return _clean_phrase(result, mic, gate)
@@ -584,13 +579,14 @@ def independent_audio(directory, meta, events, result, *, high_pass=False, pcm_l
         return
     media = directory/"steps" if (directory/"steps").is_dir() else directory
     ref, duration = read_levels(media/"question.wav")
-    mic, _ = read_levels(media/"microphone.wav", high_pass=high_pass)
+    mic, mic_duration = read_levels(media/"microphone.wav", high_pass=high_pass)
     first,last = speech_bounds(ref)
     lag, confidence = _recording_lag(media, meta, ref, mic, first, last, result, pcm_lag)
     head, projected, source = question_bounds(meta,ref,duration,first,last,lag)
     result.update(mark_source=source, question_onset_ms=head)
     tail = reference_tail(mic,ref,first,last,lag,projected,result)
-    result.update(question_tail_ms=tail, alignment=confidence)
+    result.update(question_tail_ms=tail, alignment=confidence,
+                  observed_ms=max(0, int(mic_duration) - max(tail, lag + last * 10)))
     candidates = []
     def token(e):
         return e.get("session_id"), e.get("record_seq"), e.get("output_epoch")
@@ -618,6 +614,10 @@ def independent_audio(directory, meta, events, result, *, high_pass=False, pcm_l
     elif high_pass:
         return
     start, gate = _reply_window(result, ref, mic, lag, last, tail, confidence, hint)
+    # The annotated speech tail can precede the actual end of a mixed prompt.
+    # Never count trailing playback as a quiet observation or an isolated reply.
+    observed_start = max(start, lag + last * 10)
+    result["observed_ms"] = max(0, int(mic_duration) - observed_start)
     unsupported = not meta.get("tts_first_output") and not meta.get("independent_reply")
     filtered = False
     if (not high_pass and (unsupported or calibrated) and gate >= 100
@@ -637,6 +637,15 @@ def independent_audio(directory, meta, events, result, *, high_pass=False, pcm_l
             result["onset_candidates_ms"] = candidates
     if onset is None:
         result["acoustic_reason"] = "无持续回复、存在重叠或首音边界不稳定"
+        candidate = clip_candidate(mic, observed_start, tail, gate, candidates) if unsupported else None
+        if candidate and _isolated_reply(meta, events, {**result, **candidate}, mic, gate):
+            result.update(candidate, acoustic_clip_ready=True, recording_status="speech",
+                          recording_reason="已分离录音语音段，起音边界不稳定，仅供音质评估",
+                          acoustic_reason="起音边界不稳定，不计首音时延")
+            return
+        has_output = (outputs or meta.get("tts_first_output") or review.get("outputs")
+                      or meta.get("audio_in_window") or any(e.get("event") == "TTS_FIRST_OUTPUT" for e in events))
+        classify_quiet_window(result, meta, mic, observed_start, gate, candidates, has_output=has_output)
         return
     if unsupported:
         # A broadband fan can pass the frequency test. For unsupported
@@ -663,6 +672,8 @@ def independent_audio(directory, meta, events, result, *, high_pass=False, pcm_l
     result.pop("acoustic_reason", None)
     result.update(first_audio_ms=onset-tail, audio_source=source)
     result.update(acoustic_onset_ms=onset,question_tail_ms=tail,alignment=confidence)
+    if not disrupted(meta):
+        result.update(recording_status="speech", recording_reason="已检出问句后的持续语音候选")
     if onset >= tail:
         result.update(_player_review(meta, events))
     if (len(active)>=25 and len(mic)-active[-1]>=50
@@ -672,6 +683,8 @@ def independent_audio(directory, meta, events, result, *, high_pass=False, pcm_l
             result["acoustic_clip_ready"] = True
     else:
         result["acoustic_reason"] = "首音已定位，回复尾界缺少静音或存在多段歧义"
+        if unsupported and any(b-a > 150 for a,b in zip(active,active[1:])):
+            result.update(recording_status="uncertain", recording_reason="录音含多段分离的声音，回复归属不明")
     if linked:
         # MOS needs a clean tail too. Do not use a second, unlinked output.
         if (owned == {token(o) for o in outputs}
@@ -835,12 +848,14 @@ def turn_timing(directory, meta, events):
         result["clock_offset_ms"] = offsets.pop()
     if result.get("first_audio_ms") is not None:
         result.setdefault("audio_source",result.get("source") or "日志辅助录音定位")
+        result.update(recording_status="speech", recording_reason="已有人工听标或校验通过的录音首音")
     # Preserve a human mark or a digest-verified offline measurement only.
     if result.get("first_audio_ms") is None:
         try:
             independent_audio(directory,meta,events,result,pcm_lag=pcm_lag)
         except (OSError,EOFError,wave.Error):
             result["acoustic_reason"] = "问句或现场录音缺失或格式异常"
+            result["recording_status"] = "unavailable"
         except ValueError as exc:
             result["acoustic_reason"] = str(exc)
         bounds = meta.get("mic_start_device_bounds_ms")
@@ -870,4 +885,8 @@ def turn_timing(directory, meta, events):
     except (OSError, ValueError, EOFError, wave.Error, TypeError, KeyError, OverflowError):
         # A missing or unsupported recording must not discard event timings.
         pass
+    result.setdefault("observed_ms", None)
+    result.setdefault("recording_status", "uncertain" if meta.get("question_playback_completed") else "unavailable")
+    result.setdefault("recording_reason", "录音窗口可能受打断或截断影响" if disrupted(meta)
+                      else result.get("acoustic_reason") or "本轮缺少可核实的录音边界")
     return result

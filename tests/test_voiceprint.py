@@ -8,6 +8,7 @@ import wave
 import pytest
 
 from echo_eval.runner import dialogue_voice, voiceprint as vp
+from echo_eval.runner import voiceprint_diagnostics as diagnostics
 
 
 def cases(*voices):
@@ -122,6 +123,7 @@ def test_enroll_once_and_restore_after_exception(tmp_path, fake):
             assert marker.exists() and fake.enabled
             raise OSError("capture")
     assert not fake.enabled and not marker.exists() and report["restored"]
+    assert "failure" not in report and "restore_failure" not in report
     assert fake.stage.call_count == 1
     assert fake.restart.call_count == 2
     fake.aliases = tuple(fake.cache)
@@ -169,6 +171,7 @@ def test_runner_does_not_wake_on_missing_reference(monkeypatch, tmp_path):
     assert dialogue_voice.run(args) == 2
     result = json.loads(next(tmp_path.glob("voice-*/summary.json")).read_bytes())
     assert result["played_rounds"] == 0 and "声纹" in result["stop_reason"]
+    assert result["voiceprint_diagnostic"]["failure"] == dict(stage="preflight", step="samples", error="invalid")
 
 
 @pytest.mark.parametrize("fail_second", [False, True])
@@ -202,10 +205,15 @@ def test_batch_switches_only_between_groups(monkeypatch, tmp_path, fake, fail_se
     assert played == [("1", 1), ("2", 1), ("4", 1)] + ([] if fail_second else [("3", 2), ("5", 2)])
     assert not fake.enabled and not fake.aliases and fake.restart.call_count == 3
     result = json.loads(next(tmp_path.glob("voice-*/summary.json")).read_bytes())
+    diag = result["voiceprint_diagnostic"]
+    assert diag["restored"] is True and diag["registered"] == 4
     if fail_second:
         assert "切组失败" in result["stop_reason"] and result["remaining_case_ids"] == ["3", "5"]
+        assert diag["failure"] == dict(stage="switch", step="restart", error="runtime")
+        assert diag["groups"] == 1
     else:
         assert result["results"][2]["wake_handover"]["voiceprint_group_changed"]
+        assert "failure" not in diag and diag["groups"] == 2
 
 
 @pytest.mark.parametrize("frames", [128000, 143680, 159999, 160000, 168000])
@@ -368,3 +376,112 @@ def test_malformed_metadata_is_not_treated_as_legacy_or_zero_bytes(tmp_path, fak
         with vp.prepare(None, cases("alice"), tmp_path, {}):
             pytest.fail()
     fake.restart.assert_not_called()
+
+
+@pytest.mark.parametrize("step", ["capacity", "status", "verify", "identity"])
+def test_member_failures_keep_the_failing_operation(tmp_path, fake, step):
+    wav(tmp_path)
+    error = diagnostics.HelperFailure("SDK private\nFAIL IllegalStateException\r\n")
+    if step == "verify":
+        fake.state.side_effect = [vp.State(False, 0, 0, ()), error]
+    else:
+        getattr(fake, "state" if step == "status" else step).side_effect = error
+    report = {}
+    with pytest.raises(RuntimeError):
+        with vp.prepare(None, cases("alice"), tmp_path, report):
+            pytest.fail()
+    assert report["failure"] == dict(stage="members", step=step, error="illegal_state")
+    assert "restore_failure" not in report
+    fake.stage.assert_not_called()
+    fake.restart.assert_not_called()
+
+
+@pytest.mark.parametrize("receipt, fields", [
+    ("", {}),
+    ("ENROLL PRIVATE_ERROR 403 -18", dict(receipt="rejected", http_status=403, business_code=-18)),
+    ("ENROLL NONE 201 0", dict(receipt="accepted", http_status=201, business_code=0)),
+    ("ENROLL NONE 200 0", dict(receipt="accepted", http_status=200, business_code=0)),
+    ("ENROLL PRIVATE_ERROR 999 -2147483649", dict(receipt="rejected")),
+    ("ENROLL NONE 201 0\nENROLL PRIVATE_ERROR 503 2", {}),
+])
+def test_zero_round_diagnostic_reaches_upload_without_local_details(
+        tmp_path, fake, monkeypatch, capsys, receipt, fields):
+    from echo_eval.cloud_voice_assets import upload_reports
+    data = tmp_path / "cases.csv"
+    data.write_text("id,turn,expected_text,reference_voice,audio_path\n1,1,hello,alice,input.wav\n")
+    wav(tmp_path, "input")
+    wav(tmp_path)
+    monkeypatch.setattr(dialogue_voice, "connected_adb", lambda _: None)
+    monkeypatch.setattr(dialogue_voice, "check_input_effects", Mock())
+    monkeypatch.setattr(dialogue_voice, "capture_case", Mock(side_effect=AssertionError()))
+    output = f"SDK-PRIVATE Echo0123456789abcdef\n{receipt}\nFAIL IllegalStateException\n"
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=SimpleNamespace(returncode=1, stdout=output.encode())))
+    real = vp.S50(SimpleNamespace(serial="SERIAL-PRIVATE", adb_bin="adb"))
+    real.command = "private "
+    fake.stage.side_effect = real.stage
+    args = SimpleNamespace(excel=data, audio_dir=tmp_path, output=tmp_path / "captures",
+                           case_id=None, no_quality=True, voiceprint_dir=tmp_path)
+    assert dialogue_voice.run(args) == 2
+    client = Mock()
+    upload_reports(client, {}, tmp_path)
+    files = {call.args[2]:call.args[3].read_text(encoding="utf-8-sig") for call in client.upload.call_args_list}
+    assert all("voiceprint" not in name for name in files)
+    summary = json.loads(files["batch/summary.json"])
+    assert summary["played_rounds"] == 0 and "注册失败" in summary["stop_reason"]
+    diag = summary["voiceprint_diagnostic"]
+    step = "save" if fields.get("receipt") == "accepted" else "enroll"
+    assert diag["failure"] == dict(stage="registration", step=step, error="illegal_state", **fields)
+    assert diag["version"] == 1 and diag["registered"] == 0 and diag["reused"] == 0
+    exposed = capsys.readouterr().out + str(files)
+    for secret in ("SDK-PRIVATE", "Echo0123456789abcdef", "SERIAL-PRIVATE", "PRIVATE_ERROR", "alice"):
+        assert secret not in exposed
+
+
+def test_failed_switch_and_failed_restore_both_survive(tmp_path, fake):
+    wav(tmp_path)
+    report = {}
+    marker = tmp_path / "voiceprint.pending"
+    fake.restart.side_effect = [subprocess.TimeoutExpired("PRIVATE COMMAND", 2), OSError("PRIVATE PATH")]
+    rows = cases("alice")
+    with pytest.raises(OSError):
+        with vp.prepare(None, rows, tmp_path, report, marker) as activate:
+            activate(rows[0])
+    assert report["failure"] == dict(stage="switch", step="restart", error="timeout")
+    assert report["restore_failure"] == dict(stage="restore", step="restart", error="io")
+    assert marker.exists() and report["restored"] is False
+    assert "PRIVATE" not in json.dumps(report) + diagnostics.stop_message(report)
+
+
+@pytest.mark.parametrize("retry_ok", [False, True])
+def test_cleanup_after_worker_exit_preserves_original_failure(monkeypatch, tmp_path, retry_ok):
+    from echo_eval import cloud_agent
+    from echo_eval.runner import pc2_local
+    batch = tmp_path / "captures" / "voice-1"
+    batch.mkdir(parents=True)
+    marker = batch / "voiceprint.pending"
+    marker.write_text("PRIVATE MEMBER")
+    failure = dict(stage="switch", step="verify", error="runtime")
+    summary = batch / "summary.json"
+    summary.write_text(json.dumps(dict(played_rounds=3, voiceprint_diagnostic=dict(version=1, failure=failure))))
+    monkeypatch.setattr(cloud_agent, "load_config", lambda _: SimpleNamespace(
+        adb=SimpleNamespace(resolved_serial="mock", adb_path="mock")))
+    monkeypatch.setattr(cloud_agent, "AdbClient", Mock())
+    monkeypatch.setattr(pc2_local, "voice_serial_lock", lambda _: nullcontext())
+    def restore(adb, pending):
+        if retry_ok:
+            pending.unlink()
+        else:
+            raise RuntimeError("PRIVATE ERROR")
+    monkeypatch.setattr(vp, "restore_interrupted", restore)
+    cloud_agent.cleanup_case_apps(tmp_path)
+    result = json.loads(summary.read_bytes())
+    diag = result["voiceprint_diagnostic"]
+    assert result["played_rounds"] == 3 and diag["failure"] == failure
+    assert "PRIVATE" not in json.dumps(result)
+    assert diag["restored"] is retry_ok and marker.exists() is not retry_ok
+    if not retry_ok:
+        assert diag["restore_failure"] == dict(stage="restore", step="interrupted", error="runtime")
+        retry_ok = True
+        cloud_agent.cleanup_case_apps(tmp_path)
+        retried = json.loads(summary.read_bytes())["voiceprint_diagnostic"]
+        assert retried == dict(diag, restored=True)

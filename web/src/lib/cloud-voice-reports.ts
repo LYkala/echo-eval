@@ -37,18 +37,45 @@ export function readVoiceScoring(dir: string, signal?: VoiceScoringSignal) {
     signal?.played == null ? read("summary.json")?.played_rounds : undefined);
 }
 
-export function readCoverage(dir: string) {
+function count(value: unknown, upper: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= upper;
+}
+
+function independentCounts(value: unknown) {
+  if (!value || typeof value !== "object" || !("version" in value) || value.version !== 1) return;
+  const { played, text, recording } = value as Record<string, unknown>;
+  if (!count(played, Number.MAX_SAFE_INTEGER) || !played || !text || typeof text !== "object"
+      || !recording || typeof recording !== "object") return;
+  const { eligible, scored, inferred, standalone, without_output } = text as Record<string, unknown>;
+  // Text subsets overlap. The four recording outcomes partition the played questions.
+  if (!count(eligible, played) || !count(scored, eligible) || !count(inferred, eligible)
+      || !count(standalone, eligible) || !count(without_output, eligible)) return;
+  const { speech, no_speech, uncertain, unavailable, clip_ready } = recording as Record<string, unknown>;
+  if (!count(speech, played) || !count(no_speech, played) || !count(uncertain, played)
+      || !count(unavailable, played) || !count(clip_ready, speech)
+      || speech + no_speech + uncertain + unavailable !== played) return;
+  return { played, text: { eligible, scored, inferred, standalone, without_output },
+    recording: { speech, no_speech, uncertain, unavailable, clip_ready } };
+}
+
+// Keep both sets of counters on the same snapshot during live uploads.
+export function readAttemptCoverage(dir: string) {
   try {
-    const { coverage } = JSON.parse(fs.readFileSync(path.join(dir, "batch", "quality", "summary.json"), "utf8"));
-    return Object.entries(coverageLabels).flatMap(([key, label]) => {
+    const { coverage, independent } = JSON.parse(fs.readFileSync(path.join(dir, "batch", "quality", "summary.json"), "utf8"));
+    const rows = Object.entries(coverageLabels).flatMap(([key, label]) => {
       const row = coverage?.[key];
       if (!row || ![row.total, row.scored, row.inferred].every(Number.isSafeInteger) || row.total <= 0) return [];
       return [{ label, total: row.total, scored: row.scored, inferred: row.inferred,
         unit: key === "e2e_mos" ? "场" : "轮", percent: (row.scored * 100 / row.total).toFixed(1) }];
     });
+    return { coverage: rows, independent: independentCounts(independent) };
   } catch {
-    return [];
+    return { coverage: [], independent: undefined };
   }
+}
+
+export function readCoverage(dir: string) {
+  return readAttemptCoverage(dir).coverage;
 }
 
 const timings = [

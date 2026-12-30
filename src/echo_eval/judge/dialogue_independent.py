@@ -355,3 +355,65 @@ def window_reply(meta, events, prior):
     if not text.strip() or any(w in _units(text)[:9] for w in WAKE):
         return "", ""
     return text, "请求标识关联字幕" if requests else "推定·窗口唯一最终字幕"
+
+
+STANDALONE_SCOPE = "重建后单轮"
+CONTEXT_SCOPE = "本轮及可用上下文"
+
+
+def text_evidence(meta, record, events):
+    """Judge the content of this answer only. Never change device/QA verdicts."""
+    owner = meta.get("attribution") or {}
+    basis = record.get("reply_basis") or ""
+    reason = ""
+    if "qa" in record and not record["played"]:
+        reason = "问句未完整播放"
+    elif (record.get("interrupted_caption") or meta.get("planned_interruption")
+          or meta.get("reply_interrupted") or meta.get("barge_output")
+          or meta.get("recording_end_reason") == "interrupted_reply_ready"):
+        reason = "回复有打断证据，仅供复核"
+    elif (owner.get("reply_reassigned") or owner.get("reply_source_turns")
+          or owner.get("status") in ("uncertain", "review")
+          or meta.get("match_status") == "ambiguous"
+          or meta.get("match_exclusion") in ("mixed_final", "previous_turn_only")):
+        reason = "回复跨轮或归属不明确"
+    elif not all(isinstance(record.get(k), str) and record[k].strip() for k in ("question", "reply")):
+        reason = "缺少可归属的完整回复或问句"
+    elif "非终稿" in basis:
+        reason = "非终稿字幕仅供复核"
+    elif meta.get("independent_reply"):
+        # window_reply has verified the final revision and request. A later
+        # suppressed / damaged revision must not make an older one eligible.
+        start = meta.get("question_event_index")
+        if type(start) is not int or start < 0 or any(
+            e.get("event") == "TTS_TEXT" and request_scope(e, meta.get("wake_event")) == "本次请求"
+            and any(e.get(k) for k in ("gap", "suppressed", "interrupted", "afterAudioClosed"))
+            for e in events[start:]
+        ):
+            reason = "字幕有缺口或已失效"
+    elif "qa" in record and meta.get("match_status") not in (None, "matched"):
+        reason = "缺少本轮独立字幕证据"
+    return dict(eligible=not reason, reason=reason, standalone=bool(meta.get("context_reset_at")),
+                inferred="推定" in basis, without_output=not bool(meta.get("tts_first_output")))
+
+
+RECORDING_LABELS = {
+    "speech": "检出语音候选", "no_speech": "观察窗内未检出持续回复音",
+    "uncertain": "录音证据不确定", "unavailable": "无可分析录音",
+}
+
+
+def independent_summary(played):
+    candidates = [r for r in played if r.get("text_evidence", {}).get("eligible")]
+    text = dict(eligible=len(candidates), scored=sum(r["text"]["status"] == "scored" for r in candidates))
+    for flag in ("standalone", "inferred", "without_output"):
+        text[flag] = sum(r["text_evidence"][flag] for r in candidates)
+    recording = dict.fromkeys(RECORDING_LABELS, 0)
+    recording["clip_ready"] = 0
+    for r in played:
+        timing = r["timing"]
+        status = timing.get("recording_status")
+        recording[status if status in RECORDING_LABELS else "unavailable"] += 1
+        if status == "speech" and timing.get("acoustic_clip_ready"):
+            recording["clip_ready"] += 1
+    return dict(version=1, played=len(played), text=text, recording=recording)

@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { DialogueOverview, TurnTimeline } from "@/components/dialogue-overview";
 import { readDialogueDiagnostics } from "@/lib/dialogue-diagnostics";
+import { readVoiceprintDiagnostic } from "@/lib/voiceprint-diagnostic";
 import { readBargeSummary, verdicts, type BargeAttempt } from "@/lib/dialogue-barge";
 import { bargeBreakdown, readDialogueMetrics, segmentColumns } from "@/lib/dialogue-metrics";
 import fs from "node:fs";
@@ -14,7 +15,7 @@ import { VoiceReplayPanel } from "./voice-replay-panel";
 import { cloudMode } from "@/lib/cloud-mode";
 import { hasReplayEvidence, listReplays } from "@/lib/voice-replay";
 import {
-  readCoverage,
+  readAttemptCoverage,
   readDisplayMetrics,
   readVoiceScoring,
   voiceAttempt,
@@ -139,6 +140,32 @@ function DialogueDiagnostics({ dir }: { dir: string }) {
   </div>;
 }
 
+function IndependentMetrics({ data }: { data: ReturnType<typeof readAttemptCoverage>["independent"] }) {
+  if (!data) return null;
+  const { played, text, recording } = data;
+  return (
+    <section className="space-y-2 rounded-lg border bg-muted/30 p-3 text-sm tabular-nums">
+      <h4 className="font-semibold">文本评分与录音分析 · 本次已纳入 {played} 轮问句</h4>
+      <div className="grid gap-3 md:grid-cols-2">
+        <div className="space-y-1">
+          <p>回复文本可评 <strong>{text.eligible}</strong> 轮，其中已评分 <strong>{text.scored}</strong> 轮</p>
+          <p className="text-xs text-muted-foreground">
+            可评文本中，{text.inferred} 轮为推定归属，{text.standalone} 轮在重建会话后按单轮评估，
+            {text.without_output} 轮缺少本轮首播证据。三类可重叠。
+          </p>
+        </div>
+        <div className="space-y-1">
+          <p>问句后检出语音候选 <strong>{recording.speech}</strong> 轮，其中仅凭录音独立切片 <strong>{recording.clip_ready}</strong> 轮</p>
+          <p className="text-xs text-muted-foreground">
+            观察窗口内未检出持续回复音 {recording.no_speech} 轮，证据不确定 {recording.uncertain} 轮，录音不可用 {recording.unavailable} 轮。
+          </p>
+        </div>
+      </div>
+      <p className="text-xs text-muted-foreground">独立切片数不含日志辅助切片。播完确认、问答成功和 MOS 实际评分另行统计。</p>
+    </section>
+  );
+}
+
 function CaptureSummary({ dir }: { dir: string }) {
   const data = readCaptureSummary(dir);
   if (!data || (!data.compact && !data.missing)) return null;
@@ -184,14 +211,22 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
           ([, file]) => file.startsWith("quality/") && fs.existsSync(path.join(dir, "batch", file)),
         );
         const metrics = overview ? [] : readDisplayMetrics(dir);
-        const coverage = readCoverage(dir);
+        const { coverage, independent } = readAttemptCoverage(dir);
         const scoring = readVoiceScoring(dir, job.voiceScoringByAttempt?.[attempt]);
+        const voiceprint = readVoiceprintDiagnostic(dir);
         return (
           <Card key={attempt} className="space-y-3 p-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h3 className="text-sm font-semibold">第 {attempt} 次执行</h3>
               <VoiceScoringProgress status={scoring} />
             </div>
+            {voiceprint && <section className="space-y-1 rounded-lg border border-amber-500/60 bg-amber-500/5 p-3 text-sm tabular-nums">
+              <h4 className="font-semibold">声纹诊断</h4>
+              {voiceprint.failure && <p>{voiceprint.failure}</p>}
+              {voiceprint.restoreFailure && <p>{voiceprint.restoreFailure}</p>}
+              {voiceprint.counts && <p className="text-muted-foreground">{voiceprint.counts}</p>}
+              <p>{voiceprint.restoration}</p>
+            </section>}
             {attempt !== latest.attempt && <CaptureSummary dir={dir} />}
             <DialogueDiagnostics dir={dir} />
             {job.params?.dialogue_noise && <section className="rounded-lg border bg-muted/30 p-3 text-sm">
@@ -205,9 +240,12 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
                   <p className="text-xs text-muted-foreground">本批原始口径 · 未取得完整的任务级问答统计</p>
                   <MetricGrid values={metrics} />
                 </>
-              ) : (
-                <p className="text-sm text-muted-foreground">等待主对话评分结果</p>
+              ) : !independent && (
+                <p className="text-sm text-muted-foreground">
+                  {voiceprint?.noPlayback ? "本次未播放问句，无评分结果" : "等待主对话评分结果"}
+                </p>
               ))}
+            <IndependentMetrics data={independent} />
             {coverage.length > 0 && (
               <details className="text-sm">
                 <summary className="cursor-pointer">评分覆盖率与推定数量</summary>

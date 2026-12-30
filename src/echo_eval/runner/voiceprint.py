@@ -9,12 +9,13 @@ import secrets
 import subprocess
 import time
 import wave
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from echo_eval.device.logs import receipt_fields, write_json
 from echo_eval.runner import progress
+from echo_eval.runner.voiceprint_diagnostics import HelperFailure, enrollment_receipt, operation
 
 PACKAGE = "com.huawei.aisf.voiceassistant"
 HELPER = PACKAGE + ".login.S50Voiceprint"
@@ -129,8 +130,9 @@ def parse_state(output):
 
 
 class S50:
-    def __init__(self, adb):
+    def __init__(self, adb, report=None):
         self.adb = adb
+        self.report = report
         self.name = "cache/echo-vp-" + secrets.token_hex(8) + ".dex"
 
     def transfer(self, command, data=b"", timeout=30):
@@ -142,14 +144,12 @@ class S50:
                               input=data, capture_output=True, timeout=timeout)
         output = proc.stdout.decode("utf8", "replace")
         # SDK diagnostics can include device identifiers. Only surface the typed receipt.
-        receipt = re.search(r"^ENROLL ([A-Z_]+) (-?\d+) (-?\d+)\r?$", output, re.M)
+        receipt = enrollment_receipt(output)
         if receipt:
-            print(f"S50 声纹注册 {receipt[1]}，HTTP {receipt[2]}，业务码 {receipt[3]}", flush=True)
+            print(f"S50 声纹注册 {receipt['receipt']}，HTTP {receipt.get('http_status', '未记录')}，"
+                  f"业务码 {receipt.get('business_code', '未记录')}", flush=True)
         if proc.returncode:
-            if receipt and receipt.groups() == ("NONE", "201", "0"):
-                raise RuntimeError("云端声纹注册成功，但本机保存未确认，请检查 S50 成员库")
-            reason = re.search(r"^FAIL (\w+)\r?$", output, re.M)
-            raise RuntimeError("S50 声纹操作失败，" + (reason[1] if reason else "请检查调试 APK 和 ADB"))
+            raise HelperFailure(output)
         return output
 
     @contextmanager
@@ -166,7 +166,8 @@ class S50:
                 raise RuntimeError("S50 声纹工具传输校验失败")
             yield self
         finally:
-            self.adb.shell(f"run-as {PACKAGE} unlink {self.name}", check=False, timeout=8)
+            with operation(self.report, "preflight", "cleanup"):
+                self.adb.shell(f"run-as {PACKAGE} unlink {self.name}", check=False, timeout=8)
 
     def capacity(self):
         result = self.transfer(self.command + "capacity")
@@ -192,7 +193,7 @@ class S50:
             return True
         if "PROFILE REUSED" in data:
             return False
-        raise RuntimeError("未确认声纹注册结果已加密保存")
+        raise HelperFailure(data)
 
     def idle(self, *, connected=False):
         from echo_eval.runner.dialogue_voice import dialogue_component
@@ -279,62 +280,79 @@ def set_key(aliases):
     return "Set" + digest[:32]
 
 
-def select(device, aliases, enabled, *, archives=(), activate=False):
-    if any(not re.fullmatch(r"Echo[0-9a-f]{16}", alias) for alias in aliases):
-        raise ValueError("声纹测试成员标记无效")
-    if any(not re.fullmatch(r"Set[0-9a-f]{32}", key) for key in archives):
-        raise ValueError("声纹测试库标记无效")
-    scope = "sets " + ",".join(archives) + " " if archives else ""
-    command = "activate" if activate else "select"
-    device.state(scope + " ".join([command, "on" if enabled else "off", *aliases]))
-    saved = device.state(scope + "verify")
-    expected = State(enabled, len(aliases), len(aliases) if enabled else 0, tuple(aliases))
-    if saved != expected:
-        raise RuntimeError("声纹成员、开关或开话参数复核失败")
-    device.restart()
+def select(device, aliases, enabled, *, archives=(), activate=False, report=None, stage="switch"):
+    with operation(report, stage, "activate"):
+        if any(not re.fullmatch(r"Echo[0-9a-f]{16}", alias) for alias in aliases):
+            raise ValueError("声纹测试成员标记无效")
+        if any(not re.fullmatch(r"Set[0-9a-f]{32}", key) for key in archives):
+            raise ValueError("声纹测试库标记无效")
+        scope = "sets " + ",".join(archives) + " " if archives else ""
+        command = "activate" if activate else "select"
+        device.state(scope + " ".join([command, "on" if enabled else "off", *aliases]))
+    with operation(report, stage, "verify"):
+        saved = device.state(scope + "verify")
+        expected = State(enabled, len(aliases), len(aliases) if enabled else 0, tuple(aliases))
+        if saved != expected:
+            raise RuntimeError("声纹成员、开关或开话参数复核失败")
+    with operation(report, stage, "restart"):
+        device.restart()
 
 
-def restore(device, original):
-    if original["identity"] != device.identity():
-        raise RuntimeError("设备与开测前不一致，未修改声纹开关")
+def restore(device, original, report=None):
+    with operation(report, "restore", "identity"):
+        if original["identity"] != device.identity():
+            raise RuntimeError("设备与开测前不一致，未修改声纹开关")
     try:
         if original.get("locale"):
-            device.set_locale(original["locale"])
+            with operation(report, "restore", "locale"):
+                device.set_locale(original["locale"])
     finally:
         # A failed locale change must not leave the test group enabled.
         if original.get("members_changed", True):
-            if original["identity"] != device.identity():
-                raise RuntimeError("恢复声纹前设备已变化，未修改新设备")
-            select(device, original["aliases"], original["enabled"], archives=original.get("archives", ()))
+            with operation(report, "restore", "identity"):
+                if original["identity"] != device.identity():
+                    raise RuntimeError("恢复声纹前设备已变化，未修改新设备")
+            select(device, original["aliases"], original["enabled"], archives=original.get("archives", ()),
+                   report=report, stage="restore")
 
 
 @contextmanager
 def prepare(adb, cases, directory, report, marker=None, *, groups=None, strategy="auto", on_plan=None):
-    language = batch_language(cases)
-    profiles = samples(cases, directory)
+    with operation(report, "preflight", "samples"):
+        language = batch_language(cases)
+        profiles = samples(cases, directory)
     progress.set_batch_phase(phase="device_running", phase_label="检查 S50 声纹并注册测试说话人")
-    with S50(adb).installed() as device:
-        if not device.idle():
-            raise RuntimeError("S50 未处于待唤醒状态，未注册声纹")
-        original_locale = device.check_site(language) if language else None
+    with ExitStack() as stack:
+        with operation(report, "preflight", "helper"):
+            device = stack.enter_context(S50(adb, report).installed())
+        with operation(report, "preflight", "ready"):
+            if not device.idle():
+                raise RuntimeError("S50 未处于待唤醒状态，未注册声纹")
+        with operation(report, "preflight", "site"):
+            original_locale = device.check_site(language) if language else None
         target_locale = EGYPT_LOCALES.get(language)
         switch_locale = original_locale != target_locale
-        capacity = device.capacity() if strategy == "auto" and groups is None else 3
-        groups = groups or plan_groups(cases, strategy, capacity=capacity)
+        with operation(report, "members", "capacity"):
+            capacity = device.capacity() if strategy == "auto" and groups is None else 3
+        with operation(report, "members", "plan"):
+            groups = groups or plan_groups(cases, strategy, capacity=capacity)
         report.update(archive_sizes=[len(group) for group in groups], capacity=capacity)
         archives = {}
         if capacity == 32:
             for group in groups:
                 key = set_key(profiles[name][0] for name in group)
                 archives.update(dict.fromkeys(group, key))
-        initial = device.state()
-        if initial.members != len(initial.aliases):
-            raise RuntimeError("S50 含其他成员，已停止，未修改本机声纹")
-        device.state("verify")
+        with operation(report, "members", "status"):
+            initial = device.state()
+            if initial.members != len(initial.aliases):
+                raise RuntimeError("S50 含其他成员，已停止，未修改本机声纹")
+        with operation(report, "members", "verify"):
+            device.state("verify")
         report.update(speakers=len(profiles), reused=0, registered=0, groups=0, enabled_before=initial.enabled)
         report["language"] = language
         current = current_key = None
-        identity = device.identity()
+        with operation(report, "members", "identity"):
+            identity = device.identity()
         original = dict(identity=identity, aliases=initial.aliases, enabled=initial.enabled,
                         locale=original_locale if switch_locale else None, members_changed=False)
 
@@ -350,13 +368,16 @@ def prepare(adb, cases, directory, report, marker=None, *, groups=None, strategy
             if current == aliases:
                 return False
             report["switch_pending"] = True
-            if not device.idle() or device.identity() != identity:
-                raise RuntimeError("S50 忙碌或设备已变化，未切换测试成员")
+            with operation(report, "switch", "ready"):
+                if not device.idle() or device.identity() != identity:
+                    raise RuntimeError("S50 忙碌或设备已变化，未切换测试成员")
             if archives:
                 # A killed worker can leave members from either side of a switch.
                 original["archives"] = ([current_key] if current_key and current_key != archives[name] else []) + [archives[name]]
-            remember(members=True)
-            select(device, aliases, True, archives=original.get("archives", ()), activate=capacity == 32)
+            with operation(report, "switch", "marker"):
+                remember(members=True)
+            select(device, aliases, True, archives=original.get("archives", ()), activate=capacity == 32,
+                   report=report)
             report.pop("switch_pending")
             current, current_key = aliases, archives.get(name)
             report["groups"] += 1
@@ -366,34 +387,40 @@ def prepare(adb, cases, directory, report, marker=None, *, groups=None, strategy
         try:
             report["registration_pending"] = True
             if switch_locale:
-                remember(members=False)
-                device.set_locale(target_locale)
+                with operation(report, "registration", "locale"):
+                    remember(members=False)
+                    device.set_locale(target_locale)
             for name, (alias, pcm) in profiles.items():
                 progress.wait_if_paused()
-                if archives:
-                    added = device.stage(alias, pcm, archives[name])
-                else:
-                    added = device.stage(alias, pcm)
+                with operation(report, "registration", "enroll"):
+                    if archives:
+                        added = device.stage(alias, pcm, archives[name])
+                    else:
+                        added = device.stage(alias, pcm)
                 report["registered" if added else "reused"] += 1
             if archives:
                 sizes = {}
-                for group in groups:
-                    measured = device.sizes(archives[group[0]])
-                    sizes.update({name: measured.get(profiles[name][0], 0) for name in group})
-                groups, report["binding_bytes"] = binding_groups(groups, sizes)
+                with operation(report, "registration", "sizes"):
+                    for group in groups:
+                        measured = device.sizes(archives[group[0]])
+                        sizes.update({name: measured.get(profiles[name][0], 0) for name in group})
+                with operation(report, "registration", "grouping"):
+                    groups, report["binding_bytes"] = binding_groups(groups, sizes)
             report["group_sizes"] = [len(group) for group in groups]
             active_sets = {name: tuple(profiles[m][0] for m in group) for group in groups for name in group}
             if on_plan:
-                on_plan(groups)
+                with operation(report, "registration", "grouping"):
+                    on_plan(groups)
             print(f"S50 声纹准备完成，共 {len(profiles)} 位，本次新增 {report['registered']} 位", flush=True)
             report.pop("registration_pending")
             yield activate
         finally:
             if original["members_changed"] or switch_locale:
                 report["restored"] = False
-                restore(device, original)
+                restore(device, original, report)
                 if marker is not None:
-                    marker.unlink(missing_ok=True)
+                    with operation(report, "restore", "marker"):
+                        marker.unlink(missing_ok=True)
             report["restored"] = True
 
 

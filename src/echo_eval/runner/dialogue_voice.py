@@ -26,6 +26,7 @@ from echo_eval.cases.dialogue_cases import load_dialogue_cases
 from echo_eval.cases.voice_assets import audio_file, validate_assets
 from echo_eval.config import load_config, REPO_ROOT
 from echo_eval.runner import progress
+from echo_eval.runner import voiceprint_diagnostics as vp_diagnostics
 from echo_eval.runner.microphone_effects import AudioEnhancementsEnabled, check_input_effects
 from echo_eval.stimulus.wake_audio import available_wake_audio, select_wake_audio
 from echo_eval.device.adb import AdbClient, AdbError, AdbTimeoutError
@@ -2857,7 +2858,8 @@ def stop_reason(result, *, monitors_readiness=False):
     return ""
 
 
-def save_summary(batch, cases, records, stopped, *, audio_checks=None, recovery=None, barge=None):
+def save_summary(batch, cases, records, stopped, *, audio_checks=None, recovery=None, barge=None,
+                 voiceprint_diagnostic=None):
     mixed = any(len(c.rounds) > 1 for c in cases)
     has_matching = mixed or any(r.get("attribution") for r in records)
     if has_matching:
@@ -2890,6 +2892,8 @@ def save_summary(batch, cases, records, stopped, *, audio_checks=None, recovery=
         round_counts["round_matching"] = match_summary(cases, records, stopped=bool(stopped))
         round_counts.update(reviewed_rounds=len(reviewed), wer_scored_rounds=sum(t.get("wer") is not None for t in reviewed),
                             asr_pending_rounds=sum(t["attribution"]["status"] in ("uncertain","empty_in_window") for t in reviewed))
+    if voiceprint_diagnostic:
+        round_counts["voiceprint_diagnostic"] = voiceprint_diagnostic
     write_json(batch / "summary.json", dict(**round_counts, audio_checks=audio_checks or [],
                results=rows, total=len(cases), executed=len(rows),
                passed=passed, failed=failed, errors=0, not_run=len(cases)-len(rows),
@@ -3037,7 +3041,9 @@ def run(args):
                     save_summary(batch, cases, records, stopped, **summary_options)
 
             progress.wait_if_paused()
-            voiceprint = prepare(connected_adb(args), cases, args.voiceprint_dir, vp_report,
+            with vp_diagnostics.operation(vp_report, "preflight", "connect"):
+                vp_adb = connected_adb(args)
+            voiceprint = prepare(vp_adb, cases, args.voiceprint_dir, vp_report,
                                  batch / "voiceprint.pending", on_plan=apply_plan,
                                  strategy=getattr(args, "voiceprint_grouping", "auto"))
         mixed = any(len(c.rounds) > 1 for c in cases)
@@ -3483,8 +3489,13 @@ def run(args):
         stopped = f"用例 {case.case_id} 开始前：{exc}"
     except KeyboardInterrupt:
         stopped = "操作员中止批次"
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        stopped = "无法继续语音批次：" + str(exc)
+    except Exception as exc:
+        if vp_report.get("failure") or vp_report.get("restore_failure"):
+            stopped = "无法继续语音批次：" + vp_diagnostics.stop_message(vp_report)
+        elif isinstance(exc, (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired)):
+            stopped = "无法继续语音批次：" + str(exc)
+        else:
+            raise
     finally:
         try:
             if stopped and records and records[-1]["outcome"] == "in_progress":
@@ -3496,11 +3507,16 @@ def run(args):
             if quality:
                 quality.checkpoint(len(records), closed=True)
     if vp_report:
+        # The last case checkpoint predates restoration. Publish its final state too.
+        summary_options["voiceprint_diagnostic"] = vp_diagnostics.diagnostic(vp_report)
+        save_summary(batch, cases, records, stopped, **summary_options)
         write_json(batch / "voiceprint.json", vp_report)
     if (stopped and getattr(args, "voiceprint_dir", None)
-            and (vp_report.get("switch_pending") or vp_report.get("registration_pending")
+            and (vp_report.get("failure") or vp_report.get("restore_failure")
+                 or vp_report.get("switch_pending") or vp_report.get("registration_pending")
                  or not vp_report.get("restored"))):
-        save_summary(batch, cases, records, stopped, **summary_options)
+        if not vp_report:
+            save_summary(batch, cases, records, stopped, **summary_options)
         write_results_csv(batch, cases, records, stopped)
         progress.set_batch_phase(phase="finished", phase_label=stopped)
         print(f"run: FAIL\n{stopped}", flush=True)
