@@ -980,18 +980,19 @@ function* storedRunJobs(ids?: readonly string[]): Generator<JobMeta> {
   }
 }
 
-export function listJobs({ includeMetrics = true, includeAgentTasks = false, ids }: {
-  includeMetrics?: boolean; includeAgentTasks?: boolean; ids?: readonly string[];
+export function listJobs({ includeMetrics = true, includeAgentTasks = false, includeModuleTests = false, ids }: {
+  includeMetrics?: boolean; includeAgentTasks?: boolean; includeModuleTests?: boolean; ids?: readonly string[];
 } = {}): JobMeta[] {
   return Array.from(storedRunJobs(ids))
     .filter((job) => includeAgentTasks || job.taskType !== "agent-task")
+    .filter((job) => includeModuleTests || !job.moduleRealtime)
     .map((job) => hydrateJob(job, includeMetrics))
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
 export function listJobsForMetrics(metrics: JobMetric[], ids?: readonly string[]): JobMeta[] {
   return Array.from(storedRunJobs(ids))
-    .filter((job) => job.taskType !== "agent-task")
+    .filter((job) => job.taskType !== "agent-task" && !job.moduleRealtime)
     .map((job) => metrics.every((metric) => readJobMetric(job, metric) !== undefined) ? job : hydrateJob(job, false));
 }
 
@@ -1151,7 +1152,7 @@ export function listJobSummaryPage(selection: RunListSelection) {
   const datasetLabels = new Map<string, EvaluationLabel | undefined>();
   const matching: { id: string; createdAt: number }[] = [];
   for (const job of storedRunJobs()) {
-    if (job.taskType === "agent-task" || (label !== "all" && getJobLabel(job, datasetLabels) !== label)) continue;
+    if (job.taskType === "agent-task" || job.moduleRealtime || (label !== "all" && getJobLabel(job, datasetLabels) !== label)) continue;
     matching.push({ id: job.id, createdAt: Date.parse(job.createdAt) || 0 });
   }
   matching.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
@@ -1171,7 +1172,7 @@ export type JobSummaryPage = ReturnType<typeof listJobSummaryPage>;
 function findActiveRunJob(agentId?: string): JobMeta | null {
   let queued: JobMeta | null = null;
   for (const job of activeRunJobs(agentId)) {
-    if (!agentId && job.taskType === "agent-task") continue;
+    if (!agentId && (job.taskType === "agent-task" || job.moduleRealtime)) continue;
     if (job.status === "running" || job.remote?.forceStopPending) return job;
     if (job.status === "queued") queued ??= job;
   }
@@ -1194,6 +1195,9 @@ export function readActiveRunJob(id?: string, agentId?: string): {job: JobMeta |
   if (job && job.status !== "queued" && job.status !== "running") job = null;
   if (job?.taskType === "agent-task") {
     return agentId ? { job: null, busy: true, reason: "该设备正在执行探索式评测，请等待任务结束或选择其他设备。" } : { job: null };
+  }
+  if (job?.moduleRealtime) {
+    return agentId ? { job: null, busy: true, reason: "该设备正在执行模块测试，请等待任务结束或选择其他设备。" } : { job: null };
   }
   if (job) {
     const current = hydrateJob(job, true);
@@ -1437,7 +1441,8 @@ export function createAndStartJob(opts: {
 
   const { meta: ds, absolutePath: datasetPath } = resolveDownload(opts.datasetId);
   const taskType = ds.kind || "sec-control";
-  const moduleRealtime = ds.moduleRealtime === true || Boolean(opts.moduleScanId);
+  const moduleRealtime = ds.moduleRealtime === true;
+  if (moduleRealtime && opts.moduleScanId !== ds.id) throw Error("请从模块测试页面启动该评测集");
   if (opts.background) {
     if (moduleRealtime) throw Error("模块实时评测暂不支持背景流");
     if (taskType !== "sec-control") throw Error("背景流仅支持秒控任务");
@@ -2129,7 +2134,7 @@ export function purgeAllFinishedJobMedia(): {
   let bytesFreed = 0;
   let purged = 0;
   let skipped = 0;
-  for (const job of listJobs()) {
+  for (const job of listJobs({ includeModuleTests: true })) {
     const r = purgeJobMedia(job.id);
     results.push(r);
     bytesFreed += r.bytesFreed;

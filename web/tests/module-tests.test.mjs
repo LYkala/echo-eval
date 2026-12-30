@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
@@ -6,7 +7,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
-test("module screenshots generate a deduplicated dataset and queue evaluation on the selected S50", async (t) => {
+test("module tests follow inventory, voice execution, evidence and completion on the module page", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "echo-module-test-"));
   const previous = { ...process.env };
   const hook = registerHooks({
@@ -33,10 +34,23 @@ print(json.dumps({"elements": [
 ]}))`);
   const { createCloudAgent } = await import("../src/lib/cloud-agent-config.ts");
   const { connectAgentState } = await import("../src/lib/agent-state.ts");
-  const { GET, POST } = await import("../src/app/api/module-tests/route.ts");
+  const { GET, PATCH, POST } = await import("../src/app/api/module-tests/route.ts");
   const { POST: agentPost } = await import("../src/app/api/agent/route.ts");
-  const { readJob } = await import("../src/lib/jobs.ts");
-  const { getDataset } = await import("../src/lib/datasets.ts");
+  const { jobDir, listJobSummaryPage, listJobs, readActiveRunJob, readJob } = await import("../src/lib/jobs.ts");
+  const { frameElements } = await import("../src/lib/module-testing.ts");
+  const { getDataset, listDatasets } = await import("../src/lib/datasets.ts");
+  const visible = (name, bounds, format = "text", section = "") => ({ name, bounds, format, section, expected: "显示页面", risk: false });
+  const node = (label, box, resource = "") => ({ labels: [label], box, clickable: true, resource });
+  const bodyElements = frameElements([
+    visible("热播", [90, 30, 110, 52]),
+    visible("个人中心", [900, 12, 940, 40]),
+    visible("工具入口", [780, 74, 800, 93], "icon", "顶部功能栏"),
+    visible("正文第一排", [30, 62, 150, 130], "video"),
+  ], { index: 0, width: 1000, height: 600, nodes: [
+    node("其他页签", [145, 28, 205, 45]), node("图标入口", [930, 71, 960, 99], "com.test.app:id/top_toolbar_share"),
+    node("正文按钮", [30, 140, 150, 170]),
+  ] }, [[0, 0, 1000, 58], [0, 0, 1000, 580]]);
+  assert.deepEqual(bodyElements.map(({ name }) => name), ["正文第一排", "正文按钮"]);
   const url = "http://localhost/api/module-tests";
   const admin = { authorization: `Basic ${Buffer.from("admin:123456").toString("base64")}` };
   const agentId = "test-s50";
@@ -47,7 +61,8 @@ print(json.dumps({"elements": [
     authorization: `Bearer ${token}`, "x-echo-agent": agentId, "x-echo-agent-connection": "test:device", "x-echo-agent-bridge-key": "bridge",
   }, body: JSON.stringify({ action, ...payload }) }));
   const start = () => POST(new Request(url, { method: "POST", headers: admin, body: JSON.stringify({ agentId,
-    app: "测试 App", tab: "热播", packageName: "com.test.app", maxFrames: 3, textMode: true }) }));
+    app: "测试 App", tab: "热播", packageName: "com.test.app", maxFrames: 3, textMode: false }) }));
+  const detail = (id, suffix = "") => GET(new Request(`${url}?id=${id}${suffix}`, { headers: admin })).then((response) => response.json());
   const created = await start();
   assert.equal(created.status, 201);
   const { id } = await created.json();
@@ -73,10 +88,20 @@ print(json.dumps({"elements": [
   assert.equal(scan.elementCount, 2);
   assert.equal(scan.executable, 1);
   assert.equal(scan.elements[1].risk, true);
+  assert.equal(scan.evaluation.status, "queued");
+  assert.equal(scan.evaluation.total, 1);
+  assert.equal(scan.evaluation.done, 0);
+  assert.equal(scan.evaluation.rows[0].status, "pending");
+  assert.equal(scan.evaluation.active, true);
   assert.equal(readJob(scan.jobId).remote.targetAgentId, agentId);
-  assert.equal(readJob(scan.jobId).params.use_text_interface, true);
+  assert.equal(readJob(scan.jobId).params.use_text_interface, false);
   assert.equal(readJob(scan.jobId).moduleRealtime, true);
+  assert.equal(listJobs().some((job) => job.id === scan.jobId), false);
+  assert.equal(listJobSummaryPage({ label: "all", page: 1, pageSize: 10 }).total, 0);
+  assert.equal(readActiveRunJob().job, null);
+  assert.equal(readActiveRunJob(undefined, agentId).busy, true);
   const meta = getDataset(scan.datasetId);
+  assert.equal(listDatasets().some((dataset) => dataset.id === scan.datasetId), false);
   const csv = await readFile(meta.storedPath, "utf8");
   assert.match(csv, /MOD-001.*点击测试节目.*慢路径.*海报艺术字/);
   assert.doesNotMatch(csv, /立即续费/);
@@ -84,9 +109,48 @@ print(json.dumps({"elements": [
   assert.equal(screenshot.headers.get("Content-Type"), "image/png");
   const { job: legacy } = await (await rpc("claim", { deviceOk: true, moduleScanSupported: true })).json();
   assert.equal(legacy, null);
+  assert.equal((await (await rpc("heartbeat", { deviceOk: true, moduleScanSupported: true, moduleRealtimeSupported: true })).json()).ok, true);
+  assert.equal((await (await rpc("signal")).json()).ready, true);
   const { job: claimed } = await (await rpc("claim", { deviceOk: true, moduleScanSupported: true, moduleRealtimeSupported: true })).json();
   assert.equal(claimed.id, scan.jobId);
   assert.equal(claimed.moduleRealtime, true);
   assert.equal(claimed.params.latency_enabled, true);
   assert.equal(claimed.extension, ".csv");
+  const claim = { id: claimed.id, claimId: claimed.claimId };
+  const targetCase = { case_id: "MOD-001", name: "点击测试节目", index: 1 };
+  const progress = { current_name: targetCase.name, current_case_id: targetCase.case_id, current_index: 1, total: 1,
+    phase: "device_running", phase_label: "正在播放语料", cases: [{ ...targetCase, status: "running", device_status: "running" }] };
+  assert.equal((await rpc("progress", { ...claim, progress })).status, 200);
+  const running = await detail(id);
+  assert.equal(running.evaluation.status, "running");
+  assert.equal(running.evaluation.phase, "正在播放语料");
+  assert.equal(running.evaluation.rows[0].status, "running");
+
+  const caseKey = createHash("sha256").update(targetCase.case_id).digest("hex").slice(0, 24);
+  const caseDir = path.join(jobDir(claimed.id), "attempts", String(claimed.attempt), "cases", caseKey);
+  await mkdir(path.join(caseDir, "frames"), { recursive: true });
+  await Promise.all([
+    writeFile(path.join(caseDir, "case.json"), "{}"),
+    writeFile(path.join(caseDir, "evaluation.json"), JSON.stringify({ result_parsed: [{ reason: "片名一致" }] })),
+    writeFile(path.join(caseDir, "latency_summary.json"), JSON.stringify({ mode: "secperf", enabled: true })),
+    writeFile(path.join(caseDir, "timeline.json"), JSON.stringify({ actual_title: "测试节目", frames: [{ second: 1, file: "after-01.png" }],
+      return: { status: "returned", attempts: [{ number: 1, file: "return-01.png", returned: true }] } })),
+    ...["00-before.png", "after-01.png", "return-01.png"].map((file) => writeFile(path.join(caseDir, "frames", file), Buffer.from(image, "base64"))),
+  ]);
+  assert.equal((await rpc("finish", { ...claim, exitCode: 0, results: [{ ...targetCase, passed: true }],
+    progress: { ...progress, phase: "finished", phase_label: "评测结束", cases: [{ ...targetCase, status: "passed", device_status: "done", judge_status: "passed" }] } })).status, 200);
+  const finished = await detail(id);
+  assert.equal(finished.evaluation.status, "passed");
+  assert.equal(finished.evaluation.active, false);
+  assert.equal(finished.evaluation.done, 1);
+  assert.equal(finished.evaluation.counts.passed, 1);
+  assert.equal(finished.evaluation.rows[0].evidence, true);
+  const evidence = await detail(id, `&case=${targetCase.case_id}`);
+  assert.equal(evidence.reason, "片名一致");
+  assert.equal(evidence.actualTitle, "测试节目");
+  assert.equal(evidence.back.status, "returned");
+  assert.equal(evidence.latency.mode, "secperf");
+  assert.deepEqual(evidence.frames.map(({ label }) => label), ["下发前", "点击后第 1 秒", "第 1 次返回核验"]);
+  assert.equal((await (await GET(new Request(url, { headers: admin }))).json()).items[0].evaluationStatus, "passed");
+  assert.equal((await PATCH(new Request(url, { method: "PATCH", headers: admin, body: JSON.stringify({ id: scan.jobId, action: "stop" }) }))).status, 404);
 });

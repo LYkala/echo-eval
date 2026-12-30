@@ -79,6 +79,7 @@ export function listDatasets(): DatasetMeta[] {
     if (!fs.existsSync(metaPath)) continue;
     try {
       const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8")) as DatasetMeta;
+      if (meta.moduleRealtime) continue;
       // Prefer on-disk path under datasets root (meta.storedPath may be machine-specific).
       const localPath = path.join(root, id, meta.filename || "dataset.csv");
       if (fs.existsSync(localPath)) {
