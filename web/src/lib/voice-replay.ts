@@ -2,9 +2,10 @@ import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { qualityExtras } from "./voice-quality-extras";
 
 export type ReplayMode = "offline" | "missing" | "full";
-export type Replay = {
+export type Replay = ReturnType<typeof qualityExtras> & {
   id: string;
   mode: ReplayMode;
   created: number;
@@ -94,6 +95,7 @@ function readReplay(root: string, id: string): Replay | undefined {
     processed: count(result?.processed_rounds), planned: count(result?.planned_rounds),
     reused: count(result?.replay?.reused), errors: count(result?.replay?.model_errors),
     invalidMixes: count(result?.replay?.invalid_mixes), invalidEvidence: exit?.code === 2,
+    ...(!running && complete && qualityExtras(result, result.independent?.played)),
   };
 }
 

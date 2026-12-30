@@ -48,6 +48,34 @@ test("each attempt separates text eligibility, inference, scoring and acoustic e
   assert.equal(readAttemptCoverage(dir).independent.text.scored, 4);
 });
 
+test("segment MOS and retries are independent of TTS and session coverage", async t => {
+  const coverage = {mos: {scored: 1, total: 8, inferred: 0}, e2e_mos: {scored: 0, total: 2, inferred: 0}};
+  const segment = {played: 8, eligible: 3, scored: 2, mean: 3.75, reset_eligible: 1, errors: 1};
+  const retries = {attempted: 4, recovered: 3};
+  const {dir} = await report(t, {independent, coverage, segment_mos: {version: 1, ...segment, audio: "private"},
+    metric_retries: {...retries, raw: "private"}});
+  const result = readAttemptCoverage(dir);
+  assert.deepEqual(result.segment, segment);
+  assert.deepEqual(result.retries, retries);
+  assert.deepEqual(result.coverage.map(row => [row.scored, row.total]), [[1, 8], [0, 2]]);
+  const file = path.join(dir, "batch", "quality", "summary.json");
+  for (const change of [{version: 2}, {played: 9}, {eligible: 9}, {scored: 4}, {scored: -1}, {errors: 2},
+    {reset_eligible: 4}, {reset_eligible: 0.5}, {mean: "5"}, {mean: null}, {mean: 5.1}, {mean: 0}, {scored: 0}]) {
+    await writeFile(file, JSON.stringify({independent, coverage, segment_mos: {version: 1, ...segment, ...change},
+      metric_retries: retries}));
+    const current = readAttemptCoverage(dir);
+    assert.equal(current.segment, undefined);
+    assert.deepEqual(current.retries, retries);
+    assert.deepEqual(current.independent, result.independent);
+    assert.deepEqual(current.coverage, result.coverage);
+  }
+  const empty = {...segment, eligible: 0, scored: 0, mean: null, reset_eligible: 0, errors: 0};
+  for (const change of [{attempted: -1}, {attempted: 1.5}, {attempted: "5"}, {recovered: 5}, {recovered: -1}]) {
+    await writeFile(file, JSON.stringify({segment_mos: {version: 1, ...empty}, metric_retries: {...retries, ...change}}));
+    assert.deepEqual(readAttemptCoverage(dir), {coverage: [], independent: undefined, segment: empty});
+  }
+});
+
 test("invalid independent counters never obscure an existing coverage report", async t => {
   const coverage = {text: {scored: 4, total: 8, inferred: 2}};
   const {dir} = await report(t, {coverage});

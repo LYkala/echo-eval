@@ -4,12 +4,13 @@ import { useEffect, useState } from "react";
 import { formatBeijingTime } from "@/lib/beijing-time";
 import type { Replay, ReplayMode } from "@/lib/voice-replay";
 import { Button } from "@/components/ui/button";
+import { VoiceSegmentMos } from "./voice-segment-mos";
 
 const modes = {offline:"离线复算", missing:"补算缺失指标", full:"重新评分"} as const;
 const descriptions = {
   offline:"重算录音时延和规则指标，沿用已有模型成绩，不调用外部模型。",
-  missing:"保留可复用的模型成绩，补评缺失项。将向服务器配置的评分模型发送必要的音频和文本，可能计费。",
-  full:"重新计算全部可评项。将向服务器配置的评分模型发送必要的音频和文本，可能计费。",
+  missing:"保留可复用的模型成绩，补评缺失项。将向服务器配置的评分模型发送必要的音频和文本，片段 MOS 和单项重试也可能计费。",
+  full:"重新计算全部可评项。将向服务器配置的评分模型发送必要的音频和文本，片段 MOS 和单项重试也可能计费。",
 };
 
 function Report({run, url}: {run: Replay; url: string}) {
@@ -27,6 +28,7 @@ function Report({run, url}: {run: Replay; url: string}) {
       </div>
       {run.status === "failed" && <p className="text-destructive">复算未完成。
         {run.invalidEvidence ? "请核对采集清单、已上传的逐轮证据和输出目录权限。" : "请检查服务器 Python 环境和模型配置。"}原报告已保留。</p>}
+      {run.status === "completed" && <VoiceSegmentMos segment={run.segment} retries={run.retries} />}
       {run.status === "completed" && (
         <div className="flex flex-wrap gap-4 text-primary">
           <a className="hover:underline" href={base+"turns.html"} target="_blank" rel="noreferrer">查看复算报告</a>

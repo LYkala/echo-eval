@@ -12,6 +12,7 @@ import path from "node:path";
 import { DialogueKeyLog } from "./dialogue-key-log";
 import { VoiceScoringProgress } from "./voice-scoring-progress";
 import { VoiceReplayPanel } from "./voice-replay-panel";
+import { VoiceSegmentMos } from "./voice-segment-mos";
 import { cloudMode } from "@/lib/cloud-mode";
 import { hasReplayEvidence, listReplays } from "@/lib/voice-replay";
 import {
@@ -140,9 +141,9 @@ function DialogueDiagnostics({ dir }: { dir: string }) {
   </div>;
 }
 
-function IndependentMetrics({ data }: { data: ReturnType<typeof readAttemptCoverage>["independent"] }) {
-  if (!data) return null;
-  const { played, text, recording } = data;
+function IndependentMetrics({ independent, segment, retries }: ReturnType<typeof readAttemptCoverage>) {
+  if (!independent) return <VoiceSegmentMos segment={segment} retries={retries} />;
+  const { played, text, recording } = independent;
   return (
     <section className="space-y-2 rounded-lg border bg-muted/30 p-3 text-sm tabular-nums">
       <h4 className="font-semibold">文本评分与录音分析 · 本次已纳入 {played} 轮问句</h4>
@@ -162,6 +163,7 @@ function IndependentMetrics({ data }: { data: ReturnType<typeof readAttemptCover
         </div>
       </div>
       <p className="text-xs text-muted-foreground">独立切片数不含日志辅助切片。播完确认、问答成功和 MOS 实际评分另行统计。</p>
+      <VoiceSegmentMos segment={segment} retries={retries} />
     </section>
   );
 }
@@ -211,7 +213,8 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
           ([, file]) => file.startsWith("quality/") && fs.existsSync(path.join(dir, "batch", file)),
         );
         const metrics = overview ? [] : readDisplayMetrics(dir);
-        const { coverage, independent } = readAttemptCoverage(dir);
+        const counts = readAttemptCoverage(dir);
+        const { coverage, independent, segment } = counts;
         const scoring = readVoiceScoring(dir, job.voiceScoringByAttempt?.[attempt]);
         const voiceprint = readVoiceprintDiagnostic(dir);
         return (
@@ -240,12 +243,12 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
                   <p className="text-xs text-muted-foreground">本批原始口径 · 未取得完整的任务级问答统计</p>
                   <MetricGrid values={metrics} />
                 </>
-              ) : !independent && (
+              ) : !independent && !segment && (
                 <p className="text-sm text-muted-foreground">
                   {voiceprint?.noPlayback ? "本次未播放问句，无评分结果" : "等待主对话评分结果"}
                 </p>
               ))}
-            <IndependentMetrics data={independent} />
+            <IndependentMetrics {...counts} />
             {coverage.length > 0 && (
               <details className="text-sm">
                 <summary className="cursor-pointer">评分覆盖率与推定数量</summary>

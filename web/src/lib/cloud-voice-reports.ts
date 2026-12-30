@@ -7,6 +7,7 @@ import type { DashboardMetric, DashboardMetrics } from "./evaluation-dashboard-t
 import { latencyStatistics } from "./latency-statistics";
 import { parseDialogueMetrics, readDialogueMetrics } from "./dialogue-metrics";
 import { voiceReportRows } from "./voice-report-csv";
+import { qualityExtras } from "./voice-quality-extras";
 
 export const voiceReports: Record<string,string> = {
   "turns.html":"quality/turns.html", "turns.csv":"quality/turns.csv", "ASR待复核.csv":"quality/ASR待复核.csv",
@@ -58,17 +59,18 @@ function independentCounts(value: unknown) {
     recording: { speech, no_speech, uncertain, unavailable, clip_ready } };
 }
 
-// Keep both sets of counters on the same snapshot during live uploads.
+// Keep all counters on the same snapshot during live uploads.
 export function readAttemptCoverage(dir: string) {
   try {
-    const { coverage, independent } = JSON.parse(fs.readFileSync(path.join(dir, "batch", "quality", "summary.json"), "utf8"));
+    const summary = JSON.parse(fs.readFileSync(path.join(dir, "batch", "quality", "summary.json"), "utf8"));
+    const { coverage, independent } = summary;
     const rows = Object.entries(coverageLabels).flatMap(([key, label]) => {
       const row = coverage?.[key];
       if (!row || ![row.total, row.scored, row.inferred].every(Number.isSafeInteger) || row.total <= 0) return [];
       return [{ label, total: row.total, scored: row.scored, inferred: row.inferred,
         unit: key === "e2e_mos" ? "场" : "轮", percent: (row.scored * 100 / row.total).toFixed(1) }];
     });
-    return { coverage: rows, independent: independentCounts(independent) };
+    return { coverage: rows, independent: independentCounts(independent), ...qualityExtras(summary, independent?.played) };
   } catch {
     return { coverage: [], independent: undefined };
   }

@@ -17,7 +17,7 @@ from echo_eval.cases.voice_archive import MAX_BYTES
 from echo_eval.judge.dialogue_evidence import read_json
 from echo_eval.judge.dialogue_independent import CONTEXT_SCOPE, STANDALONE_SCOPE
 from echo_eval.judge.dialogue_quality import default_config, score_batch, write_atomic
-from echo_eval.judge.dialogue_table import METRICS
+from echo_eval.judge.dialogue_table import METRICS, SEGMENT_SCORE
 
 MODES = ("offline", "missing", "full")
 
@@ -224,6 +224,24 @@ class ArchivedRows:
                             found[kind] = result
         return found
 
+    def for_segment(self, record, info):
+        """Require an independently verified cut of this exact audio before reuse."""
+        for table in self.tables:
+            row = self.match(table, record)
+            if (not row or row.get("片段可评") != "是" or row.get("片段状态") != "scored"
+                    or row.get("片段SHA256") != info["clip_sha256"]
+                    or row.get("片段起点(ms)") != str(info["start_ms"])
+                    or row.get("片段终点(ms)") != str(info["end_ms"])):
+                continue
+            try:
+                score = float(row.get(SEGMENT_SCORE))
+            except (TypeError, ValueError):
+                continue
+            if 1 <= score <= 5:
+                self.reused += 1
+                return dict(status="scored", score=score, reused_from_report=True, reason="沿用同一录音片段的已有评分")
+        return None
+
     def for_session(self, records):
         for table in self.tables:
             rows = [self.match(table, record) for record in records]
@@ -254,7 +272,7 @@ def replay(attempt, output, mode):
                               os.environ.get("ECHO_EVAL_AUDIO_PROFILE", "voxtest-mos"),
                               os.environ.get("ECHO_EVAL_TEXT_PROFILE", "vl_eval"),
                               archived_rows=archive, replay_mode=mode)
-        errors = sum(count for kind in ("text", "mos", "e2e_mos")
+        errors = sum(count for kind in ("text", "mos", "e2e_mos", "segment_mos")
                      for status, count in summary[kind + "_status"].items()
                      if status not in ("skipped", "scored"))
         summary["replay"] = dict(mode=mode, reused=archive.reused if archive else 0,

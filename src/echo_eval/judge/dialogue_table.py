@@ -15,6 +15,9 @@ from echo_eval.judge.dialogue_wer import edit_distance
 METRICS = ("ASR 字符准确率", "端到端首音时延（ms）", "文本回复质量（百分制）",
            "端到端 MOS（每场一次，5 分制）", "TTS 播报 MOS（5 分制）", "ASR 首字时延（ms）")
 HEADERS = ("用例 ID", "轮次", *METRICS, "ASR 评分原文", "备注")
+SEGMENT_SCORE = "片段 MOS（5 分制）"
+SEGMENT_COLUMNS = (SEGMENT_SCORE, "片段可评", "片段起点(ms)", "片段终点(ms)", "片段切分",
+                   "片段SHA256", "片段状态", "片段说明", "片段会话重建")
 SDK_INTERVALS = {"sdk_asr_ms": "上行首包到识别首字", "sdk_output_ms": "首次终稿到首个播放输出"}
 
 
@@ -43,9 +46,12 @@ def note_for(record):
         notes.append(timing["reason"])
     if timing.get("acoustic_reason"):
         notes.append("录音复核：" + timing["acoustic_reason"])
-    for metric, label in (("text", "文本"), ("mos", "播报 MOS"), ("e2e_mos", "整场 MOS")):
-        if record.get(metric, {}).get("reused_from_report"):
+    for metric, label in (("text", "文本"), ("mos", "播报 MOS"), ("segment_mos", "片段 MOS"), ("e2e_mos", "整场 MOS")):
+        item = record.get(metric, {})
+        if item.get("reused_from_report"):
             notes.append(label + " 沿用历史评分")
+        if item.get("retry_reasons") and not (metric == "mos" and item.get("mos_retry")):
+            notes.append(label + (" 重试成功" if item.get("status") == "scored" else " 重试未出分"))
     for key, label in SDK_INTERVALS.items():
         if timing.get(key) is not None:
             notes.append(f"端侧日志 {label} {timing[key]} ms")
@@ -121,6 +127,13 @@ def note_for(record):
         notes.append("端到端 MOS " + (session.get("reason") or "待评"))
     elif session and session.get("early_end"):
         notes.append(f"会话提前结束，实际 {session['actual_rounds']}/{session['planned_rounds']} 轮，{session['stop_reason']}")
+    segment = record.get("segment_mos", {})
+    if segment.get("eligible"):
+        score = segment.get("score", "待评" if segment["status"] in ("skipped", "pending") else "未出分")
+        scope = "重建后" if segment.get("context_reset") else ""
+        notes.append(f'{scope}片段 MOS {score}（{segment["start_ms"]}–{segment["end_ms"]} ms）')
+    elif segment and mos.get("status") == "skipped" and not mos.get("end_basis"):
+        notes.append("片段未切出 · " + segment["reason"])
     return "；".join(notes)
 
 
@@ -193,6 +206,7 @@ def write_table(out, records, summary):
                          "request_seq": "请求记录号", "ack_seq": "确认记录号",
                          "onset_candidate_ms": "首播至插话开口候选(ms)"}
     independent = summary.get("independent")
+    segments = summary.get("segment_mos")
     extra_headers = ("文本可评", "文本评估范围", "文本跳过原因", "录音观察结果", "录音观察时长(ms)",
                      "录音判定依据", "独立切片就绪") if independent else ()
     with open_report(out / "turns.csv", encoding="utf-8-sig", newline="") as tmp:
@@ -202,11 +216,19 @@ def write_table(out, records, summary):
                          *(f"端侧日志 {label}（ms）" for label in SDK_INTERVALS.values()), *barge_fields.values(),
                          *(dialogue_qa.VERDICT_COLUMNS if verdicts else ()),
                          *(dialogue_asr_tail.COLUMNS if asr_tail else ()), *barge_details.values(),
-                         *(f"波形候选 {name}(ms)" for name in wave_fields.values()), *noise_fields.values(), *extra_headers])
+                         *(f"波形候选 {name}(ms)" for name in wave_fields.values()), *noise_fields.values(), *extra_headers,
+                         *(SEGMENT_COLUMNS if segments else ())])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
             evidence = record.get("text_evidence") or {}
             timing = record["timing"]
+            if segments:
+                s = record.get("segment_mos") or {}
+                detail = {"configuration_error": "缺模型配置", "unsupported_audio": "模型不支持音频输入"}.get(
+                    s.get("status"), s.get("reason") if s.get("status") != "scored" else None)
+                extra_segment = (s.get("score"), ("是" if s.get("eligible") else "否") if s else "",
+                                 s.get("start_ms"), s.get("end_ms"), s.get("end_basis"), s.get("clip_sha256"),
+                                 s.get("status"), detail, "是" if s.get("context_reset") else "否" if s.get("eligible") else "")
             scope = STANDALONE_SCOPE if evidence.get("standalone") else CONTEXT_SCOPE
             extra = (("是" if evidence.get("eligible") else "否") if evidence else "",
                      scope if evidence.get("eligible") else "", evidence.get("reason"),
@@ -223,7 +245,8 @@ def write_table(out, records, summary):
                              *(dialogue_asr_tail.cells(record) if asr_tail else ()),
                              *(record.get("barge", {}).get(key) for key in barge_details),
                              *((record["timing"].get("waveform_review") or {}).get(key) for key in wave_fields),
-                             *(record.get("noise_mix", {}).get(k) for k in noise_fields), *extra])
+                             *(record.get("noise_mix", {}).get(k) for k in noise_fields), *extra,
+                             *(extra_segment if segments else ())])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -333,6 +356,14 @@ def write_table(out, records, summary):
                 observed = (f'请求 {a["request_ms"]} ms，确认 {a["stop_ms"]} ms，清队列 {a["flush_ms"]} ms（事件配对）'
                             if a.get("stop_pair_verified") else "")
                 row[9] = " · ".join(filter(None, (row[9], "端侧打断", a["reason"], observed)))
+    if segments:
+        mean = f'{segments["mean"]:.2f}' if segments["mean"] is not None else "—"
+        sdk += (f'<p>片段 MOS 均分 {mean}（5 分制） · 已评 {segments["scored"]} 轮 · 可评 {segments["eligible"]} 轮'
+                f'（含重建后 {segments["reset_eligible"]} 轮） · 异常 {segments["errors"]} 轮。'
+                '只评可分离片段的听感，独立于整段播报与整场 MOS。录音不能单独证明说话方、播完或问答成功。</p>')
+    retries = summary.get("metric_retries") or {}
+    if retries.get("attempted"):
+        sdk += f'<p>单项重试 {retries["attempted"]} 项，其中 {retries["recovered"]} 项已取得评分。</p>'
     mode = summary.get("report_mode")
     if mode:
         label = {"offline": "离线复算，未调用模型", "missing": "补算缺失指标", "full": "重新评分"}[mode]

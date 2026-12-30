@@ -9,7 +9,14 @@ import path from "node:path";
 import os from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { listReplays, replayAttempt, replayDownload, replayMode, startReplay } from "../src/lib/voice-replay.ts";
+const hook = registerHooks({
+  resolve(specifier, context, next) {
+    return next(context.parentURL?.endsWith(".ts") && /^\.\/[\w-]+$/.test(specifier)
+      ? specifier + ".ts" : specifier, context);
+  },
+});
+const { listReplays, replayAttempt, replayDownload, replayMode, startReplay } = await import("../src/lib/voice-replay.ts");
+hook.deregister();
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "s50-replay-"));
@@ -109,6 +116,29 @@ test("spawn failure and incomplete report don't expose partial results or block 
   children[1].emit("close",0);
   assert.equal(listReplays(dir).every(r => r.status === "failed"),true);
   assert.equal(replayDownload(dir, first, "summary.json"),undefined);
+});
+
+test("only completed replays expose validated segment and retry counts", t => {
+  const {root, dir, children} = setup(t);
+  const id = startReplay(dir,"missing","python",root,{});
+  const output = path.join(dir, "replays", id, "report");
+  fs.mkdirSync(output);
+  const segment = {played: 3, eligible: 2, scored: 1, mean: 4, reset_eligible: 2, errors: 0};
+  const retries = {attempted: 3, recovered: 2};
+  const summary = {state:"completed", replay:{mode:"missing"}, segment_mos:{version:1, ...segment, raw:"private"},
+    metric_retries:{...retries, raw:"private"}};
+  const save = data => fs.writeFileSync(path.join(output,"summary.json"),JSON.stringify(data));
+  save(summary);
+  assert.equal(listReplays(dir)[0].segment, undefined);
+  children[0].emit("close",0);
+  const [result] = listReplays(dir);
+  assert.deepEqual(result.segment, segment);
+  assert.deepEqual(result.retries, retries);
+  save({...summary, segment_mos:{...summary.segment_mos, scored: 3}, metric_retries:{...retries, recovered: 4}});
+  const [invalid] = listReplays(dir);
+  assert.equal(invalid.status,"completed");
+  assert.equal(invalid.segment, undefined);
+  assert.equal(invalid.retries, undefined);
 });
 
 test("admin route runs the actual offline CLI and only serves the finished reports", async t => {
