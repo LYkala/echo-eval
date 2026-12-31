@@ -18,6 +18,23 @@ export const caseLabel: Record<JobCaseStatus, string> = {
   pending: "待执行", running: "执行中", passed: "通过", failed: "失败", error: "异常", skipped: "跳过", cancelled: "已停止",
 };
 
+const verdictColors = {
+  passed: "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300",
+  failed: "border-red-200 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300",
+  error: "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300",
+} as const;
+
+function verdictClass(status: JobCaseStatus) {
+  return status === "passed" || status === "failed" || status === "error" ? verdictColors[status] : "";
+}
+
+export function ModuleCaseBadge({ status, active }: { status: JobCaseStatus; active: boolean }) {
+  const color = verdictClass(status) || "border-border bg-muted text-muted-foreground";
+  return <span className={`inline-flex whitespace-nowrap rounded-full border px-2 py-0.5 text-xs font-medium ${color}`}>
+    {status === "pending" && !active ? "未执行" : caseLabel[status]}
+  </span>;
+}
+
 export function ModuleTestProgress({ id, evaluation, textMode }: { id: string; evaluation: ModuleEvaluation; textMode: boolean }) {
   const { total, done, counts, phase, active, status, stopping, recoveryState, currentCase, startedAt, finishedAt } = evaluation;
   const [metrics, setMetrics] = useState<JobLatency>();
@@ -36,7 +53,7 @@ export function ModuleTestProgress({ id, evaluation, textMode }: { id: string; e
 
   const activity = stopping ? "已请求停止，等待现场 Agent 确认" : recoveryState === "waiting_agent" ? "现场 Agent 暂时离线，等待恢复" :
     status === "running" ? phase || "Agent 已领取，正在准备" : undefined;
-  const countRows = [["通过", counts.passed], ["失败", counts.failed], ["异常", counts.error],
+  const countRows = [["通过", counts.passed, verdictColors.passed], ["失败", counts.failed, verdictColors.failed], ["异常", counts.error, verdictColors.error],
     ["跳过 / 停止", counts.skipped + counts.cancelled], [active ? "待执行" : "未执行", counts.pending]] as const;
   const stamp = (value: string) => new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" });
 
@@ -47,8 +64,8 @@ export function ModuleTestProgress({ id, evaluation, textMode }: { id: string; e
     {!!total && <progress className="block h-2.5 w-full accent-primary" max={total} value={done} aria-label="模块用例执行进度" />}
     {activity && <p className="text-sm text-muted-foreground" role="status">{activity}{!stopping && currentCase ? ` · ${currentCase}` : ""}</p>}
     <dl className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-      {countRows.map(([title, value]) => <div key={title} className="rounded-md border bg-card px-3 py-2">
-        <dt className="text-xs text-muted-foreground">{title}</dt><dd className="text-lg font-semibold tabular-nums">{value}</dd>
+      {countRows.map(([title, value, color]) => <div key={title} className={`rounded-md border px-3 py-2 ${color ?? "bg-card"}`}>
+        <dt className="text-xs">{title}</dt><dd className="text-lg font-semibold tabular-nums">{value}</dd>
       </div>)}
     </dl>
     {(startedAt || finishedAt) && <p className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
@@ -92,7 +109,7 @@ export function ModuleTestEvidence({ id, caseId, name }: { id: string; caseId: s
       {evidence.actualTitle && <p>实际播放 {evidence.actualTitle}</p>}
       {(evidence.attempts?.length ?? 0) > 1 && <ol aria-label="用例执行记录" className="space-y-1 text-muted-foreground">
         {evidence.attempts?.map(({ number, status, reason, dispatched }) => <li key={number}>
-          第 {number} 次尝试 · {dispatched === false ? "未下发点击" : caseLabel[status]}{reason ? ` · ${reason}` : ""}
+          第 {number} 次尝试 · {dispatched === false ? "未下发点击" : <ModuleCaseBadge status={status} active={false} />}{reason ? ` · ${reason}` : ""}
         </li>)}
       </ol>}
       {back?.status === "returned" && <p>已确认返回模块页签</p>}

@@ -39,6 +39,7 @@ print(json.dumps({"elements": [
   const { POST: agentPost } = await import("../src/app/api/agent/route.ts");
   const { jobDir, listJobSummaryPage, listJobs, readActiveRunJob, readJob } = await import("../src/lib/jobs.ts");
   const { frameElements, moduleDataset } = await import("../src/lib/module-testing.ts");
+  const { moduleElementPage } = await import("../src/lib/module-evaluation.ts");
   const { getDataset, listDatasets } = await import("../src/lib/datasets.ts");
   const visible = (name, bounds, format = "text", section = "") => ({ name, bounds, format, section, expected: "显示页面", risk: false });
   const node = (label, box, resource = "") => ({ labels: [label], box, clickable: true, resource });
@@ -71,6 +72,15 @@ print(json.dumps({"elements": [
   assert.equal(titleElements[2].utterance, "点击" + shared + "春日篇");
   assert.equal(titleElements[3].utterance, "点击" + shared + "秋日篇");
   assert.ok(titleElements[4].utterance.length <= 18 && !titleElements[4].utterance.includes("随便编"));
+  const pagedElements = Array.from({ length: 65 }, (_, index) => ({ caseId: `C${index}` }));
+  const pagedRows = new Map(pagedElements.map(({ caseId }, index) => [
+    caseId, { status: index < 24 ? "passed" : "failed" },
+  ]));
+  const failedPage = moduleElementPage(pagedElements, pagedRows, "failed", 2);
+  assert.equal(failedPage.filteredElementCount, 41);
+  assert.equal(failedPage.totalPages, 3);
+  assert.deepEqual(failedPage.elements, pagedElements.slice(44, 64));
+  assert.equal(moduleElementPage(pagedElements, pagedRows, "error", 3).page, 1);
   const url = "http://localhost/api/module-tests";
   const admin = { authorization: `Basic ${Buffer.from("admin:123456").toString("base64")}` };
   const agentId = "test-s50";
@@ -140,6 +150,8 @@ print(json.dumps({"elements": [
   const claim = { id: claimed.id, claimId: claimed.claimId };
   const rerun = (caseId) => PATCH(new Request(url, { method: "PATCH", headers: admin,
     body: JSON.stringify({ id, action: "rerun-case", caseId, page: 1 }) }));
+  const batch = (scope, result = "all") => PATCH(new Request(url, { method: "PATCH", headers: admin,
+    body: JSON.stringify({ id, action: "rerun-batch", scope, page: 1, result }) }));
   const targetCase = { case_id: "MOD-001", name: "点击测试节目", index: 1 };
   const failedCase = { case_id: "MOD-002", name: "点击第二个节目", index: 2 };
   const progress = { current_name: targetCase.name, current_case_id: targetCase.case_id, current_index: 1, total: 2,
@@ -151,6 +163,7 @@ print(json.dumps({"elements": [
   assert.equal(running.evaluation.phase, "正在播放语料");
   assert.equal(running.evaluation.rows[0].status, "running");
   assert.equal((await rerun(failedCase.case_id)).status, 409);
+  assert.equal((await batch("non_success")).status, 409);
 
   const caseKey = createHash("sha256").update(targetCase.case_id).digest("hex").slice(0, 24);
   const caseDir = path.join(jobDir(claimed.id), "attempts", String(claimed.attempt), "cases", caseKey);
@@ -180,6 +193,17 @@ print(json.dumps({"elements": [
   assert.equal(finished.evaluation.counts.error, 1);
   assert.equal(finished.evaluation.rows[0].evidence, true);
   assert.equal(finished.evaluation.rows[1].error, screenshotError);
+  const onlyErrors = await detail(id, "&result=error&page=2");
+  assert.equal(onlyErrors.page, 1);
+  assert.equal(onlyErrors.elementCount, 3);
+  assert.equal(onlyErrors.filteredElementCount, 1);
+  assert.deepEqual(onlyErrors.elements.map(({ caseId }) => caseId), [failedCase.case_id]);
+  assert.deepEqual(onlyErrors.evaluation.rows.map(({ status }) => status), ["error"]);
+  assert.deepEqual(onlyErrors.evaluation.counts, finished.evaluation.counts);
+  assert.deepEqual((await detail(id, "&result=failed")).elements, []);
+  assert.equal((await GET(new Request(`${url}?id=${id}&result=bad`, { headers: admin }))).status, 400);
+  assert.equal((await batch("failed")).status, 400);
+  assert.equal((await batch("all")).status, 400);
   const evidence = await detail(id, `&case=${targetCase.case_id}`);
   assert.equal(evidence.reason, "片名一致");
   assert.equal(evidence.actualTitle, "测试节目");
@@ -211,5 +235,24 @@ print(json.dumps({"elements": [
   assert.equal(keptEvidence.reason, "片名一致");
   assert.match(keptEvidence.video.url, /file=capture\.mp4&attempt=2$/);
   assert.equal((await (await GET(new Request(url, { headers: admin }))).json()).items[0].evaluationStatus, "passed");
+  assert.equal((await batch("non_success")).status, 400);
+  const bulkResponse = await batch("passed", "passed");
+  assert.equal(bulkResponse.status, 202);
+  const bulk = await bulkResponse.json();
+  assert.equal(bulk.jobId, scan.jobId);
+  assert.equal(bulk.evaluation.attempt, 3);
+  assert.equal(bulk.evaluation.counts.pending, 2);
+  assert.equal(bulk.filteredElementCount, 0);
+  const { job: bulkJob } = await (await rpc("claim", { deviceOk: true, moduleScanSupported: true, moduleRealtimeSupported: true })).json();
+  assert.deepEqual(bulkJob.caseIds, [targetCase.case_id, failedCase.case_id]);
+  assert.equal((await rpc("finish", { id: bulkJob.id, claimId: bulkJob.claimId, exitCode: 1,
+    results: [{ ...targetCase, passed: false }, { ...failedCase, passed: true }],
+    progress: { ...progress, phase: "finished", cases: [
+      { ...targetCase, status: "failed", device_status: "done", judge_status: "failed" },
+      { ...failedCase, status: "passed", device_status: "done", judge_status: "passed" },
+    ] } })).status, 200);
+  const bulkFinished = await detail(id, "&result=failed");
+  assert.deepEqual(bulkFinished.evaluation.rows.map(({ id }) => id), [targetCase.case_id]);
+  assert.equal(bulkFinished.evaluation.counts.passed, 1);
   assert.equal((await PATCH(new Request(url, { method: "PATCH", headers: admin, body: JSON.stringify({ id: scan.jobId, action: "stop" }) }))).status, 404);
 });

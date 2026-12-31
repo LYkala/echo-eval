@@ -1687,8 +1687,9 @@ function rerunTargetAgent(job: JobMeta): string {
  */
 export function rerunJobOverwrite(
   jobId: string,
-  { mode, caseId }: { mode: JobRerunMode; caseId?: string }
+  selection: { mode: JobRerunMode; caseId?: string } | { mode: "cases"; caseIds: string[] },
 ): JobMeta {
+  const { mode } = selection;
   if (!cloudMode()) {
     if (hasActiveAgentTask()) throw new Error("任务式评测正在使用 S50，请先停止后再重跑");
     if (hasActiveRunJob()) throw new Error("已有测试任务在运行，请先停止");
@@ -1721,8 +1722,11 @@ export function rerunJobOverwrite(
   const originalCaseId = job.caseId;
   const datasetPath = resolveJobDataset(job);
   let caseIds: string[] = [];
-  if (mode === "case") {
-    const cid = (caseId || "").trim();
+  if (mode === "cases") {
+    caseIds = [...new Set(selection.caseIds)];
+    if (!caseIds.length) throw new Error("没有可重跑的用例");
+  } else if (mode === "case") {
+    const cid = (selection.caseId || "").trim();
     if (!cid) throw new Error("缺少 caseId");
     // Any case id is allowed (pass / fail / error / never finished).
     caseIds = [cid];

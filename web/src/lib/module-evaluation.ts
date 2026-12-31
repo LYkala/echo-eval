@@ -1,6 +1,7 @@
 import { getJobCaseStatus, getManualCaseVerdict, type JobCaseStatus } from "./job-case-status";
 import { getCaseDetail, readJob, type JobMeta } from "./jobs";
-import { type ModuleScan } from "./module-scan-store";
+import { moduleStatusMatches, type ModuleResultFilter } from "./module-result-filter";
+import type { ModuleElement, ModuleScan } from "./module-scan-store";
 
 export const MODULE_PAGE_SIZE = 20;
 
@@ -10,29 +11,51 @@ export function readModuleJob(scan: Pick<ModuleScan, "id" | "jobId" | "datasetId
   return job?.moduleRealtime && job.datasetId === (scan.datasetId ?? scan.id) ? job : null;
 }
 
-export function moduleEvaluation(scan: ModuleScan, job: JobMeta, page: number) {
+export function moduleCaseRows(scan: ModuleScan, job: JobMeta) {
   const results = new Map(job.results.map((row) => [row.case_id, row]));
   const progress = new Map(job.progress?.cases.map((row) => [row.case_id, row]));
-  const counts: Record<JobCaseStatus, number> = { passed: 0, failed: 0, error: 0, skipped: 0, cancelled: 0, pending: 0, running: 0 };
-  const rows = [];
-  const elements = scan.elements ?? [];
-  const offset = (page - 1) * MODULE_PAGE_SIZE;
-  for (const [index, element] of elements.entries()) {
-    const id = element.caseId;
-    if (!id) continue;
+  type CaseRow = { id: string; status: JobCaseStatus; phase?: string; error?: string; evidence: boolean };
+  const rows = new Map<string, CaseRow>();
+  for (const { caseId: id, risk } of scan.elements ?? []) {
+    if (!id || risk) continue;
     const result = results.get(id);
     const current = progress.get(id);
     const status = getJobCaseStatus(result, current, job.status, getManualCaseVerdict(job, id));
-    counts[status]++;
-    if (index >= offset && index < offset + MODULE_PAGE_SIZE) rows.push({
+    rows.set(id, {
       id, status, phase: current?.device_label ?? current?.phase_label,
       error: current?.error || result?.error || result?.judge_skip_reason,
       evidence: Boolean(current?.run_dir || result?.run_dir),
     });
   }
+  return rows;
+}
+
+export function moduleElementPage(
+  elements: ModuleElement[], rows: ReturnType<typeof moduleCaseRows>, filter: ModuleResultFilter, requestedPage: number,
+) {
+  const matching = filter === "all" ? elements : elements.filter(({ caseId }) => {
+    const row = caseId && rows.get(caseId);
+    return row && moduleStatusMatches(row.status, filter);
+  });
+  const totalPages = Math.max(1, Math.ceil(matching.length / MODULE_PAGE_SIZE));
+  const page = Number.isSafeInteger(requestedPage) ? Math.min(Math.max(requestedPage, 1), totalPages) : 1;
+  const offset = (page - 1) * MODULE_PAGE_SIZE;
+  const visible = matching.slice(offset, offset + MODULE_PAGE_SIZE);
+  return { page, totalPages, filteredElementCount: matching.length, elements: visible };
+}
+
+export function moduleEvaluation(
+  scan: ModuleScan, job: JobMeta, caseRows: ReturnType<typeof moduleCaseRows>, elements: ModuleElement[],
+) {
+  const counts: Record<JobCaseStatus, number> = { passed: 0, failed: 0, error: 0, skipped: 0, cancelled: 0, pending: 0, running: 0 };
+  for (const { status } of caseRows.values()) counts[status]++;
+  const rows = elements.flatMap(({ caseId }) => {
+    const row = caseId && caseRows.get(caseId);
+    return row ? [row] : [];
+  });
   const total = scan.executable ?? Object.values(counts).reduce((sum, value) => sum + value, 0);
   const done = counts.passed + counts.failed + counts.error + counts.skipped + counts.cancelled;
-  const active = job.status === "queued" || job.status === "running";
+  const active = job.status === "scheduled" || job.status === "queued" || job.status === "running";
   return {
     status: job.status, active, stopping: job.remote?.command === "stop", recoveryState: job.recoveryState,
     startedAt: job.startedAt, finishedAt: job.finishedAt, attempt: job.remote?.attempt, total, done, counts, rows,

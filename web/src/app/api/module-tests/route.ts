@@ -9,7 +9,8 @@ import { cloudMode } from "@/lib/cloud-mode";
 import { readJobPathLatency } from "@/lib/job-path-latency";
 import { agentHasActiveJob, cancelJob, DeviceBusyError, rerunJobOverwrite, type JobMeta } from "@/lib/jobs";
 import { liveBusy } from "@/lib/live-session";
-import { MODULE_PAGE_SIZE, moduleCaseEvidence, moduleEvaluation, readModuleJob } from "@/lib/module-evaluation";
+import { moduleCaseEvidence, moduleCaseRows, moduleElementPage, moduleEvaluation, readModuleJob } from "@/lib/module-evaluation";
+import { isModuleBatchScope, isModuleResultFilter, moduleStatusMatches, type ModuleResultFilter } from "@/lib/module-result-filter";
 import { activeModuleScan, listModuleScans, moduleImage, modulePackageValid, MODULE_MAX_FRAMES,
   publicModuleScan, queueModuleScan, readModuleScan, type ModuleScan } from "@/lib/module-scan-store";
 
@@ -23,13 +24,12 @@ function authorize(req: Request) {
   return cloudMode() ? rejectCloudAdmin(req, new URL(req.url).origin) : json({ error: "模块测试需要云端控制台和现场 Agent" }, 404);
 }
 
-function scanDetail(scan: ModuleScan, job: JobMeta | null, requestedPage: number) {
+function scanDetail(scan: ModuleScan, job: JobMeta | null, requestedPage: number, resultFilter: ModuleResultFilter) {
   const summary = publicModuleScan(scan);
-  const totalPages = Math.max(1, Math.ceil(summary.elementCount / MODULE_PAGE_SIZE));
-  const page = Number.isSafeInteger(requestedPage) ? Math.min(Math.max(requestedPage, 1), totalPages) : 1;
-  const offset = (page - 1) * MODULE_PAGE_SIZE;
-  return { ...summary, page, totalPages, elements: scan.elements?.slice(offset, offset + MODULE_PAGE_SIZE),
-    evaluation: job ? moduleEvaluation(scan, job, page) : null,
+  const caseRows = job ? moduleCaseRows(scan, job) : new Map();
+  const page = moduleElementPage(scan.elements ?? [], caseRows, resultFilter, requestedPage);
+  return { ...summary, ...page, resultFilter,
+    evaluation: job ? moduleEvaluation(scan, job, caseRows, page.elements) : null,
     executionError: scan.status === "started" && !job ? "评测记录不可用，请重新发起模块测试。" : undefined };
 }
 
@@ -53,7 +53,9 @@ export async function GET(req: Request) {
       return evidence ? json(evidence) : json({ error: "该用例的评测证据尚未上传" }, 404);
     }
     if (query.get("metrics") === "1") return json(job ? await readJobPathLatency(job) : null);
-    return json(scanDetail(scan, job, Number(query.get("page"))));
+    const resultFilter = query.get("result") ?? "all";
+    if (!isModuleResultFilter(resultFilter)) return json({ error: "无效的评测结果筛选" }, 400);
+    return json(scanDetail(scan, job, Number(query.get("page")), resultFilter));
   }
   if (!/^\d{1,2}$/.test(image) || Number(image) >= scan.frameCount) return json({ error: "未找到截图" }, 404);
   try {
@@ -69,7 +71,7 @@ export async function PATCH(req: Request) {
   const rejected = await authorize(req);
   if (rejected) return rejected;
   const body = await req.json().catch(() => null);
-  if (typeof body?.id !== "string" || (body.action !== "stop" && body.action !== "rerun-case")) {
+  if (typeof body?.id !== "string" || !["stop", "rerun-case", "rerun-batch"].includes(body.action)) {
     return json({ error: "无效的模块测试操作" }, 400);
   }
   const scan = readModuleScan(body.id);
@@ -79,14 +81,24 @@ export async function PATCH(req: Request) {
     cancelJob(job.id);
     return json({ ok: true });
   }
-  const { caseId } = body;
-  if (typeof caseId !== "string" || !scan.elements?.some((element) => element.caseId === caseId && !element.risk)) {
+  const { action, caseId, scope } = body;
+  const resultFilter = body.result ?? "all";
+  if (!isModuleResultFilter(resultFilter)) return json({ error: "无效的评测结果筛选" }, 400);
+  if (action === "rerun-case" && (typeof caseId !== "string" || !scan.elements?.some((element) => element.caseId === caseId && !element.risk))) {
     return json({ error: "未找到可执行的模块用例" }, 404);
   }
   if (["scheduled", "queued", "running"].includes(job.status)) return json({ error: "请在当前模块任务结束后重跑用例" }, 409);
   try {
-    const queued = rerunJobOverwrite(job.id, { mode: "case", caseId });
-    return json(scanDetail(scan, queued, body.page), 202);
+    let selection: Parameters<typeof rerunJobOverwrite>[1] = { mode: "case", caseId };
+    if (action === "rerun-batch") {
+      if (!isModuleBatchScope(scope)) return json({ error: "无效的批量重跑范围" }, 400);
+      const caseIds = Array.from(moduleCaseRows(scan, job).values())
+        .filter(({ status }) => moduleStatusMatches(status, scope)).map(({ id }) => id);
+      if (!caseIds.length) return json({ error: "所选范围没有可重跑的用例" }, 400);
+      selection = { mode: "cases", caseIds };
+    }
+    const queued = rerunJobOverwrite(job.id, selection);
+    return json(scanDetail(scan, queued, body.page, resultFilter), 202);
   } catch (error) {
     return json({ error: error instanceof Error ? error.message : "无法重跑模块用例" }, error instanceof DeviceBusyError ? 409 : 400);
   }
