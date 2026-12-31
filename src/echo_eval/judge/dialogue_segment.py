@@ -5,6 +5,8 @@ import hashlib
 import wave
 from pathlib import Path
 
+from echo_eval.judge.dialogue_continuation import first_window
+
 from echo_eval.judge.dialogue_evidence import _local_clip
 from echo_eval.judge.dialogue_independent import window
 from echo_eval.judge.dialogue_recording import disrupted, reliable_alignment
@@ -25,7 +27,7 @@ class _Rejected(ValueError):
     """Only these messages are safe for display in the report."""
 
 
-def _local_window(meta, events):
+def _local_window(meta, events, *, allow_first=False):
     """Logs can veto an ambiguous clip, but a transcript and a drain are optional."""
     owner = meta.get("attribution") or {}
     if (disrupted(meta) or not _local_reply_allowed(meta)
@@ -47,6 +49,8 @@ def _local_window(meta, events):
     owned = owner.get("outputs") or []
     if not outputs:
         return not (owned or meta.get("tts_first_output") or meta.get("independent_reply"))
+    if allow_first and len(stops) == 2 and len(outputs) > 1 and len(owned) == 1:
+        return first_window(meta, rows, outputs, window(meta, events))
     if (not meta.get("tts_first_output") or meta.get("match_status") != "matched"
             or not meta.get("turn") or not owned or len(owned) != len(outputs)):
         return False
@@ -88,7 +92,7 @@ def _phrase_end(path, timing):
     verified = _first_reply_onset(path, mic, tail, search_start=start, gate=gate, candidates=candidates)
     if verified != onset:
         # A gradual attack may jitter across the three spectral thresholds.
-        # Require the same candidates already corroborated by a local output.
+        # Require the same candidates corroborated by an output or a continuous soft attack.
         gap = mic[start // HOP_MS:begin]
         if (timing.get("onset_candidates_ms") != candidates or len(candidates) != 3
                 or None in candidates or min(candidates) != onset or max(candidates) - onset > 100
@@ -113,7 +117,8 @@ def _phrase_end(path, timing):
     if not _clean_phrase({**timing, "acoustic_end_ms": end}, mic, gate):
         return None
     active = [i for i in range(begin, last + 1) if mic[i] >= gate]
-    if len(active) < 40 or active[0] - begin > 3 or last - active[-1] > 10:
+    head_frames = max(3, timing.get("_soft_attack_frames", 0))
+    if len(active) < 40 or active[0] - begin > head_frames or last - active[-1] > 10:
         return None
     return end
 
@@ -121,7 +126,8 @@ def _phrase_end(path, timing):
 def segment_clip(directory, meta, timing, events):
     """Return unfiltered WAV bytes and bounds. Never promote segment evidence to a turn."""
     try:
-        if not _local_window(meta, events):
+        limits = _local_window(meta, events, allow_first=True)
+        if not limits:
             raise _Rejected("录音含打断或本轮输出归属不明")
         if timing.get("recording_status") in ("unavailable", "no_speech"):
             raise _Rejected("本轮缺少可用语音录音")
@@ -132,6 +138,16 @@ def segment_clip(directory, meta, timing, events):
         if timing.get("acoustic_onset_ms") is None and timing.get("first_audio_ms") is not None:
             timing = {}
             independent_audio(directory, meta, events, timing)
+        basis = "推定·问句后首段语音与连续静音切分"
+        if (not events and timing.get("acoustic_onset_ms") is None and timing.get("first_audio_ms") is None
+                and not meta.get("context_reset_at") and not meta.get("tts_first_output")
+                and not meta.get("audio_in_window") and not meta.get("independent_reply")
+                and not (meta.get("attribution") or {}).get("outputs")):
+            from echo_eval.judge.dialogue_phrase import soft_attack_candidate
+            candidate = soft_attack_candidate(media / "microphone.wav", timing)
+            if candidate:
+                timing = candidate
+                basis = "推定·纯录音首段软起音与连续静音切分"
         if (timing.get("acoustic_onset_ms") is None or timing.get("question_tail_ms") is None
                 or not reliable_alignment(timing)):
             raise _Rejected("问句或录音首音缺少可靠定位")
@@ -144,7 +160,18 @@ def segment_clip(directory, meta, timing, events):
         end = _phrase_end(media / "microphone.wav", timing)
         if end is None:
             raise _Rejected("首段语音时长异常、边界不清或尾部静音不足")
-        return _local_clip(directory, timing["acoustic_onset_ms"], end, "推定·问句后首段语音与连续静音切分")
+        if isinstance(limits, tuple):
+            earliest, latest, deadline = limits
+            if not earliest <= timing["acoustic_onset_ms"] <= latest or end > deadline:
+                raise _Rejected("首段语音与首播时间不符或接近后续未标记的输出")
+            wav, info = _local_clip(directory, timing["acoustic_onset_ms"], end,
+                                    "推定·多次首播，仅取后续未标记输出前的独立首段")
+            info.update(first_phrase=True, safe_end_ms=deadline)
+            return wav, info
+        wav, info = _local_clip(directory, timing["acoustic_onset_ms"], end, basis)
+        if "_soft_attack_frames" in timing:
+            info["soft_attack"] = True
+        return wav, info
     except _Rejected:
         raise
     except (OSError, EOFError, wave.Error, TypeError, KeyError, IndexError, AttributeError, ArithmeticError, ValueError):

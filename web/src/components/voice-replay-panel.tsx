@@ -6,6 +6,7 @@ import type { Replay, ReplayMode } from "@/lib/voice-replay";
 import { Button } from "@/components/ui/button";
 import { VoicePlatformHealth } from "./voice-platform-health";
 import { VoiceSegmentMos } from "./voice-segment-mos";
+import { VoiceSupplementary } from "./voice-supplementary";
 
 const modes = {offline:"离线复算", missing:"补算缺失指标", full:"重新评分"} as const;
 const descriptions = {
@@ -32,6 +33,7 @@ function Report({run, url}: {run: Replay; url: string}) {
       {run.status === "completed" && <>
         <VoicePlatformHealth health={run.health} />
         <VoiceSegmentMos segment={run.segment} retries={run.retries} />
+        <VoiceSupplementary supplementary={run.supplementary} />
       </>}
       {run.status === "completed" && (
         <div className="flex flex-wrap gap-4 text-primary">

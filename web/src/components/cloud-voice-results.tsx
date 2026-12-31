@@ -14,6 +14,7 @@ import { VoiceScoringProgress } from "./voice-scoring-progress";
 import { VoiceReplayPanel } from "./voice-replay-panel";
 import { VoicePlatformHealth } from "./voice-platform-health";
 import { VoiceSegmentMos } from "./voice-segment-mos";
+import { VoiceSupplementary } from "./voice-supplementary";
 import { cloudMode } from "@/lib/cloud-mode";
 import { hasReplayEvidence, listReplays } from "@/lib/voice-replay";
 import {
@@ -215,7 +216,7 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
         );
         const metrics = overview ? [] : readDisplayMetrics(dir);
         const counts = readAttemptCoverage(dir);
-        const { coverage, independent, segment, health } = counts;
+        const { coverage, independent, segment, health, supplementary } = counts;
         const scoring = readVoiceScoring(dir, job.voiceScoringByAttempt?.[attempt]);
         const voiceprint = readVoiceprintDiagnostic(dir);
         return (
@@ -244,13 +245,14 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
                   <p className="text-xs text-muted-foreground">本批原始口径 · 未取得完整的任务级问答统计</p>
                   <MetricGrid values={metrics} />
                 </>
-              ) : !independent && !segment && (!health || voiceprint?.noPlayback) && (
+              ) : !independent && !segment && !supplementary && (!health || voiceprint?.noPlayback) && (
                 <p className="text-sm text-muted-foreground">
                   {voiceprint?.noPlayback ? "本次未播放问句，无评分结果" : "等待主对话评分结果"}
                 </p>
               ))}
             <VoicePlatformHealth health={health} />
             <IndependentMetrics {...counts} />
+            <VoiceSupplementary supplementary={supplementary} />
             {coverage.length > 0 && (
               <details className="text-sm">
                 <summary className="cursor-pointer">评分覆盖率与推定数量</summary>

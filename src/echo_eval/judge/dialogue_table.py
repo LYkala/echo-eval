@@ -7,6 +7,7 @@ from tempfile import NamedTemporaryFile
 
 from echo_eval.file_access import retry_windows_file_access
 from echo_eval.judge import dialogue_asr_tail, dialogue_health, dialogue_qa, dialogue_mos_result as speech_mos
+from echo_eval.judge import dialogue_supplementary as supplement
 from echo_eval.judge.dialogue_evidence import units
 from echo_eval.judge.dialogue_independent import CONTEXT_SCOPE, RECORDING_LABELS, STANDALONE_SCOPE
 from echo_eval.judge.dialogue_wer import edit_distance
@@ -219,6 +220,7 @@ def write_table(out, records, summary):
     independent = summary.get("independent")
     segments = summary.get("segment_mos")
     health = summary.get("platform_health")
+    extra_stats = summary.get("supplementary")
     extra_headers = ("文本可评", "文本评估范围", "文本跳过原因", "录音观察结果", "录音观察时长(ms)",
                      "录音判定依据", "独立切片就绪") if independent else ()
     with open_report(out / "turns.csv", encoding="utf-8-sig", newline="") as tmp:
@@ -229,7 +231,8 @@ def write_table(out, records, summary):
                          *(dialogue_qa.VERDICT_COLUMNS if verdicts else ()),
                          *(dialogue_asr_tail.COLUMNS if asr_tail else ()), *barge_details.values(),
                          *(f"波形候选 {name}(ms)" for name in wave_fields.values()), *noise_fields.values(), *extra_headers,
-                         *(SEGMENT_COLUMNS if segments else ()), *(HEALTH_COLUMNS if health else ())])
+                         *(SEGMENT_COLUMNS if segments else ()), *(HEALTH_COLUMNS if health else ()),
+                         *(supplement.COLUMNS if extra_stats else ())])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
             evidence = record.get("text_evidence") or {}
@@ -258,7 +261,8 @@ def write_table(out, records, summary):
                              *(record.get("barge", {}).get(key) for key in barge_details),
                              *((record["timing"].get("waveform_review") or {}).get(key) for key in wave_fields),
                              *(record.get("noise_mix", {}).get(k) for k in noise_fields), *extra,
-                             *(extra_segment if segments else ()), *(health_cells(record) if health else ())])
+                             *(extra_segment if segments else ()), *(health_cells(record) if health else ()),
+                             *(supplement.cells(record) if extra_stats else ())])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -388,9 +392,22 @@ def write_table(out, records, summary):
             labels, notes = health_cells(record)[-2:]
             if labels:
                 row[9] = " · ".join(filter(None, (row[9], labels, notes)))
+    if extra_stats:
+        x = extra_stats
+        sdk += (f'<h2>补充录音证据</h2><p>多条首播 {x["multi_output"]} 轮，其中首段可评 {x["first_phrase"]} 轮。'
+                f'纯录音软起音可评 {x["soft_attack"]} 轮。以上片段只计入片段 MOS，不能证明整段播完。</p>')
+        if x["transcribed"] or x["transcription_errors"]:
+            mean = f'{x["content_mean"]:.2f}' if x["content_mean"] is not None else "—"
+            sdk += (f'<p>本机独立转写 {x["transcribed"]} 轮，转写异常 {x["transcription_errors"]} 轮。'
+                    f'独立内容分 {mean}（{x["content_scored"]} 轮），评分异常 {x["content_errors"]} 轮。'
+                    '单独统计，不计入设备 ASR、原文本均分或问答成功。</p>')
+        for row, record in zip(rows, records):
+            row[9] = " · ".join(filter(None, (row[9], supplement.note(record))))
     mode = summary.get("report_mode")
     if mode:
         label = {"offline": "离线复算，未调用模型", "missing": "补算缺失指标", "full": "重新评分"}[mode]
+        if mode == "offline" and any("transcription" in r for r in records):
+            label = "离线复算，已启用本机转写，未调用评分模型"
         sdk = f"<p><strong>{label}</strong>。本次复算独立保存，未修改原报告。</p>" + sdk
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>S50 主对话逐轮评测</title><style>body{font:15px/1.55 system-ui,'Microsoft YaHei',sans-serif;color:#20313b;margin:2rem 3vw}section{overflow:auto}

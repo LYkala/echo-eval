@@ -81,6 +81,47 @@ test("platform health separates processed turns, overlapping issues and model it
   assert.deepEqual(readAttemptCoverage(dir).health, pending);
 });
 
+test("supplementary clips count toward eligibility, independent content accepts a real zero", async t => {
+  const segment = {played: 8, eligible: 3, scored: 0, mean: null, reset_eligible: 1, errors: 0};
+  const supplementary = {played: 8, multi_output: 4, first_phrase: 2, soft_attack: 1, transcribed: 3,
+    transcription_errors: 1, content_scored: 2, content_mean: 0, content_errors: 1};
+  const summary = {independent, segment_mos: {version: 1, ...segment},
+    supplementary: {version: 1, ...supplementary, text: "private", path: "private"}};
+  const {dir} = await report(t, summary);
+  const result = readAttemptCoverage(dir);
+  assert.deepEqual(result.supplementary, supplementary);
+  assert.deepEqual(result.segment, segment);
+  const file = path.join(dir, "batch", "quality", "summary.json");
+  for (const change of [
+    {version: 2}, {played: 9}, {multi_output: 9}, {multi_output: 1}, {first_phrase: -1}, {soft_attack: 2},
+    {transcribed: 9}, {transcription_errors: 6}, {transcription_errors: 0.5}, {content_scored: 4},
+    {content_errors: 2}, {content_errors: undefined}, {content_scored: 0}, {content_mean: -1},
+    {content_mean: 100.1}, {content_mean: "0"}, {content_mean: null},
+  ]) {
+    await writeFile(file, JSON.stringify({...summary, supplementary: {...summary.supplementary, ...change}}));
+    const invalid = readAttemptCoverage(dir);
+    assert.equal(invalid.supplementary, undefined);
+    assert.deepEqual(invalid.independent, result.independent);
+    assert.deepEqual(invalid.segment, segment);
+  }
+  await writeFile(file, JSON.stringify({...summary, segment_mos: undefined}));
+  assert.equal(readAttemptCoverage(dir).supplementary, undefined);
+});
+
+test("no empty supplement, but transcription and multi-output evidence can stand alone", async t => {
+  const empty = {played: 8, multi_output: 0, first_phrase: 0, soft_attack: 0, transcribed: 0,
+    transcription_errors: 0, content_scored: 0, content_mean: null, content_errors: 0};
+  const {dir} = await report(t, {supplementary: {version: 1, ...empty}});
+  assert.equal(readAttemptCoverage(dir).supplementary, undefined);
+  const file = path.join(dir, "batch", "quality", "summary.json");
+  for (const change of [{multi_output: 1}, {transcription_errors: 1}, {transcribed: 1},
+    {transcribed: 2, content_scored: 1, content_mean: 100}]) {
+    const expected = {...empty, ...change};
+    await writeFile(file, JSON.stringify({supplementary: {version: 1, ...expected}}));
+    assert.deepEqual(readAttemptCoverage(dir).supplementary, expected);
+  }
+});
+
 test("segment MOS and retries are independent of TTS and session coverage", async t => {
   const coverage = {mos: {scored: 1, total: 8, inferred: 0}, e2e_mos: {scored: 0, total: 2, inferred: 0}};
   const segment = {played: 8, eligible: 3, scored: 2, mean: 3.75, reset_eligible: 1, errors: 1};

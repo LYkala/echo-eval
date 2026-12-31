@@ -101,6 +101,24 @@ def test_replay_reuses_only_verified_segment_and_no_extra_files(tmp_path, monkey
     assert q.score_batch(tmp_path, out, None, "", "", report_only=True)["segment_mos"]["scored"] == 0
 
 
+@pytest.mark.parametrize("report_only", [True, False])
+def test_same_pcm_reuses_score_but_refreshes_provenance(tmp_path, monkeypatch, report_only):
+    recording(tmp_path)
+    out = tmp_path / "quality"
+    monkeypatch.setattr(q, "chat_vision", lambda *args, **kwargs: VALID)
+    q.score_batch(tmp_path, out, None, "", "")
+    path = out / "1/metrics.json"
+    snapshot = q.read_json(path)
+    previous = snapshot["segment_mos"]
+    previous.update(first_phrase=True, safe_end_ms=3900, soft_attack=True)
+    q.write_atomic(path, snapshot)
+    monkeypatch.setattr(q, "chat_vision", lambda *a, **kw: pytest.fail("unexpected repeat scoring"))
+    summary = q.score_batch(tmp_path, out, None, "", "", report_only=report_only)
+    segment = q.read_json(path)["segment_mos"]
+    assert segment["score"] == previous["score"] and "supplementary" not in summary
+    assert not {"first_phrase", "safe_end_ms", "soft_attack"}.intersection(segment)
+
+
 def test_failed_segment_does_not_recompute_text_or_whole_mos_on_resume(tmp_path, monkeypatch):
     capture(tmp_path, 1, context_reset_at=1)
     recording(tmp_path, 2, response="speech")

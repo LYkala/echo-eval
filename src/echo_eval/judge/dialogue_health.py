@@ -138,7 +138,7 @@ def inspect_turn(directory, meta, record, risk=None):
     issues = health["issues"]
     try:
         health["measured"] = _measured(record)
-        states = [record.get(k, {}).get("status") for k in METRICS]
+        states = [record.get(k, {}).get("status") for k in (*METRICS, "transcription", "transcript_content")]
         if any(state in ERRORS for state in states):
             issues["scoring"] = ["metric_error" if "error" in states else "configuration"]
         defects = _audio_defects(directory, meta)
@@ -173,7 +173,7 @@ def aggregate(records):
     turns = [r["platform_health"] for r in done]
     models = dict(scored=0, failed=0, reused=0)
     for record in records:
-        for key in MODELS:
+        for key in (*MODELS, "transcript_content"):
             # A session lives on the first row, which may be unplayed.
             if key != "e2e_mos" and not processed(record):
                 continue

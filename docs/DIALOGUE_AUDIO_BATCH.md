@@ -1,6 +1,6 @@
 # 无设备日志时，用成对 WAV 离线评测
 
-先用一轮干净问句确认新设备能否测到首音，再加混噪轮。这个入口只读取本机清单和录音，不连接设备、云端或模型。设备端能否自动唤醒、连续提问、注册声纹，仍需在实际设备上验证。
+先用一轮干净问句确认新设备能否测到首音，再加混噪轮。默认只读取本机清单和录音，不连接设备、云端或模型。设备端能否自动唤醒、连续提问、注册声纹，仍需在实际设备上验证。
 
 ## 1. 采集
 
@@ -52,7 +52,9 @@ $python = if (Test-Path .\runtime\python.exe) { ".\runtime\python.exe" } else { 
 & $python -B -m echo_eval.judge.dialogue_audio_batch D:\captures\run1 D:\captures\report1
 ```
 
-打开 `report1\turns.html` 查看逐轮指标，也可读 `turns.csv`。首音是从问句人声结束到录音中首段可分离语音的估算延迟，无法仅凭录音确认说话人和回复内容。建议抽听原录音，特别是现场有人声或背景音时。
+如已按[本机转写说明](DIALOGUE_TRANSCRIPTION.md)配置识别器，可在上述命令后加 `--transcribe`，只转写能独立切出的整段回复。此入口不调用评分模型。
+
+打开 `report1\turns.html` 查看逐轮指标，也可读 `turns.csv`。首音是从问句人声结束到录音中首段可分离语音的估算延迟，无法仅凭录音确认说话人和回复内容。起音渐强的语音可能只能切出局部片段，此时仍保留空白首音。建议抽听原录音，特别是现场有人声或背景音时。
 
 - `summary.json` 中 `recording.measured / recording.played` 表示首音覆盖，`recording.isolated` 表示整段音质候选数，`segment_mos.eligible` 单列可切出的局部片段数。
 - 在报告的“平台健康”部分查看音频完整性、单轮指标覆盖和排查建议。采集异常、声学风险等提示可能重叠，不能直接相加作为失败轮数。

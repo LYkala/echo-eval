@@ -22,6 +22,26 @@ function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+function supplementaryCounts(value: unknown, expectedPlayed: unknown, segment: ReturnType<typeof segmentCounts>) {
+  if (!record(value)) return;
+  const { version, played, multi_output, first_phrase, soft_attack, transcribed, transcription_errors,
+    content_scored, content_mean, content_errors } = value;
+  // The clipper returns either a bounded first phrase or a soft attack, never both.
+  const eligible = segment?.eligible ?? 0;
+  if (version !== 1 || !count(played) || (expectedPlayed !== undefined && played !== expectedPlayed)
+      || (segment && played !== segment.played) || !count(multi_output, played)
+      || !count(first_phrase, multi_output) || !count(soft_attack, eligible - first_phrase)
+      || !count(transcribed, played) || !count(transcription_errors, played - transcribed)
+      || !count(content_scored, transcribed) || !count(content_errors, transcribed - content_scored)) return;
+  if (content_scored === 0 ? content_mean !== null
+      : typeof content_mean !== "number" || !Number.isFinite(content_mean) || content_mean < 0 || content_mean > 100) return;
+  if (!multi_output && !soft_attack && !transcribed && !transcription_errors) return;
+  return {
+    played, multi_output, first_phrase, soft_attack, transcribed, transcription_errors,
+    content_scored, content_mean: typeof content_mean === "number" ? content_mean : null, content_errors,
+  };
+}
+
 function healthCounts(value: unknown, expectedPlayed: unknown, expectedProcessed: unknown) {
   if (!record(value)) return;
   const { version, played, processed, captured, measured, audio_only, models, issues } = value;
@@ -46,9 +66,14 @@ function healthCounts(value: unknown, expectedPlayed: unknown, expectedProcessed
 // The replay API also uses this allowlist. Retries span all metrics, independent of clip availability.
 export function qualityExtras(summary: {
   segment_mos?: unknown; metric_retries?: unknown; platform_health?: unknown; processed_played_rounds?: unknown;
+  supplementary?: unknown;
 }, played?: unknown) {
   const segment = segmentCounts(summary.segment_mos, played);
   const retries = retryCounts(summary.metric_retries);
   const health = healthCounts(summary.platform_health, played, summary.processed_played_rounds);
-  return { ...(segment && { segment }), ...(retries && { retries }), ...(health && { health }) };
+  const supplementary = supplementaryCounts(summary.supplementary, played ?? health?.played, segment);
+  return {
+    ...(segment && { segment }), ...(retries && { retries }), ...(health && { health }),
+    ...(supplementary && { supplementary }),
+  };
 }

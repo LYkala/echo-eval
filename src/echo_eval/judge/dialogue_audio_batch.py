@@ -14,6 +14,7 @@ from echo_eval.cases.voice_archive import MAX_BYTES
 from echo_eval.judge.dialogue_health import AUDIO_IMPORT_MESSAGES
 from echo_eval.judge.dialogue_quality import score_batch, write_atomic
 from echo_eval.judge.dialogue_replay import checked
+from echo_eval.judge import dialogue_transcription
 
 
 FLAGS = ("played", "mixed", "interrupted")
@@ -121,7 +122,9 @@ def _stage(source, batch):
     return issues
 
 
-def score_audio_batch(source: Path, output: Path):
+def score_audio_batch(source: Path, output: Path, *, transcribe=False):
+    if transcribe and dialogue_transcription.configured() is None:
+        raise ValueError("请先设置本机转写程序 ECHO_EVAL_REPLY_RECOGNIZER")
     if any(path.absolute().drive.startswith("\\\\") for path in (source, output)):
         raise ValueError("仅允许本地输入与输出目录")
     source, output = checked(source.absolute()), checked(output.absolute())
@@ -131,7 +134,7 @@ def score_audio_batch(source: Path, output: Path):
         batch = Path(staging)
         issues = _stage(source, batch)
         output.mkdir()
-        summary = score_batch(batch, output, None, "", "", replay_mode="offline")
+        summary = score_batch(batch, output, None, "", "", replay_mode="offline", local_transcription=transcribe)
         summary.update(evidence_source="audio_only", audio_import_issues=issues)
         write_atomic(output / "summary.json", summary)
         return summary
@@ -141,15 +144,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="离线分析逐轮问句与麦克风 WAV，无需设备日志")
     parser.add_argument("source", type=Path, help="含 manifest.json 的目录")
     parser.add_argument("output", type=Path, help="输入目录外的新报告目录，父目录应已存在")
+    parser.add_argument("--transcribe", action="store_true", help="使用显式配置的本机程序独立转写完整回复")
     args = parser.parse_args(argv)
     try:
-        summary = score_audio_batch(args.source, args.output)
+        summary = score_audio_batch(args.source, args.output, transcribe=args.transcribe)
     except (OSError, RuntimeError, ValueError) as exc:
         parser.error(str(exc))
     stats = summary["recording"]
     print(f"已播问句 {stats['played']} 轮，测得首音 {stats['measured']} 轮，整段音质候选 {stats['isolated']} 轮，"
           f"片段音质候选 {summary['segment_mos']['eligible']} 轮，"
-          f"导入缺项 {len(summary['audio_import_issues'])} 轮。未调用模型，未判定交互成败。")
+          f"导入缺项 {len(summary['audio_import_issues'])} 轮。"
+          + ("未调用评分模型，已启用本机转写。" if args.transcribe else "未调用模型，未判定交互成败。"))
 
 
 if __name__ == "__main__":
