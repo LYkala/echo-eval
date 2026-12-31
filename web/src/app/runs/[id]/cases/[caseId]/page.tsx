@@ -78,15 +78,16 @@ export default async function CaseDetailPage({
   const mode = evaluation?.mode;
   const badgeLabel = mode === "adb_system_settings" ? "ADB" : mode === "adb_and_gui" ? "ADB / GUI" : "GUI";
   const moduleTimeline = detail.timeline?.mode === "module_realtime" ? detail.timeline as {
-    frames: { second: number; file: string | null; requested_ms: number }[];
+    frames: { second: number; file: string | null; requested_ms?: number; video_offset_sec?: number }[];
     actual_title?: string;
     navigation?: { utterance: string; file?: string }[];
     return?: { status: string; error?: string; attempts?: { number: number; returned: boolean; file?: string; reason?: string }[] };
   } : null;
   const moduleFrameLabels = moduleTimeline ? Object.fromEntries([
     ["00-before.png", "点击前"], ["99-return.png", "返回指令后"],
-    ...moduleTimeline.frames.flatMap(({ second, file, requested_ms }) => file
-      ? [[file, `点击后第 ${second} 秒（${(requested_ms / 1000).toFixed(2)} 秒发起截图）`]] : []),
+    ...moduleTimeline.frames.flatMap(({ second, file, requested_ms, video_offset_sec }) => file
+      ? [[file, `点击后第 ${second} 秒${video_offset_sec != null ? `（录屏 ${video_offset_sec.toFixed(2)} 秒处）` :
+          requested_ms != null ? `（${(requested_ms / 1000).toFixed(2)} 秒发起截图）` : ""}`]] : []),
     ...(moduleTimeline.navigation ?? []).flatMap(({ utterance, file }) => file
       ? [[file, file === "00-before.png" ? `${utterance}后找到用例` : `${utterance}后`]] : []),
     ...(moduleTimeline.return?.attempts ?? []).flatMap(({ number, file, returned }) => file

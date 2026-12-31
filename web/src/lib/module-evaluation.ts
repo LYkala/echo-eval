@@ -61,7 +61,7 @@ export function moduleCaseEvidence(job: JobMeta, caseId: string) {
   }
   return {
     reason: verdict?.reason || detail.result.error, actualTitle: timeline?.actual_title, back: timeline?.return, attempts: timeline?.attempts,
-    latency: detail.latency, utteranceLogs: detail.utteranceLogs,
+    latency: detail.latency, utteranceLogs: detail.utteranceLogs, video: detail.video,
     frames: detail.frames.map((url, index) => ({ url, label: labels.get(url.split("/").pop() ?? "") ?? `评测截图 ${index + 1}` })),
   };
 }

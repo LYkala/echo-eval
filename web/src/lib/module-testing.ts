@@ -15,8 +15,26 @@ const toolbarResource = /toolbar|appbar|actionbar|topbar|titlebar|statusbar|tabl
 const toolbarLabels = /^(?:返回(?:上一级)?|搜索(?:框|按钮|图标)?|投屏(?:按钮|图标)?|个人中心|设置(?:按钮|图标)?|消息(?:通知|按钮|图标)?|更多(?:按钮|图标)?)$/u;
 const toolbarSections = /^(?:顶部(?:工具栏|功能栏|导航栏|导航|菜单|区域)|全局(?:导航(?:栏)?|页签)|应用工具栏|工具栏|状态栏)$/u;
 const plain = (value: unknown, length: number) => typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f]/g, " ")
-  .replace(/→/g, "向").replace(/\s+/gu, " ").trim().slice(0, length) : "";
+  .replace(/\s+/gu, " ").trim().slice(0, length) : "";
 const key = (value: string) => value.normalize("NFKC").replace(/[\s\p{P}]+/gu, "").toLowerCase() || value;
+const speakable = (title: string) => title.normalize("NFKC").replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
+  .replace(/(\p{Script=Han}) (?=\p{Script=Han})/gu, "$1").trim();
+const spokenLimit = 16;
+
+function videoSpeech(element: ModuleElement, elements: ModuleElement[], fullName: string) {
+  const points = Array.from(fullName);
+  if (points.length <= spokenLimit) return fullName;
+  const fullKey = key(fullName);
+  const titleParts = element.name.split(/[：:·—–|/／（(【]/u);
+  const truncated = points.slice(0, spokenLimit).join("");
+  const prefix = (/\p{Script=Latin}|\p{N}/u.test(points[spokenLimit]) ? truncated.replace(/[\p{Script=Latin}\p{N}]+$/u, "") : truncated).trim();
+  const candidates = [speakable(element.spokenName ?? ""), speakable(titleParts[0]), prefix];
+  return candidates.find((title) => {
+    const aliasKey = key(title);
+    return aliasKey.length >= 2 && Array.from(title).length <= spokenLimit && fullKey.includes(aliasKey) &&
+      !elements.some((other) => other !== element && key(speakable(other.name)).includes(aliasKey));
+  }) ?? fullName;
+}
 
 function includesPoint(box: number[], container: number[]) {
   const x = (box[0] + box[2]) / 2;
@@ -39,7 +57,7 @@ export function frameElements(raw: unknown[], frame: ModuleFrame, toolbarBounds?
   for (const candidate of raw) {
     if (!candidate || typeof candidate !== "object") continue;
     const item = candidate as Partial<ModuleElement>;
-    const name = plain(item.name, 120);
+    const name = plain(item.name, item.format === "video" ? 360 : 120);
     if (!name || !item.format || !formats.has(item.format) || !Array.isArray(item.bounds) || item.bounds.length !== 4 ||
         !item.bounds.every((value) => typeof value === "number" && Number.isFinite(value))) continue;
     const bounds = item.bounds.map((value, index) => Math.max(0, Math.min(Math.round(value), index % 2 ? frame.height : frame.width)));
@@ -50,6 +68,7 @@ export function frameElements(raw: unknown[], frame: ModuleFrame, toolbarBounds?
       ?.labels.find((label) => key(label) === key(name));
     const expected = plain(item.expected, 230);
     elements.push({ name, section, format: item.format, bounds, expected,
+      ...(item.format === "video" ? { spokenName: plain(item.spokenName, 120) } : {}),
       imageText: Array.isArray(item.imageText) ? [...new Set(item.imageText.map((text) => plain(text, 120)).filter(Boolean))].slice(0, 16) : [],
       risk: item.risk !== false || sensitiveAction.test(`${name} ${expected}`) || !expected, frame: frame.index, anchor });
   }
@@ -77,6 +96,7 @@ export function mergeModuleElements(all: ModuleElement[], next: ModuleElement[])
     const current = all[matching];
     const preferred = !current.expected && element.expected ? element : current;
     all[matching] = { ...preferred, section: preferred.section || element.section || current.section,
+      spokenName: preferred.spokenName || element.spokenName || current.spokenName,
       risk: preferred.risk || (Boolean(current.expected && element.expected) && (current.risk || element.risk)),
       imageText: [...new Set([...current.imageText, ...element.imageText])].slice(0, 16) };
   }
@@ -94,8 +114,15 @@ export function moduleDataset(scan: ModuleScan, frames: ModuleFrame[], elements:
   for (const element of elements) {
     if (element.risk) continue;
     const frame = frames[element.frame];
-    const duplicate = elements.some((item) => item !== element && key(item.name) === key(element.name));
-    const utterance = `点击${duplicate && element.section ? `${element.section}里的` : ""}${element.name}`;
+    const fullName = element.format === "video" ? speakable(element.name) : element.name.replace(/→/g, "向");
+    if (!fullName) {
+      element.risk = true;
+      continue;
+    }
+    const duplicate = elements.some((item) => item !== element && key(speakable(item.name)) === key(speakable(element.name)));
+    const title = element.format === "video" ? videoSpeech(element, elements, fullName) : fullName;
+    const section = element.format === "video" ? speakable(element.section) : element.section.replace(/→/g, "向");
+    const utterance = `点击${duplicate && section ? `${section}里的` : ""}${title}`;
     element.caseId = `MOD-${String(++count).padStart(3, "0")}`;
     element.utterance = utterance;
     if (element.format === "video") {

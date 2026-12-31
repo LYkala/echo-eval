@@ -101,6 +101,11 @@ export function ModuleTestEvidence({ id, caseId, name }: { id: string; caseId: s
       {back?.attempts?.some(({ reason }) => reason) && <ul className="space-y-1 text-muted-foreground">
         {back.attempts.map(({ number, reason }) => reason && <li key={number}>第 {number} 次返回 · {reason}</li>)}
       </ul>}
+      {evidence.video && <div className="max-w-3xl space-y-1">
+        <p className="text-xs font-medium text-muted-foreground">设备录屏</p>
+        <video controls preload="none" poster={evidence.frames[0]?.url} src={evidence.video.url}
+          aria-label="模块用例设备录屏" className="max-h-[420px] w-full rounded-md bg-black object-contain" />
+      </div>}
       {!!evidence.frames.length && <div className="flex flex-wrap gap-3">
         {evidence.frames.map(({ url, label }) => <ScreenshotPreview key={url} src={url} label={label} compact />)}
       </div>}

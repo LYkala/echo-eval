@@ -37,7 +37,7 @@ print(json.dumps({"elements": [
   const { GET, PATCH, POST } = await import("../src/app/api/module-tests/route.ts");
   const { POST: agentPost } = await import("../src/app/api/agent/route.ts");
   const { jobDir, listJobSummaryPage, listJobs, readActiveRunJob, readJob } = await import("../src/lib/jobs.ts");
-  const { frameElements } = await import("../src/lib/module-testing.ts");
+  const { frameElements, moduleDataset } = await import("../src/lib/module-testing.ts");
   const { getDataset, listDatasets } = await import("../src/lib/datasets.ts");
   const visible = (name, bounds, format = "text", section = "") => ({ name, bounds, format, section, expected: "显示页面", risk: false });
   const node = (label, box, resource = "") => ({ labels: [label], box, clickable: true, resource });
@@ -51,6 +51,25 @@ print(json.dumps({"elements": [
     node("正文按钮", [30, 140, 150, 170]),
   ] }, [[0, 0, 1000, 58], [0, 0, 1000, 580]]);
   assert.deepEqual(bodyElements.map(({ name }) => name), ["正文第一排", "正文按钮"]);
+  const titleFrame = { index: 0, width: 1000, height: 600, vertical: 0, row: 0, horizontal: 0, nodes: [] };
+  const title = "《星河航线：穿越蓝色情报站的二十七个夜晚》";
+  const shared = "一起去城市之外寻找那些被我们忽略的世界";
+  const titleElements = frameElements([
+    { ...visible(title, [40, 150, 160, 210], "video"), spokenName: "星河航线" },
+    visible("熊出没·重启未来！", [170, 150, 290, 210], "video"),
+    { ...visible(shared + "：春日篇", [300, 150, 420, 210], "video"), spokenName: "一起去城市之外" },
+    visible(shared + "：秋日篇", [430, 150, 550, 210], "video"),
+    { ...visible("下一站去看看全国各地独特风景名胜长纪录片", [560, 150, 680, 210], "video"), spokenName: "随便编一个名字" },
+  ], titleFrame);
+  const shortCases = moduleDataset({ app: "测试 App", tab: "热播", packageName: "com.test.app" }, [titleFrame], titleElements);
+  assert.equal(shortCases.count, 5);
+  assert.equal(titleElements[0].utterance, "点击星河航线");
+  assert.equal(titleElements[0].name, title);
+  assert.ok(shortCases.content.includes('"target"":""' + title));
+  assert.equal(titleElements[1].utterance, "点击熊出没重启未来");
+  assert.equal(titleElements[2].utterance, "点击" + shared + "春日篇");
+  assert.equal(titleElements[3].utterance, "点击" + shared + "秋日篇");
+  assert.ok(titleElements[4].utterance.length <= 18 && !titleElements[4].utterance.includes("随便编"));
   const url = "http://localhost/api/module-tests";
   const admin = { authorization: `Basic ${Buffer.from("admin:123456").toString("base64")}` };
   const agentId = "test-s50";
@@ -132,6 +151,7 @@ print(json.dumps({"elements": [
   await mkdir(path.join(caseDir, "frames"), { recursive: true });
   await Promise.all([
     writeFile(path.join(caseDir, "case.json"), "{}"),
+    writeFile(path.join(caseDir, "capture.mp4"), "recorded screen"),
     writeFile(path.join(caseDir, "evaluation.json"), JSON.stringify({ result_parsed: [{ reason: "片名一致" }] })),
     writeFile(path.join(caseDir, "latency_summary.json"), JSON.stringify({ mode: "secperf", enabled: true })),
     writeFile(path.join(caseDir, "timeline.json"), JSON.stringify({ actual_title: "测试节目", frames: [{ second: 1, file: "after-01.png" }],
@@ -151,6 +171,7 @@ print(json.dumps({"elements": [
   assert.equal(evidence.reason, "片名一致");
   assert.equal(evidence.actualTitle, "测试节目");
   assert.equal(evidence.back.status, "returned");
+  assert.match(evidence.video.url, /file=capture\.mp4$/);
   assert.deepEqual(evidence.attempts.map(({ status }) => status), ["failed", "passed"]);
   assert.equal(evidence.latency.mode, "secperf");
   assert.deepEqual(evidence.frames.map(({ label }) => label), ["下发前", "点击后第 1 秒", "第 1 次返回核验"]);

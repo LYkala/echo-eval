@@ -1,45 +1,85 @@
 import json
 import struct
-from concurrent.futures import Future
+import shutil
+import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from echo_eval.cases.excel_cases import CaseRound, CaseStep, EvalCase
+from echo_eval.capture import module_record
 from echo_eval.runner import module_realtime as module
 from echo_eval.runner import excel_runner
 from echo_eval.stimulus.wake_audio import WakeRecordingUnavailable
 
 
-def test_video_samples_start_on_each_second(monkeypatch, tmp_path):
-    class ImmediateExecutor:
-        def __init__(self, **_options):
-            pass
+def test_recording_samples_ten_seconds_with_a_preroll(tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("需安装 FFmpeg 和 FFprobe")
+    video = tmp_path / "capture.mp4"
+    subprocess.run([
+        ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
+        "-t", "12.3", "-c:v", "mpeg4", "-threads", "1", str(video),
+    ], capture_output=True, check=True, timeout=20)
+    frames, click_end = module_record.extract_post_click_frames(video, tmp_path, post_click_sec=10.3, ffmpeg=ffmpeg)
+    assert click_end == pytest.approx(2.0)
+    assert [frame.name for frame in frames] == [f"after-{i:02}.jpg" for i in range(1, 11)]
+    assert frames[0].read_bytes() != frames[-1].read_bytes()
 
-        def __enter__(self):
-            return self
 
-        def __exit__(self, *_args):
-            pass
+@pytest.mark.parametrize("use_scrcpy", [True, False])
+def test_recorder_waits_for_ready_and_finalizes_before_extracting(monkeypatch, tmp_path, use_scrcpy):
+    video = tmp_path / "capture.mp4"
+    order = []
+    cleaned = []
+    state = SimpleNamespace(exit_code=None)
+    proc = SimpleNamespace(poll=lambda: state.exit_code)
+    config = SimpleNamespace(use_scrcpy=use_scrcpy, scrcpy_extra_args=[], scrcpy_path="", scrcpy_max_size=1280,
+                             scrcpy_video_bit_rate="8M", remote_dir="/sdcard")
+    def start(*_args, **_kwargs):
+        order.append("start")
+        return proc
 
-        def submit(self, call, argument):
-            future = Future()
-            future.set_result(call(argument))
-            return future
+    def ready(*_args):
+        order.append("ready")
 
-    clock = SimpleNamespace(now=100.0)
-    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now,
-        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
-    monkeypatch.setattr(module, "ThreadPoolExecutor", ImmediateExecutor)
+    def stop(*_args, **_kwargs):
+        order.append("stop")
+        state.exit_code = 0
+        return True
 
-    def screencap(path):
-        path.write_bytes(b"frame")
-        clock.now += 0.28
+    def write_video(_remote, output):
+        output.write_bytes(b"screen")
 
-    frames = module.collect_screens(screencap, tmp_path, clock.now, module.VIDEO_SECONDS)
-    assert [frame.requested_ms for frame in frames] == [1000, 2000, 3000, 4000, 5000, 6000]
-    assert [frame.file for frame in frames] == [f"after-{i:02}.png" for i in range(1, 7)]
+    def finish_scrcpy(*_args, **_kwargs):
+        stop()
+        write_video(None, video)
+
+    monkeypatch.setattr(module_record, "start_scrcpy_record", lambda *args, **kwargs: (start(*args, **kwargs), object()))
+    monkeypatch.setattr(module_record, "wait_scrcpy_started", ready)
+    monkeypatch.setattr(module_record, "wait_scrcpy_record", finish_scrcpy)
+    adb = SimpleNamespace(serial="S50", adb_bin="adb", ensure_remote_dir=lambda _: None, screenrecord_start=start,
+                          wait_screenrecord_started=ready, screenrecord_stop=stop, screenrecord_wait=lambda *_args, **_kwargs: None,
+                          pull=write_video, rm_remote=cleaned.append)
+    with module_record.record_module_screen(adb, config, video, "ffmpeg") as recording:
+        assert order == ["start", "ready"]
+        assert recording.stop_requested is None
+        order.append("click")
+    assert order == ["start", "ready", "click", "stop"]
+    assert recording.stop_requested is not None
+    assert video.read_bytes() == b"screen"
+    assert [remote.rsplit(".", 1)[-1] for remote in cleaned] == ([] if use_scrcpy else ["mp4", "pid"])
+
+
+@contextmanager
+def mock_recording(_adb, _cfg, video, _ffmpeg):
+    recording = SimpleNamespace(backend="scrcpy", stop_requested=None)
+    yield recording
+    video.write_bytes(b"video")
+    recording.stop_requested = 110.25
 
 
 def video_case(idx, name, vertical=0):
@@ -48,9 +88,11 @@ def video_case(idx, name, vertical=0):
                     object_name="芒果TV", rounds=[CaseRound(1, idx + 1, category="慢路径")], module_view=location)
 
 
-def test_realtime_video_judges_before_back_and_retries_until_confirmed(monkeypatch, tmp_path):
+@pytest.mark.parametrize("returned", [True, False])
+def test_video_judges_ten_frames_before_one_back(monkeypatch, tmp_path, returned):
     order = []
     runner = object.__new__(module.ModuleRunner)
+    runner.ffmpeg = "ffmpeg"
     runner.cfg = SimpleNamespace(capture=SimpleNamespace(local_root=lambda: tmp_path),
                                  run=SimpleNamespace(use_text_interface=False),
                                  latency=SimpleNamespace(enabled=True, window_sec=8))
@@ -75,7 +117,9 @@ def test_realtime_video_judges_before_back_and_retries_until_confirmed(monkeypat
     monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _: None, monotonic=lambda: 100.0))
     monkeypatch.setattr(module, "update_case", lambda **_fields: None)
     runner.capture = lambda path: path.write_bytes(b"png")
-    def send(utterance, *_args, before_dispatch, **_kwargs):
+    def send(utterance, *_args, after_wake, before_dispatch, **_kwargs):
+        order.append(("wake", "finished"))
+        after_wake()
         before_dispatch()
         order.append(("send", utterance))
 
@@ -86,39 +130,54 @@ def test_realtime_video_judges_before_back_and_retries_until_confirmed(monkeypat
     runner.send_click = send
     monkeypatch.setattr(module, "module_back", back)
 
-    def frames(capture, directory, _started, seconds):
-        assert seconds == (1, 2, 3, 4, 5, 6)
-        samples = [module.Sample(i, i * 1000, i * 1000 + 200, f"after-{i:02}.png") for i in seconds]
+    @contextmanager
+    def record(*args):
+        order.append(("record", "start"))
+        with mock_recording(*args) as recording:
+            yield recording
+        order.append(("record", "stop"))
+
+    def frames(video, directory, *, post_click_sec, ffmpeg):
+        assert video.read_bytes() == b"video"
+        assert post_click_sec == pytest.approx(10.25) and ffmpeg == "ffmpeg"
+        samples = [directory / f"after-{i:02}.jpg" for i in range(1, 11)]
         for frame in samples:
-            capture(directory / frame.file)
+            runner.capture(frame)
         order.append(("frames", len(samples)))
-        return samples
+        return samples, 2.125
 
     def ask(prompt, context, evidence, _scratch):
         if prompt == module.VERIFY_RETURN:
             number = context["attempt"]
-            assert [file.name for file in evidence] == ["00-before.png", f"return-{number:02}.png"]
+            frame = "return-before.png" if number == 0 else f"return-{number:02}.png"
+            assert [file.name for file in evidence] == ["00-before.png", frame]
             order.append(("verify_return", number))
-            return {"returned": number > 1, "reason": "回到节目列表" if number > 1 else "仍在视频播放器"}
+            confirmed = number == 1 and returned
+            return {"returned": confirmed, "reason": "回到节目列表" if confirmed else "仍在视频播放器"}
         assert prompt == module.JUDGE_VIDEO
-        assert [file.name for file in evidence] == ["00-before.png", *(f"after-{i:02}.png" for i in range(1, 7))]
+        assert [file.name for file in evidence] == ["00-before.png", *(f"after-{i:02}.jpg" for i in range(1, 11))]
         assert set(context["device_state"]) == {"before", "after"}
         order.append(("judge", context["case"]["target"]))
         return {"decision": "passed", "reason": "当前播放的是节目一", "actualTitle": "节目一"}
 
-    monkeypatch.setattr(module, "collect_screens", frames)
+    monkeypatch.setattr(module, "record_module_screen", record)
+    monkeypatch.setattr(module, "extract_post_click_frames", frames)
     runner.ask = ask
     screenshot = tmp_path / "current.png"
     runner.capture(screenshot)
     selected = module.Selection(video_case(1, "节目一"), screenshot, "当前可见", [])
-    assert runner.run_case(selected, 1) == ("passed", None)
-    assert order == [("send", "点击节目一"), ("frames", 6), ("judge", "节目一"),
-                     ("adb", "KEYCODE_BACK"), ("verify_return", 1), ("adb", "KEYCODE_BACK"), ("verify_return", 2)]
+    assert runner.run_case(selected, 1) == ("passed", None if returned else "仍在视频播放器")
+    assert order == [("wake", "finished"), ("record", "start"), ("send", "点击节目一"), ("record", "stop"),
+                     ("frames", 10), ("judge", "节目一"), ("verify_return", 0),
+                     ("adb", "KEYCODE_BACK"), ("verify_return", 1)]
     result = json.loads(next(tmp_path.glob("*_MOD-001/evaluation.json")).read_text(encoding="utf-8"))
     assert result["result_parsed"][0]["actual_title"] == "节目一"
     timeline = json.loads(next(tmp_path.glob("*_MOD-001/timeline.json")).read_text(encoding="utf-8"))
-    assert timeline["return"]["status"] == "returned"
-    assert [check["returned"] for check in timeline["return"]["attempts"]] == [False, True]
+    assert [frame["second"] for frame in timeline["frames"]] == list(range(1, 11))
+    assert timeline["frames"][-1]["video_offset_sec"] == 12.125
+    assert next(tmp_path.glob("*_MOD-001/capture.mp4")).is_file()
+    assert timeline["return"]["status"] == ("returned" if returned else "unconfirmed")
+    assert [check["returned"] for check in timeline["return"]["attempts"]] == [returned]
     assert [attempt["status"] for attempt in timeline["attempts"]] == ["passed"]
     latency = json.loads(next(tmp_path.glob("*_MOD-001/latency_summary.json")).read_text(encoding="utf-8"))
     [tail] = latency["asr_tail"]["utterances"]
@@ -178,9 +237,21 @@ def test_unconfirmed_return_exhausts_retries(monkeypatch, tmp_path):
     assert result["error"] == "停留在播放器"
 
 
+def test_return_does_not_send_back_when_device_is_already_on_home(monkeypatch, tmp_path):
+    runner = object.__new__(module.ModuleRunner)
+    runner.adb = object()
+    monkeypatch.setattr(module, "foreground_package", lambda *_args: "com.example.launcher")
+    monkeypatch.setattr(module, "module_back", lambda *_args: pytest.fail("桌面上不能发送返回键"))
+    result = runner.confirm_return({}, "com.mgtv.auto", tmp_path / "before.png", tmp_path, lambda **_args: None, max_attempts=1)
+    assert result["status"] == "unconfirmed"
+    assert result["attempts"] == []
+    assert "已离开目标应用" in result["error"]
+
+
 @pytest.mark.parametrize("last_status", ["passed", "failed"])
 def test_failed_click_retries_twice_with_fresh_target_and_one_final_result(monkeypatch, tmp_path, last_status):
     runner = object.__new__(module.ModuleRunner)
+    runner.ffmpeg = "ffmpeg"
     runner.cfg = SimpleNamespace(capture=SimpleNamespace(local_root=lambda: tmp_path),
                                  run=SimpleNamespace(use_text_interface=False), latency=SimpleNamespace(enabled=False))
     runner.adb = object()
@@ -199,32 +270,33 @@ def test_failed_click_retries_twice_with_fresh_target_and_one_final_result(monke
         image.write_text(f"screen-{len(located)}", encoding="utf-8")
         return module.Selection(case, image, "确认可见", [])
 
-    def send(utterance, _steps, *, case_id, before_dispatch):
+    def send(utterance, _steps, *, case_id, after_wake, before_dispatch):
+        after_wake()
         before_dispatch()
         dispatched.append((case_id, utterance))
 
     def capture(path):
         path.write_text(f"attempt-{len(dispatched)}", encoding="utf-8")
 
-    def frames(capture, directory, _started, seconds):
-        samples = []
-        for second in seconds:
-            name = f"after-{second:02}.png"
-            capture(directory / name)
-            samples.append(module.Sample(second, second * 1000, second * 1000, name))
-        return samples
+    def frames(_video, directory, **_kwargs):
+        samples = [directory / f"after-{second:02}.jpg" for second in range(1, 11)]
+        for sample in samples:
+            capture(sample)
+        return samples, 1.0
 
     def ask(prompt, context, _evidence, _scratch):
         if prompt == module.VERIFY_RETURN:
             assert context["attempt"] in (0, 1)
-            return {"returned": True, "reason": "当前界面是目标列表"}
+            on_list = context["attempt"] == 1 or decisions[-1] != "passed"
+            return {"returned": on_list, "reason": "当前界面是目标列表" if on_list else "仍在视频播放器"}
         assert prompt == module.JUDGE_VIDEO
         decision = last_status if len(dispatched) == 3 else "failed"
         decisions.append(decision)
         return {"decision": decision, "reason": f"判定依据 {len(dispatched)}", "actualTitle": "节目一"}
 
     runner.capture, runner.ask, runner.send_click, runner.select_case = capture, ask, send, locate
-    monkeypatch.setattr(module, "collect_screens", frames)
+    monkeypatch.setattr(module, "record_module_screen", mock_recording)
+    monkeypatch.setattr(module, "extract_post_click_frames", frames)
     assert runner.run_case(locate([case], tmp_path), 1) == (last_status, None)
     assert dispatched == [(case.case_id, "点击节目一")] * 3
     assert located == [case.case_id] * 3
@@ -233,7 +305,7 @@ def test_failed_click_retries_twice_with_fresh_target_and_one_final_result(monke
     folder, = tmp_path.glob("*_MOD-001")
     timeline = json.loads((folder / "timeline.json").read_text(encoding="utf-8"))
     assert [attempt["status"] for attempt in timeline["attempts"]] == decisions
-    assert (folder / "frames" / "after-01.png").read_text(encoding="utf-8") == "attempt-3"
+    assert (folder / "frames" / "after-01.jpg").read_text(encoding="utf-8") == "attempt-3"
 
 
 def test_module_keeps_remaining_cases_pending_if_return_cannot_be_confirmed(monkeypatch, tmp_path):
@@ -279,9 +351,16 @@ def test_click_dispatch_follows_wake_in_both_modes(monkeypatch, tmp_path, text_m
     monkeypatch.setattr(module, "synthesize_with_library", synthesize)
     monkeypatch.setattr(module, "_prepare_wake_attempts", lambda *_args, **_kwargs: [{"wav": "wake.wav"}])
     monkeypatch.setattr(module, "play_audio_file", lambda filename, **_kwargs: order.append(filename))
-    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda seconds: order.append(seconds)))
-    runner.send_click("点击影片", tmp_path, case_id="MOD-001", before_dispatch=lambda: order.append("读取 S50 时间"))
-    assert order == ["wake.wav", 2, "读取 S50 时间", "点击影片" if text_mode else "click.wav"]
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=lambda seconds: order.append(seconds)))
+
+    def start_video():
+        order.append("开始录屏")
+        clock.now += 0.5
+
+    runner.send_click("点击影片", tmp_path, case_id="MOD-001", after_wake=start_video,
+                      before_dispatch=lambda: order.append("读取 S50 时间"))
+    assert order == ["wake.wav", "开始录屏", 1.5, "读取 S50 时间", "点击影片" if text_mode else "click.wav"]
 
 
 def test_click_attempts_can_reuse_synthesized_wake_audio(monkeypatch, tmp_path):
@@ -314,4 +393,5 @@ def test_text_click_is_not_dispatched_when_wake_cannot_be_synthesized(monkeypatc
     monkeypatch.setattr(module, "_prepare_wake_attempts", lambda *_args, **_kwargs: [{"backend": "sapi_fallback_beep"}])
     monkeypatch.setattr(module, "play_audio_file", lambda *_args, **_kwargs: pytest.fail("提示音不能作为唤醒词"))
     with pytest.raises(module.ModuleScanError, match="唤醒词合成失败"):
-        runner.send_click("点击影片", tmp_path, case_id="MOD-001", before_dispatch=lambda: pytest.fail("不能下发点击"))
+        runner.send_click("点击影片", tmp_path, case_id="MOD-001", after_wake=lambda: pytest.fail("不能开始录屏"),
+                          before_dispatch=lambda: pytest.fail("不能下发点击"))

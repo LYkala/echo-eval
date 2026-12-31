@@ -15,7 +15,7 @@ export type ModuleNode = { labels: string[]; box: number[]; clickable: boolean; 
 export type ModuleFrame = { index: number; width: number; height: number; vertical: number; horizontal: number; row: number; nodes: ModuleNode[] };
 export type ModuleElement = {
   name: string; section: string; imageText: string[]; format: "text" | "icon" | "art" | "video";
-  bounds: number[]; expected: string; risk: boolean; frame: number; anchor?: string; utterance?: string; caseId?: string;
+  bounds: number[]; expected: string; risk: boolean; frame: number; anchor?: string; spokenName?: string; utterance?: string; caseId?: string;
 };
 export type ModuleScan = ModuleConfig & {
   id: string; createdAt: string; connectionId: string; expiresAt: number;

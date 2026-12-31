@@ -142,7 +142,7 @@ export function ModuleTestsClient() {
   return <main className="mx-auto w-full max-w-[76rem] space-y-6 p-4 md:p-7">
     <header>
       <h1 className="text-2xl font-semibold">模块测试</h1>
-      <p className="mt-2 text-sm text-muted-foreground">采集指定页签的正文控件，自动生成并执行用例。视频用例会保留点击后 6 秒的画面。</p>
+      <p className="mt-2 text-sm text-muted-foreground">采集指定页签的正文控件，自动生成并执行用例。唤醒后录屏，从点击后的 10 秒录屏中每秒抽一帧评判。</p>
     </header>
     <form onSubmit={start} className={sectionClass}>
       <div className="grid gap-4 md:grid-cols-2">
