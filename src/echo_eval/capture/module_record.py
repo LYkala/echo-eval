@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from echo_eval.capture.frames import FrameExtractError
@@ -124,3 +125,21 @@ def extract_post_click_frames(video: Path, frames: Path, *, post_click_sec: floa
         detail = result.stderr.strip()
         raise FrameExtractError(detail or f"模块录屏只抽取到 {len(images)} 张画面，预期 {POST_CLICK_SECONDS} 张。")
     return images, click_offset
+
+
+def extract_initial_frame(video: Path, image: Path, ffmpeg: str) -> None:
+    result = subprocess.run([
+        ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(video), "-map", "0:v:0",
+        "-frames:v", "1", "-threads", "1", str(image),
+    ], capture_output=True, encoding="utf-8", errors="replace", timeout=12, check=False)
+    if result.returncode or not image.is_file():
+        raise FrameExtractError(result.stderr.strip() or "模块录屏未生成可用画面。")
+
+
+def record_view_frame(adb: AdbClient, cfg: CaptureConfig, image: Path, ffmpeg: str) -> None:
+    """Acquire a navigation frame without asking Android to take a screenshot."""
+    with TemporaryDirectory(prefix="echo-view-") as directory:
+        video = Path(directory) / "view.mp4"
+        with record_module_screen(adb, cfg, video, ffmpeg):
+            time.sleep(0.6)
+        extract_initial_frame(video, image, ffmpeg)

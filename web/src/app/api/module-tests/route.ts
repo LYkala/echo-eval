@@ -7,11 +7,11 @@ import { rejectCloudAdmin } from "@/lib/cloud-admin";
 import { validAgentId } from "@/lib/cloud-agent-config";
 import { cloudMode } from "@/lib/cloud-mode";
 import { readJobPathLatency } from "@/lib/job-path-latency";
-import { agentHasActiveJob, cancelJob } from "@/lib/jobs";
+import { agentHasActiveJob, cancelJob, DeviceBusyError, rerunJobOverwrite, type JobMeta } from "@/lib/jobs";
 import { liveBusy } from "@/lib/live-session";
 import { MODULE_PAGE_SIZE, moduleCaseEvidence, moduleEvaluation, readModuleJob } from "@/lib/module-evaluation";
 import { activeModuleScan, listModuleScans, moduleImage, modulePackageValid, MODULE_MAX_FRAMES,
-  publicModuleScan, queueModuleScan, readModuleScan } from "@/lib/module-scan-store";
+  publicModuleScan, queueModuleScan, readModuleScan, type ModuleScan } from "@/lib/module-scan-store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -21,6 +21,16 @@ const json = (body: unknown, status = 200) => NextResponse.json(body, {
 
 function authorize(req: Request) {
   return cloudMode() ? rejectCloudAdmin(req, new URL(req.url).origin) : json({ error: "模块测试需要云端控制台和现场 Agent" }, 404);
+}
+
+function scanDetail(scan: ModuleScan, job: JobMeta | null, requestedPage: number) {
+  const summary = publicModuleScan(scan);
+  const totalPages = Math.max(1, Math.ceil(summary.elementCount / MODULE_PAGE_SIZE));
+  const page = Number.isSafeInteger(requestedPage) ? Math.min(Math.max(requestedPage, 1), totalPages) : 1;
+  const offset = (page - 1) * MODULE_PAGE_SIZE;
+  return { ...summary, page, totalPages, elements: scan.elements?.slice(offset, offset + MODULE_PAGE_SIZE),
+    evaluation: job ? moduleEvaluation(scan, job, page) : null,
+    executionError: scan.status === "started" && !job ? "评测记录不可用，请重新发起模块测试。" : undefined };
 }
 
 export async function GET(req: Request) {
@@ -43,14 +53,7 @@ export async function GET(req: Request) {
       return evidence ? json(evidence) : json({ error: "该用例的评测证据尚未上传" }, 404);
     }
     if (query.get("metrics") === "1") return json(job ? await readJobPathLatency(job) : null);
-    const summary = publicModuleScan(scan);
-    const totalPages = Math.max(1, Math.ceil(summary.elementCount / MODULE_PAGE_SIZE));
-    const requestedPage = Number(query.get("page"));
-    const page = Number.isSafeInteger(requestedPage) ? Math.min(Math.max(requestedPage, 1), totalPages) : 1;
-    const offset = (page - 1) * MODULE_PAGE_SIZE;
-    return json({ ...summary, page, totalPages, elements: scan.elements?.slice(offset, offset + MODULE_PAGE_SIZE),
-      evaluation: job ? moduleEvaluation(scan, job, page) : null,
-      executionError: scan.status === "started" && !job ? "评测记录不可用，请重新发起模块测试。" : undefined });
+    return json(scanDetail(scan, job, Number(query.get("page"))));
   }
   if (!/^\d{1,2}$/.test(image) || Number(image) >= scan.frameCount) return json({ error: "未找到截图" }, 404);
   try {
@@ -66,12 +69,27 @@ export async function PATCH(req: Request) {
   const rejected = await authorize(req);
   if (rejected) return rejected;
   const body = await req.json().catch(() => null);
-  if (body?.action !== "stop" || typeof body.id !== "string") return json({ error: "无效的模块测试操作" }, 400);
+  if (typeof body?.id !== "string" || (body.action !== "stop" && body.action !== "rerun-case")) {
+    return json({ error: "无效的模块测试操作" }, 400);
+  }
   const scan = readModuleScan(body.id);
   const job = scan && readModuleJob(scan);
-  if (!job) return json({ error: "模块评测任务不存在" }, 404);
-  cancelJob(job.id);
-  return json({ ok: true });
+  if (!scan || !job) return json({ error: "模块评测任务不存在" }, 404);
+  if (body.action === "stop") {
+    cancelJob(job.id);
+    return json({ ok: true });
+  }
+  const { caseId } = body;
+  if (typeof caseId !== "string" || !scan.elements?.some((element) => element.caseId === caseId && !element.risk)) {
+    return json({ error: "未找到可执行的模块用例" }, 404);
+  }
+  if (["scheduled", "queued", "running"].includes(job.status)) return json({ error: "请在当前模块任务结束后重跑用例" }, 409);
+  try {
+    const queued = rerunJobOverwrite(job.id, { mode: "case", caseId });
+    return json(scanDetail(scan, queued, body.page), 202);
+  } catch (error) {
+    return json({ error: error instanceof Error ? error.message : "无法重跑模块用例" }, error instanceof DeviceBusyError ? 409 : 400);
+  }
 }
 
 export async function POST(req: Request) {

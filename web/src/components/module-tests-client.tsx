@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { useSearchParams } from "next/navigation";
 import { CloudDeviceSelect, selectedCloudDevice, useCloudDevices } from "@/components/cloud-device-select";
 import { caseLabel, evaluationLabel, ModuleTestEvidence, ModuleTestProgress, type ModuleEvaluation } from "@/components/module-test-results";
@@ -41,7 +41,9 @@ export function ModuleTestsClient() {
   const initialId = useSearchParams().get("id") ?? "";
   const [currentId, setCurrentId] = useState(initialId);
   const [elementPage, setElementPage] = useState(1);
-  const [selectedCase, setSelectedCase] = useState<ModuleElement>();
+  const [selectedCase, setSelectedCase] = useState<string>();
+  const [rerunningCase, setRerunningCase] = useState<string>();
+  const [rerunError, setRerunError] = useState<{ scanId: string; caseId: string; detail: string }>();
   const [refreshVersion, setRefreshVersion] = useState(0);
   const available = devices?.filter((device) => device.online && device.deviceOk && device.moduleScanSupported && device.moduleRealtimeSupported) ?? [];
   const chosen = selectedCloudDevice(available, agent);
@@ -137,12 +139,33 @@ export function ModuleTestsClient() {
     }
   }
 
+  async function rerunCase(caseId: string) {
+    if (!scan || rerunningCase) return;
+    const scanId = scan.id;
+    setRerunningCase(caseId);
+    setRerunError(undefined);
+    try {
+      const response = await fetch("/api/module-tests", {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: scanId, action: "rerun-case", caseId, page: elementPage }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "无法重跑模块用例");
+      setScan((current) => current?.id === scanId ? data : current);
+      setRefreshVersion((version) => version + 1);
+    } catch (problem) {
+      setRerunError({ scanId, caseId, detail: problem instanceof Error ? problem.message : "无法重跑模块用例" });
+    } finally {
+      setRerunningCase(undefined);
+    }
+  }
+
   const rows = new Map(scan?.evaluation?.rows.map((row) => [row.id, row]));
   const frameLink = (index: number) => `/api/module-tests?id=${encodeURIComponent(scan?.id ?? "")}&frame=${index}`;
   return <main className="mx-auto w-full max-w-[76rem] space-y-6 p-4 md:p-7">
     <header>
       <h1 className="text-2xl font-semibold">模块测试</h1>
-      <p className="mt-2 text-sm text-muted-foreground">采集指定页签的正文控件，自动生成并执行用例。唤醒后录屏，从点击后的 10 秒录屏中每秒抽一帧评判。</p>
+      <p className="mt-2 text-sm text-muted-foreground">采集指定页签并自动执行用例。模型在后台评判点击后逐秒抽取的录屏画面，设备继续执行下一条。</p>
     </header>
     <form onSubmit={start} className={sectionClass}>
       <div className="grid gap-4 md:grid-cols-2">
@@ -196,7 +219,7 @@ export function ModuleTestsClient() {
       </div>
       {scan.complete === false && <p className="text-sm text-amber-700">采集已达上限或部分列表未确认到底，评测只覆盖已采集区域。</p>}
       {(scan.error || scan.executionError) && <p role="alert" className="text-sm text-red-700">{scan.error || scan.executionError}</p>}
-      {scan.evaluation && <ModuleTestProgress key={scan.id} id={scan.id} evaluation={scan.evaluation} textMode={scan.textMode} />}
+      {scan.evaluation && <ModuleTestProgress key={`${scan.id}:${scan.evaluation.attempt}`} id={scan.id} evaluation={scan.evaluation} textMode={scan.textMode} />}
       {scan.frameCount > 0 && <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
         {Array.from({length: scan.frameCount}, (_, index) => <ScreenshotPreview key={index} src={frameLink(index)} label={`第 ${index + 1} 屏`} compact />)}
       </div>}
@@ -207,22 +230,42 @@ export function ModuleTestsClient() {
             <thead className="border-b text-muted-foreground"><tr><th className="p-2">元素</th><th className="p-2">类型</th><th className="p-2">图中文字</th><th className="p-2">文本语料 / 预期结果</th><th className="p-2">评测结果</th><th className="p-2">截图</th></tr></thead>
             <tbody>{scan.elements?.map((element, index) => {
               const row = element.caseId ? rows.get(element.caseId) : undefined;
-              return <tr key={element.caseId ?? `${element.frame}-${index}`} className="border-b align-top">
-              <td className="p-2 font-medium">{element.name}{element.section && <span className="block text-xs text-muted-foreground">{element.section}</span>}</td>
-              <td className="p-2 whitespace-nowrap">{formatLabel[element.format]}</td>
-              <td className="max-w-60 p-2">{element.imageText.join("、") || "—"}</td>
-              <td className="max-w-72 p-2">{element.utterance ?? (element.risk ? "仅列出，待人工确认" : "待生成")}
-                {element.expected && <p className="mt-1 text-xs text-muted-foreground">{element.expected}</p>}
-              </td>
-              <td className="max-w-60 p-2">
-                {row ? (!scan.evaluation?.active && row.status === "pending" ? "未执行" : caseLabel[row.status]) : "—"}
-                {(row?.error || (row?.status === "running" && row.phase)) && <p className="mt-1 text-xs text-muted-foreground">{row.error || row.phase}</p>}
-                {row?.evidence && <button type="button" className="mt-1 block text-primary underline-offset-4 hover:underline"
-                  aria-expanded={selectedCase?.caseId === row.id}
-                  onClick={() => setSelectedCase(selectedCase?.caseId === row.id ? undefined : element)}>查看详情</button>}
-              </td>
-              <td className="whitespace-nowrap p-2"><ScreenshotPreview src={frameLink(element.frame)} label={`第 ${element.frame + 1} 屏`} compact /></td>
-            </tr>;
+              const expanded = Boolean(row && selectedCase === row.id);
+              const canRerun = Boolean(scan.evaluation && !scan.evaluation.active && !element.risk);
+              return <Fragment key={element.caseId ?? `${element.frame}-${index}`}>
+                <tr className="border-b align-top">
+                  <td className="p-2 font-medium">{element.name}{element.section && <span className="block text-xs text-muted-foreground">{element.section}</span>}</td>
+                  <td className="p-2 whitespace-nowrap">{formatLabel[element.format]}</td>
+                  <td className="max-w-60 p-2">{element.imageText.join("、") || "—"}</td>
+                  <td className="max-w-72 p-2">{element.utterance ?? (element.risk ? "仅列出，待人工确认" : "待生成")}
+                    {element.expected && <p className="mt-1 text-xs text-muted-foreground">{element.expected}</p>}
+                  </td>
+                  <td className="max-w-60 p-2">
+                    {row ? (!scan.evaluation?.active && row.status === "pending" ? "未执行" : caseLabel[row.status]) : "—"}
+                    {(row?.error || (row?.status === "running" && row.phase)) && <p className="mt-1 break-words text-xs text-muted-foreground">{row.error || row.phase}</p>}
+                    {row && <div className="mt-1 flex flex-wrap gap-2">
+                      {(row.evidence || row.error || expanded) && <button type="button" className="text-primary underline-offset-4 hover:underline"
+                        aria-expanded={expanded} onClick={() => setSelectedCase(expanded ? undefined : row.id)}>
+                        {expanded ? "收起详情" : "查看详情"}
+                      </button>}
+                      {canRerun && <button type="button" className="text-primary underline-offset-4 hover:underline disabled:opacity-50"
+                        disabled={Boolean(rerunningCase)} onClick={() => rerunCase(row.id)}>
+                        {rerunningCase === row.id ? "正在提交…" : "重跑用例"}
+                      </button>}
+                    </div>}
+                    {rerunError?.scanId === scan.id && rerunError.caseId === row?.id && <p role="alert" className="mt-1 text-xs text-red-700">{rerunError.detail}</p>}
+                  </td>
+                  <td className="whitespace-nowrap p-2"><ScreenshotPreview src={frameLink(element.frame)} label={`第 ${element.frame + 1} 屏`} compact /></td>
+                </tr>
+                {expanded && row && <tr className="border-b"><td colSpan={6} className="px-2 py-3">
+                  {row.evidence ? <ModuleTestEvidence key={`${scan.id}:${row.id}:${scan.evaluation?.attempt}:${row.status}`}
+                    id={scan.id} caseId={row.id} name={element.name} /> :
+                    <div className="space-y-2 rounded-lg border bg-muted/30 p-4">
+                      <h3 className="font-semibold">{row.id} · {element.name}</h3>
+                      <p className="break-words text-muted-foreground">{row.error || row.phase || "暂无评测证据"}</p>
+                    </div>}
+                </td></tr>}
+              </Fragment>;
             })}</tbody>
           </table>
         </div>
@@ -232,7 +275,6 @@ export function ModuleTestsClient() {
           <Button variant="outline" size="sm" disabled={elementPage >= (scan.totalPages ?? 1)} onClick={() => setElementPage(elementPage + 1)}>下一页</Button>
         </div>}
       </>}
-      {selectedCase?.caseId && <ModuleTestEvidence key={`${scan.id}:${selectedCase.caseId}`} id={scan.id} caseId={selectedCase.caseId} name={selectedCase.name} />}
     </section>}
     {items.length > 0 && <section className={sectionClass}>
       <h2 className="font-semibold">最近的模块测试</h2>

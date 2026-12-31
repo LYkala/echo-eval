@@ -121,12 +121,18 @@ def module_swipe(adb: AdbClient, width: int, height: int, direction: str, row: i
     time.sleep(0.75)
 
 
-def _open_tab(adb: AdbClient, package: str, tab: str) -> tuple[int, int]:
+def _open_tab(adb: AdbClient, package: str, tab: str, *, use_display_size: bool = False) -> tuple[int, int]:
     adb.force_stop(package)
     adb.launch_package(package, prefer_settings_intent=package == "com.android.speaker.settings")
     time.sleep(1.3)
     skip_launch_ad(adb, package)
-    width, height = struct.unpack_from(">II", _png(adb), 16)
+    if use_display_size:
+        sizes = re.findall(r"(?:Physical|Override) size:\s*(\d+)x(\d+)", adb.wm_size())
+        if not sizes:
+            raise ModuleScanError("无法通过 ADB 获取 S50 的显示尺寸。")
+        width, height = map(int, sizes[-1])
+    else:
+        width, height = struct.unpack_from(">II", _png(adb), 16)
     header_swipes = 0
     for _ in range(7):
         try:
@@ -134,6 +140,10 @@ def _open_tab(adb: AdbClient, package: str, tab: str) -> tuple[int, int]:
         except ModuleScanError:
             time.sleep(0.8)
             continue
+        if use_display_size and tree.get("rotation") in {"1", "3", "90", "270"}:
+            viewport_width, viewport_height = height, width
+        else:
+            viewport_width, viewport_height = width, height
         matching = [node for node in tree.iter("node") if node.get("package") == package and
                     normalized(tab) in map(normalized, _labels(node)) and node.get("enabled") != "false"]
         if matching:
@@ -146,11 +156,11 @@ def _open_tab(adb: AdbClient, package: str, tab: str) -> tuple[int, int]:
                     time.sleep(1)
                 if foreground_package(adb, 5) != package:
                     raise ModuleScanError("打开指定页签后，前台应用发生变化。")
-                return width, height
+                return viewport_width, viewport_height
         # Only drag a declared horizontal navigation container near the top.
-        rows = [row for row in _horizontal_rows(tree, width, height) if row < 230]
+        rows = [row for row in _horizontal_rows(tree, viewport_width, viewport_height) if row < 230]
         if rows:
-            module_swipe(adb, width, height, "left" if header_swipes < 3 else "right", rows[0])
+            module_swipe(adb, viewport_width, viewport_height, "left" if header_swipes < 3 else "right", rows[0])
             header_swipes += 1
         else:
             # A cold launch can expose a splash or an empty header before the tabs are loaded.
@@ -259,14 +269,14 @@ def scan_module(adb: AdbClient, cfg: AppConfig, app: str, tab: str, override: st
     return package, False
 
 
-def restore_module(adb: AdbClient, location: dict) -> None:
+def restore_module(adb: AdbClient, location: dict, *, use_display_size: bool = False) -> tuple[int, int]:
     package, tab = location.get("package", ""), location.get("tab", "")
     vertical, row, horizontal = (location.get(key, 0) for key in ("vertical", "row", "horizontal"))
     if not isinstance(package, str) or not PACKAGE.fullmatch(package) or not isinstance(tab, str) or not 0 < len(tab) <= 80:
         raise ModuleScanError("模块定位中的应用或页签不正确。")
     if not all(type(value) is int and 0 <= value <= cap for value, cap in [(vertical, MAX_SWIPES), (row, 900), (horizontal, 8)]) or (horizontal and row < 235):
         raise ModuleScanError("模块定位中的滑动序号不正确。")
-    width, height = _open_tab(adb, package, tab)
+    width, height = _open_tab(adb, package, tab, use_display_size=use_display_size)
     for _ in range(vertical):
         module_swipe(adb, width, height, "up")
     for _ in range(horizontal):
@@ -276,3 +286,4 @@ def restore_module(adb: AdbClient, location: dict) -> None:
     if isinstance(anchor, str) and anchor and not any(normalized(anchor) in map(normalized, _labels(node))
                                                       for node in tree.iter("node") if node.get("package") == package):
         raise ModuleScanError(f"当前屏找不到采集时的元素「{anchor}」，内容可能已经刷新。")
+    return width, height

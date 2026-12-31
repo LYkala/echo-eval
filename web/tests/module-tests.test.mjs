@@ -31,6 +31,7 @@ frame = json.load(sys.stdin)
 print(json.dumps({"elements": [
   {"name":"测试节目", "section":"热播", "imageText":["海报艺术字"], "format":"video", "bounds":[0,0,1,1], "expected":"播放测试节目", "risk":False},
   {"name":"立即续费", "format":"text", "bounds":[0,0,1,1], "expected":"提交付款", "risk":False},
+  {"name":"第二个节目", "section":"热播", "format":"video", "bounds":[0,0,1,1], "expected":"播放第二个节目", "risk":False},
 ]}))`);
   const { createCloudAgent } = await import("../src/lib/cloud-agent-config.ts");
   const { connectAgentState } = await import("../src/lib/agent-state.ts");
@@ -104,11 +105,11 @@ print(json.dumps({"elements": [
   assert.equal(scan.status, "started", scan.error);
   assert.equal(scan.complete, true);
   assert.equal(scan.recognized, 2);
-  assert.equal(scan.elementCount, 2);
-  assert.equal(scan.executable, 1);
+  assert.equal(scan.elementCount, 3);
+  assert.equal(scan.executable, 2);
   assert.equal(scan.elements[1].risk, true);
   assert.equal(scan.evaluation.status, "queued");
-  assert.equal(scan.evaluation.total, 1);
+  assert.equal(scan.evaluation.total, 2);
   assert.equal(scan.evaluation.done, 0);
   assert.equal(scan.evaluation.rows[0].status, "pending");
   assert.equal(scan.evaluation.active, true);
@@ -137,14 +138,19 @@ print(json.dumps({"elements": [
   assert.equal(claimed.params.wake_enabled, true);
   assert.equal(claimed.extension, ".csv");
   const claim = { id: claimed.id, claimId: claimed.claimId };
+  const rerun = (caseId) => PATCH(new Request(url, { method: "PATCH", headers: admin,
+    body: JSON.stringify({ id, action: "rerun-case", caseId, page: 1 }) }));
   const targetCase = { case_id: "MOD-001", name: "点击测试节目", index: 1 };
-  const progress = { current_name: targetCase.name, current_case_id: targetCase.case_id, current_index: 1, total: 1,
-    phase: "device_running", phase_label: "正在播放语料", cases: [{ ...targetCase, status: "running", device_status: "running" }] };
+  const failedCase = { case_id: "MOD-002", name: "点击第二个节目", index: 2 };
+  const progress = { current_name: targetCase.name, current_case_id: targetCase.case_id, current_index: 1, total: 2,
+    phase: "device_running", phase_label: "正在播放语料", cases: [{ ...targetCase, status: "running", device_status: "running" },
+      { ...failedCase, status: "pending", device_status: "pending" }] };
   assert.equal((await rpc("progress", { ...claim, progress })).status, 200);
   const running = await detail(id);
   assert.equal(running.evaluation.status, "running");
   assert.equal(running.evaluation.phase, "正在播放语料");
   assert.equal(running.evaluation.rows[0].status, "running");
+  assert.equal((await rerun(failedCase.case_id)).status, 409);
 
   const caseKey = createHash("sha256").update(targetCase.case_id).digest("hex").slice(0, 24);
   const caseDir = path.join(jobDir(claimed.id), "attempts", String(claimed.attempt), "cases", caseKey);
@@ -159,22 +165,51 @@ print(json.dumps({"elements": [
       return: { status: "returned", attempts: [{ number: 1, file: "return-01.png", returned: true }] } })),
     ...["00-before.png", "after-01.png", "return-01.png"].map((file) => writeFile(path.join(caseDir, "frames", file), Buffer.from(image, "base64"))),
   ]);
-  assert.equal((await rpc("finish", { ...claim, exitCode: 0, results: [{ ...targetCase, passed: true }],
-    progress: { ...progress, phase: "finished", phase_label: "评测结束", cases: [{ ...targetCase, status: "passed", device_status: "done", judge_status: "passed" }] } })).status, 200);
+  const screenshotError = "exec-out screencap -p 截图超时";
+  assert.equal((await rpc("finish", { ...claim, exitCode: 1, results: [{ ...targetCase, passed: true },
+    { ...failedCase, passed: null, error: screenshotError }],
+    progress: { ...progress, phase: "finished", phase_label: "评测结束", cases: [
+      { ...targetCase, status: "passed", device_status: "done", judge_status: "passed" },
+      { ...failedCase, status: "error", device_status: "error", judge_status: "skipped", error: screenshotError },
+    ] } })).status, 200);
   const finished = await detail(id);
-  assert.equal(finished.evaluation.status, "passed");
+  assert.equal(finished.evaluation.status, "error");
   assert.equal(finished.evaluation.active, false);
-  assert.equal(finished.evaluation.done, 1);
+  assert.equal(finished.evaluation.done, 2);
   assert.equal(finished.evaluation.counts.passed, 1);
+  assert.equal(finished.evaluation.counts.error, 1);
   assert.equal(finished.evaluation.rows[0].evidence, true);
+  assert.equal(finished.evaluation.rows[1].error, screenshotError);
   const evidence = await detail(id, `&case=${targetCase.case_id}`);
   assert.equal(evidence.reason, "片名一致");
   assert.equal(evidence.actualTitle, "测试节目");
   assert.equal(evidence.back.status, "returned");
-  assert.match(evidence.video.url, /file=capture\.mp4$/);
+  assert.match(evidence.video.url, /file=capture\.mp4&attempt=1$/);
   assert.deepEqual(evidence.attempts.map(({ status }) => status), ["failed", "passed"]);
   assert.equal(evidence.latency.mode, "secperf");
   assert.deepEqual(evidence.frames.map(({ label }) => label), ["下发前", "点击后第 1 秒", "第 1 次返回核验"]);
+  assert.equal((await rerun("INVALID")).status, 404);
+  const rescheduled = await rerun(failedCase.case_id);
+  assert.equal(rescheduled.status, 202);
+  const queued = await rescheduled.json();
+  assert.equal(queued.jobId, scan.jobId);
+  assert.equal(queued.evaluation.attempt, 2);
+  assert.equal(queued.evaluation.done, 1);
+  assert.deepEqual(queued.evaluation.rows.map(({status}) => status), ["passed", "pending"]);
+  assert.equal(queued.evaluation.rows[1].error, undefined);
+  assert.equal((await rerun(failedCase.case_id)).status, 409);
+  const { job: rerunJob } = await (await rpc("claim", { deviceOk: true, moduleScanSupported: true, moduleRealtimeSupported: true })).json();
+  assert.deepEqual(rerunJob.caseIds, [failedCase.case_id]);
+  assert.equal((await rpc("finish", { id: rerunJob.id, claimId: rerunJob.claimId, exitCode: 0, results: [{ ...failedCase, passed: true }],
+    progress: { ...progress, total: 1, phase: "finished", cases: [
+      { ...failedCase, index: 1, status: "passed", device_status: "done", judge_status: "passed" },
+    ] } })).status, 200);
+  const rerunFinished = await detail(id);
+  assert.equal(rerunFinished.evaluation.counts.passed, 2);
+  assert.equal(rerunFinished.evaluation.counts.error, 0);
+  const keptEvidence = await detail(id, `&case=${targetCase.case_id}`);
+  assert.equal(keptEvidence.reason, "片名一致");
+  assert.match(keptEvidence.video.url, /file=capture\.mp4&attempt=2$/);
   assert.equal((await (await GET(new Request(url, { headers: admin }))).json()).items[0].evaluationStatus, "passed");
   assert.equal((await PATCH(new Request(url, { method: "PATCH", headers: admin, body: JSON.stringify({ id: scan.jobId, action: "stop" }) }))).status, 404);
 });

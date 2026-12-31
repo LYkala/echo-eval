@@ -35,7 +35,7 @@ export function moduleEvaluation(scan: ModuleScan, job: JobMeta, page: number) {
   const active = job.status === "queued" || job.status === "running";
   return {
     status: job.status, active, stopping: job.remote?.command === "stop", recoveryState: job.recoveryState,
-    startedAt: job.startedAt, finishedAt: job.finishedAt, total, done, counts, rows,
+    startedAt: job.startedAt, finishedAt: job.finishedAt, attempt: job.remote?.attempt, total, done, counts, rows,
     currentCase: job.progress?.current_name,
     phase: job.progress?.phase_label, error: job.error,
   };
@@ -48,7 +48,7 @@ export function moduleCaseEvidence(job: JobMeta, caseId: string) {
     actual_title?: string;
     frames?: Array<{ second: number; file: string }>;
     attempts?: Array<{ number: number; status: JobCaseStatus; reason?: string; actual_title?: string; dispatched?: boolean }>;
-    return?: { status: string; before_back?: { file?: string; reason?: string };
+    return?: { status: string; error?: string; before_back?: { file?: string; reason?: string };
       attempts?: Array<{ number: number; file?: string; returned?: boolean; reason?: string }> };
   } | null;
   const verdict = (detail.evaluation as { result_parsed?: Array<{ reason?: string }> } | null)?.result_parsed?.[0];
@@ -59,9 +59,12 @@ export function moduleCaseEvidence(job: JobMeta, caseId: string) {
   for (const attempt of timeline?.return?.attempts ?? []) {
     if (attempt.file) labels.set(attempt.file, `第 ${attempt.number} 次返回核验`);
   }
+  const mediaUrl = (url: string) => `${url}&attempt=${job.remote?.attempt ?? 1}`;
   return {
     reason: verdict?.reason || detail.result.error, actualTitle: timeline?.actual_title, back: timeline?.return, attempts: timeline?.attempts,
-    latency: detail.latency, utteranceLogs: detail.utteranceLogs, video: detail.video,
-    frames: detail.frames.map((url, index) => ({ url, label: labels.get(url.split("/").pop() ?? "") ?? `评测截图 ${index + 1}` })),
+    latency: detail.latency,
+    utteranceLogs: Object.fromEntries(Object.entries(detail.utteranceLogs).map(([index, url]) => [index, mediaUrl(url)])),
+    video: detail.video ? { ...detail.video, url: mediaUrl(detail.video.url) } : null,
+    frames: detail.frames.map((url, index) => ({ url: mediaUrl(url), label: labels.get(url.split("/").pop() ?? "") ?? `评测截图 ${index + 1}` })),
   };
 }

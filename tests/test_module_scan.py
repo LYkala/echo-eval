@@ -69,3 +69,23 @@ def test_module_input_uses_adb_and_reports_permission_errors(monkeypatch):
     adb.shell = lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stdout="", stderr="SecurityException: INJECT_EVENTS")
     with pytest.raises(module_scan.ModuleScanError, match="拒绝了 ADB 返回"):
         module_scan.module_back(adb)
+
+
+def test_execution_restores_tab_using_device_resolution_without_screencap(monkeypatch):
+    package = "com.example.video"
+    calls = []
+    adb = SimpleNamespace(
+        force_stop=lambda _package: None, launch_package=lambda *_args, **_kwargs: None,
+        wm_size=lambda: "Physical size: 2560x1600\nOverride size: 1920x1200",
+        tap=lambda *_args: pytest.fail("目标页签已经选中"),
+    )
+    tree = fromstring(f'<hierarchy rotation="1"><node package="{package}" text="热播" selected="true" bounds="[0,0][500,100]"/></hierarchy>')
+    monkeypatch.setattr(module_scan.time, "sleep", lambda _: None)
+    monkeypatch.setattr(module_scan, "skip_launch_ad", lambda *_args: None)
+    monkeypatch.setattr(module_scan, "foreground_package", lambda *_args: package)
+    monkeypatch.setattr(module_scan, "read_tree", lambda *_args: tree)
+    monkeypatch.setattr(module_scan, "_png", lambda _: pytest.fail("用例执行期间不应调用 screencap"))
+    monkeypatch.setattr(module_scan, "module_swipe", lambda _, *args: calls.append(args))
+    assert module_scan.restore_module(adb, {"package": package, "tab": "热播", "vertical": 1},
+                                      use_display_size=True) == (1200, 1920)
+    assert calls == [(1200, 1920, "up")]

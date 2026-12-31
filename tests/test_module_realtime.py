@@ -4,6 +4,7 @@ import shutil
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -89,7 +90,7 @@ def video_case(idx, name, vertical=0):
 
 
 @pytest.mark.parametrize("returned", [True, False])
-def test_video_judges_ten_frames_before_one_back(monkeypatch, tmp_path, returned):
+def test_video_scores_its_recorded_frames_with_one_back(monkeypatch, tmp_path, returned):
     order = []
     runner = object.__new__(module.ModuleRunner)
     runner.ffmpeg = "ffmpeg"
@@ -116,7 +117,7 @@ def test_video_judges_ten_frames_before_one_back(monkeypatch, tmp_path, returned
     monkeypatch.setattr(module, "foreground_package", lambda *_args: "com.mgtv.auto")
     monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _: None, monotonic=lambda: 100.0))
     monkeypatch.setattr(module, "update_case", lambda **_fields: None)
-    runner.capture = lambda path: path.write_bytes(b"png")
+    runner.record_view = lambda path: path.write_bytes(b"navigation")
     def send(utterance, *_args, after_wake, before_dispatch, **_kwargs):
         order.append(("wake", "finished"))
         after_wake()
@@ -124,7 +125,7 @@ def test_video_judges_ten_frames_before_one_back(monkeypatch, tmp_path, returned
         order.append(("send", utterance))
 
     def back(_adb):
-        assert list(tmp_path.glob("module-*/a1/latency_summary.json"))
+        assert (tmp_path / "attempt" / "latency_summary.json").is_file()
         order.append(("adb", "KEYCODE_BACK"))
 
     runner.send_click = send
@@ -142,7 +143,7 @@ def test_video_judges_ten_frames_before_one_back(monkeypatch, tmp_path, returned
         assert post_click_sec == pytest.approx(10.25) and ffmpeg == "ffmpeg"
         samples = [directory / f"after-{i:02}.jpg" for i in range(1, 11)]
         for frame in samples:
-            runner.capture(frame)
+            frame.write_bytes(b"recorded frame")
         order.append(("frames", len(samples)))
         return samples, 2.125
 
@@ -150,26 +151,36 @@ def test_video_judges_ten_frames_before_one_back(monkeypatch, tmp_path, returned
         if prompt == module.VERIFY_RETURN:
             number = context["attempt"]
             frame = "return-before.png" if number == 0 else f"return-{number:02}.png"
-            assert [file.name for file in evidence] == ["00-before.png", frame]
+            assert [file.name for file in evidence] == ["current.png", frame]
             order.append(("verify_return", number))
             confirmed = number == 1 and returned
             return {"returned": confirmed, "reason": "回到节目列表" if confirmed else "仍在视频播放器"}
         assert prompt == module.JUDGE_VIDEO
         assert [file.name for file in evidence] == ["00-before.png", *(f"after-{i:02}.jpg" for i in range(1, 11))]
+        assert evidence[0].read_bytes() == b"recorded baseline"
         assert set(context["device_state"]) == {"before", "after"}
         order.append(("judge", context["case"]["target"]))
         return {"decision": "passed", "reason": "当前播放的是节目一", "actualTitle": "节目一"}
 
     monkeypatch.setattr(module, "record_module_screen", record)
     monkeypatch.setattr(module, "extract_post_click_frames", frames)
+    monkeypatch.setattr(module, "extract_initial_frame", lambda _video, image, _ffmpeg: image.write_bytes(b"recorded baseline"))
     runner.ask = ask
     screenshot = tmp_path / "current.png"
-    runner.capture(screenshot)
+    runner.record_view(screenshot)
     selected = module.Selection(video_case(1, "节目一"), screenshot, "当前可见", [])
-    assert runner.run_case(selected, 1) == ("passed", None if returned else "仍在视频播放器")
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    state = runner.start_case(selected.case, 1)
+    recorded = runner.capture_attempt(selected, attempt, 1, state.progress)
+    assert recorded.return_error == (None if returned else "仍在视频播放器")
+    result = runner.score_attempt(recorded)
+    state.last = recorded, result
+    state.attempts = [{"number": 1, "status": result.status, "reason": result.reason}]
+    assert runner.publish_case(state) == "passed"
     assert order == [("wake", "finished"), ("record", "start"), ("send", "点击节目一"), ("record", "stop"),
-                     ("frames", 10), ("judge", "节目一"), ("verify_return", 0),
-                     ("adb", "KEYCODE_BACK"), ("verify_return", 1)]
+                     ("frames", 10), ("verify_return", 0), ("adb", "KEYCODE_BACK"), ("verify_return", 1),
+                     ("judge", "节目一")]
     result = json.loads(next(tmp_path.glob("*_MOD-001/evaluation.json")).read_text(encoding="utf-8"))
     assert result["result_parsed"][0]["actual_title"] == "节目一"
     timeline = json.loads(next(tmp_path.glob("*_MOD-001/timeline.json")).read_text(encoding="utf-8"))
@@ -191,6 +202,7 @@ def test_video_judges_ten_frames_before_one_back(monkeypatch, tmp_path, returned
 def test_selects_visible_pending_case_then_uses_requested_adb_scroll(monkeypatch, tmp_path, direction, adb_direction):
     runner = object.__new__(module.ModuleRunner)
     runner.ffmpeg, runner.adb, runner.position_hint = "ffmpeg", object(), 0
+    runner.viewport = (1920, 1200)
     first, second = video_case(1, "原待测用例", 1), video_case(2, "当前屏可见用例", 0)
     visible = {"case": second}
     actions = []
@@ -198,11 +210,11 @@ def test_selects_visible_pending_case_then_uses_requested_adb_scroll(monkeypatch
     monkeypatch.setattr(module, "screen_thumbnail", lambda data, _ffmpeg: data)
     monkeypatch.setattr(module, "same_screen", lambda first, second: first == second)
     monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _: None))
-    runner.capture = lambda path: path.write_bytes(b"\0" * 16 + struct.pack(">II", 1280, 800) + visible["case"].case_id.encode())
+    runner.record_view = lambda path: path.write_bytes(b"\0" * 16 + struct.pack(">II", 1280, 800) + visible["case"].case_id.encode())
     runner.view_clicks = lambda *_args: frozenset({visible["case"].case_id})
 
     def swipe(adb, width, height, swipe_direction):
-        assert adb is runner.adb and (width, height) == (1280, 800)
+        assert adb is runner.adb and (width, height) == (1920, 1200)
         actions.append(swipe_direction)
         visible["case"] = first
 
@@ -227,7 +239,7 @@ def test_unconfirmed_return_exhausts_retries(monkeypatch, tmp_path):
     runner.adb = object()
     calls = []
     monkeypatch.setattr(module, "module_back", lambda _adb: calls.append("KEYCODE_BACK"))
-    runner.capture = lambda file: file.write_bytes(b"preview")
+    runner.record_view = lambda file: file.write_bytes(b"preview")
     runner.ask = lambda *_args: {"returned": False, "reason": "停留在播放器"}
     monkeypatch.setattr(module, "foreground_package", lambda *_args: "com.mgtv.auto")
     monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _: None))
@@ -287,17 +299,19 @@ def test_failed_click_retries_twice_with_fresh_target_and_one_final_result(monke
     def ask(prompt, context, _evidence, _scratch):
         if prompt == module.VERIFY_RETURN:
             assert context["attempt"] in (0, 1)
-            on_list = context["attempt"] == 1 or decisions[-1] != "passed"
+            on_list = context["attempt"] == 1 or len(dispatched) < 3 or last_status != "passed"
             return {"returned": on_list, "reason": "当前界面是目标列表" if on_list else "仍在视频播放器"}
         assert prompt == module.JUDGE_VIDEO
         decision = last_status if len(dispatched) == 3 else "failed"
         decisions.append(decision)
         return {"decision": decision, "reason": f"判定依据 {len(dispatched)}", "actualTitle": "节目一"}
 
-    runner.capture, runner.ask, runner.send_click, runner.select_case = capture, ask, send, locate
+    runner.record_view, runner.ask, runner.send_click, runner.select_case = capture, ask, send, locate
+    runner.open_module = lambda _case: None
     monkeypatch.setattr(module, "record_module_screen", mock_recording)
     monkeypatch.setattr(module, "extract_post_click_frames", frames)
-    assert runner.run_case(locate([case], tmp_path), 1) == (last_status, None)
+    monkeypatch.setattr(module, "extract_initial_frame", lambda _video, image, _ffmpeg: capture(image))
+    assert module.run_case_queue(runner, [case], tmp_path) == [last_status]
     assert dispatched == [(case.case_id, "点击节目一")] * 3
     assert located == [case.case_id] * 3
     assert backs == (["back"] if last_status == "passed" else [])
@@ -308,27 +322,111 @@ def test_failed_click_retries_twice_with_fresh_target_and_one_final_result(monke
     assert (folder / "frames" / "after-01.jpg").read_text(encoding="utf-8") == "attempt-3"
 
 
-def test_module_keeps_remaining_cases_pending_if_return_cannot_be_confirmed(monkeypatch, tmp_path):
-    first, second = video_case(1, "节目一"), video_case(2, "节目二")
+@pytest.mark.parametrize("stage", ["select", "execute", "return"])
+def test_module_continues_after_a_case_error(monkeypatch, tmp_path, stage):
+    first, second, third = [video_case(index, f"节目{index}") for index in range(1, 4)]
     cfg = SimpleNamespace(adb=SimpleNamespace(resolved_serial="mock", adb_path=""),
                           capture=SimpleNamespace(local_root=lambda: tmp_path / "captures"),
                           run=SimpleNamespace(step_wait_sec=1))
-    opened, selected = [], []
+    opened, selected, ran, updates, finished = [], [], [], [], []
+    timeout = module.AdbTimeoutError("录屏超时")
 
     def select(cases, scratch):
-        selected.append(cases[:])
+        selected.append(cases[0])
+        if stage == "select" and cases[0] is second:
+            raise timeout
         return module.Selection(cases[0], scratch / "current.png", "已确认当前目标", [])
 
-    mock_runner = SimpleNamespace(open_module=opened.append, select_case=select,
-                                  run_case=lambda *_args: ("passed", "仍在播放器"))
+    def capture(selection, folder, _number, _progress):
+        ran.append((selection.case, selection.case.case_id))
+        returned = {"status": "returned"}
+        if selection.case is second:
+            if stage == "execute":
+                raise timeout
+            if stage == "return":
+                returned = {"status": "unconfirmed", "error": "仍在播放器"}
+        return module.RecordedAttempt(folder, {"return": returned}, True, {}, [], True)
+
+    mock_runner = SimpleNamespace(open_module=opened.append, select_case=select, capture_attempt=capture,
+                                  start_case=lambda case, index: module.CaseRun(case, index, tmp_path),
+                                  score_attempt=lambda _: module.CaseVerdict("passed", "片名正确"),
+                                  publish_case=lambda state: state.last[1].status, cleanup=SimpleNamespace(path=None))
     monkeypatch.setattr(module, "load_config", lambda _path: cfg)
-    monkeypatch.setattr(module, "load_cases", lambda *_args, **_kwargs: [first, second])
+    monkeypatch.setattr(module, "load_cases", lambda *_args, **_kwargs: [first, second, third])
     monkeypatch.setattr(module, "AdbClient", lambda *_args: SimpleNamespace(device_state=lambda: SimpleNamespace(ok=True)))
     monkeypatch.setattr(module, "ModuleRunner", lambda *_args: mock_runner)
-    monkeypatch.setattr(module, "finish_batch", lambda: pytest.fail("剩余用例不应被标成已完成"))
-    with pytest.raises(module.ModuleScanError, match="剩余用例未执行"):
-        module.run_module_realtime("test.csv", None, None)
-    assert opened == [first] and selected == [[first, second]]
+    monkeypatch.setattr(module, "update_case", lambda **fields: updates.append(fields))
+    monkeypatch.setattr(module, "finish_batch", lambda: finished.append(True))
+    assert module.run_module_realtime("test.csv", None, None) == (0 if stage == "return" else 1)
+    assert opened == [first, third] and selected == [first, second, third]
+    assert [case for case, _ in ran] == ([first, third] if stage == "select" else [first, second, third])
+    assert finished == [True]
+    if stage == "return":
+        assert not [row for row in updates if row.get("status") == "error"]
+    else:
+        error, = [row for row in updates if row.get("status") == "error"]
+        assert (error["case_id"], error["status"], error["error"]) == (second.case_id, "error", str(timeout))
+
+
+def test_scoring_does_not_block_next_case_and_retries_after_the_first_pass(monkeypatch, tmp_path):
+    first, second = video_case(1, "节目一"), video_case(2, "节目二")
+    scoring_first = Event()
+    next_case_started = Event()
+    executed, published = [], {}
+    monkeypatch.setattr(module, "update_case", lambda **_fields: None)
+
+    def capture(selection, folder, number, _progress):
+        if selection.case is second:
+            assert scoring_first.wait(timeout=3)
+            next_case_started.set()
+        executed.append((selection.case.case_id, number))
+        return module.RecordedAttempt(folder, {"return": {"status": "returned"}}, True,
+                                      {"case": selection.case.case_id, "number": number}, [], True)
+
+    def score(recorded):
+        if recorded.request == {"case": first.case_id, "number": 1}:
+            scoring_first.set()
+            assert next_case_started.wait(timeout=3), "首条评分结束前应开始下一条"
+            return module.CaseVerdict("failed", "节目不匹配")
+        return module.CaseVerdict("passed", "片名正确")
+
+    def publish(state):
+        published[state.case.case_id] = [attempt["status"] for attempt in state.attempts]
+        return state.last[1].status
+
+    runner = SimpleNamespace(open_module=lambda _case: None,
+        select_case=lambda cases, scratch: module.Selection(cases[0], scratch / "unused.png", "已定位", []),
+        start_case=lambda case, index: module.CaseRun(case, index, tmp_path), capture_attempt=capture,
+        score_attempt=score, publish_case=publish)
+    assert module.run_case_queue(runner, [first, second], tmp_path) == ["passed", "passed"]
+    assert executed == [(first.case_id, 1), (second.case_id, 1), (first.case_id, 2)]
+    assert published == {first.case_id: ["failed", "passed"], second.case_id: ["passed"]}
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_navigation_recording_timeout_retries_without_device_input(monkeypatch, tmp_path, recovers):
+    runner = object.__new__(module.ModuleRunner)
+    runner.adb = object()
+    runner.cfg = SimpleNamespace(capture=object())
+    runner.ffmpeg = "ffmpeg"
+    image = tmp_path / "navigation-00.png"
+    captures = []
+
+    def capture(_adb, _cfg, path, _ffmpeg):
+        captures.append(path)
+        if len(captures) == 1 or not recovers:
+            raise module.AdbTimeoutError("录屏超时")
+        path.write_bytes(b"PNG")
+
+    monkeypatch.setattr(module, "record_view_frame", capture)
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=lambda _: None))
+    if recovers:
+        runner.record_view(image)
+        assert image.read_bytes() == b"PNG"
+    else:
+        with pytest.raises(module.AdbTimeoutError, match="navigation-00.png 重试后仍超时"):
+            runner.record_view(image)
+    assert captures == [image, image]
 
 
 def test_player_without_actual_title_does_not_pass():
