@@ -64,6 +64,7 @@ def test_mixed_pair_reaches_actual_offline_scorer(sample, tmp_path):
     assert adapter.main(args, adapter=fake) == 0
     assert fake.events == [("wake", None), "open", .35, ("play", wav), 3, "closed"]
     assert manifest(output) == dict(case_id="demo-X", turn=7, played=True, mixed=True, interrupted=False,
+                                    capture_status="complete", reply_end="unknown",
                                     speech_onset_ms=20, speech_offset_ms=720, expected_text="天气怎样？",
                                     expected_answer="晴", mixed_sha256=hashlib.sha256(wav).hexdigest())
     folder = output / "demo-X" / "turn-7"
@@ -89,7 +90,8 @@ def test_production_cli_routes_to_windows_audio_only(sample, monkeypatch, tmp_pa
     monkeypatch.setattr(sys, "argv", ["dialogue_voice", "capture-audio", *args, "--wake", str(wake)])
     assert dialogue_voice.main() == 0
     assert fake.events == [(6, fake.audio), 1, "open", .35, (6, question), 3, "closed"]
-    assert manifest(output) == dict(case_id="demo", turn=1, played=True, mixed=False, interrupted=False)
+    assert manifest(output) == dict(case_id="demo", turn=1, played=True, mixed=False, interrupted=False,
+                                    capture_status="complete", reply_end="unknown")
     previous = list(fake.events)
     assert dialogue_voice.main() == 2
     assert fake.events == previous
@@ -128,6 +130,7 @@ def test_interruption_never_confirms_the_unfinished_window(sample, failure):
     assert adapter.main(args, adapter=fake) == (130 if failure in ("wake", "question", "wait") else 2)
     row = manifest(output)
     assert row["interrupted"] is True
+    assert row["capture_status"] == "failed" and row["reply_end"] == "unknown"
     assert row["played"] == (failure in ("wait", "short", "truncated", "broken"))
     if failure != "wake":
         assert fake.events[-1] == "closed"
@@ -136,6 +139,7 @@ def test_interruption_never_confirms_the_unfinished_window(sample, failure):
 @pytest.mark.parametrize("invalid", [
     ["--case-id", "../escape"], ["--case-id", "LPT1"], ["--case-id", "a&b"], ["--turn", "0"],
     ["--observe", "nan"], ["--wake-delay", "inf"], ["--mixed"], ["--speech-onset-ms", "0"],
+    ["--max-observe","2.9"], ["--max-observe","181"], ["--max-observe","nan"],
     ["--speech-onset-ms", "10", "--speech-offset-ms", "1001"], ["--expected-text", "  "],
     ["--expected-text", "a\0b"], ["--expected-text", "a" * 4097], ["--expected-answer", "test"],
 ])
@@ -143,6 +147,16 @@ def test_validation_precedes_hardware(sample, invalid):
     fake, output, args = sample
     assert adapter.main(args + invalid, adapter=fake) == 2
     assert not output.exists() and not fake.events
+
+
+def test_unsupported_meter_preserves_fixed_capture(sample, capsys):
+    fake, output, args = sample
+    assert adapter.main(args + ["--max-observe", "6"], adapter=fake) == 0
+    assert fake.events[-2:] == [3, "closed"]
+    assert "回退" in capsys.readouterr().err
+    info = json.loads((output / "demo/turn-1/capture.json").read_bytes())
+    assert info["stop_reason"] == "fixed_fallback"
+    assert info["observed_ms"] == 3000 and info["reply_end"] == "unknown"
 
 
 def test_no_external_programs_or_corrupt_prompts(sample, tmp_path):

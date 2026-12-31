@@ -33,7 +33,8 @@ def restore(record, meta, old, clip):
                 or not dialogue_transcription.eligible(meta, record)):
             return
         wav, bounds = clip()
-        if (any(bounds.get(k) != record["mos"].get(k) for k in ("start_ms", "end_ms"))
+        source = dialogue_transcription.boundaries(record)
+        if (any(bounds.get(k) != source.get(k) for k in ("start_ms", "end_ms"))
                 or hashlib.sha256(wav).hexdigest() != saved.get("clip_sha256")):
             return
         text = dialogue_transcription.normalized_text(saved.get("text"))
@@ -42,8 +43,9 @@ def restore(record, meta, old, clip):
         record["transcription"] = dict(saved, text=text, reused=True)
         item = old.get("transcript_content") or {}
         score = item.get("score")
-        if (item.get("status") == "scored" and type(score) in (int, float)
-                and math.isfinite(score) and 0 <= score <= 100 and item.get("input_sha256") == _basis(meta, record, text)):
+        valid = item.get("status") == "scored" and type(score) in (int, float) and math.isfinite(score) and 0 <= score <= 100
+        if ((valid or item.get("error_code") == "outcome_unknown" or item.get("model_skip") is True)
+                and item.get("input_sha256") == _basis(meta, record, text)):
             record["transcript_content"] = item
     except MemoryError:
         raise
@@ -59,8 +61,20 @@ def assess(record, meta, wav, recognizer, grade, old, original):
         tx = dialogue_transcription.transcribe(recognizer, wav, meta, record,
                                               previous=(old.get("transcription"), original.get("transcription")))
         record["transcription"] = tx
-        if tx["status"] != "transcribed" or not grade:
-            return
+        if tx["status"] == "transcribed" and grade:
+            score_content(record, meta, grade, old, original)
+    except MemoryError:
+        raise
+    except Exception:
+        record["transcription"] = dict(status="error", reason="本机转写异常")
+
+
+def score_content(record, meta, grade, old, original):
+    """Grade a saved local transcript without a second recognition pass."""
+    tx = record.get("transcription") or {}
+    if tx.get("status") != "transcribed" or tx.get("source") != dialogue_transcription.SOURCE:
+        return
+    try:
         if not record["question"].strip():
             record["transcript_content"] = dict(status="skipped", reason="缺少参考问句，未提交独立内容评分")
             return
@@ -73,10 +87,7 @@ def assess(record, meta, wav, recognizer, grade, old, original):
     except MemoryError:
         raise
     except Exception:
-        if record.get("transcription", {}).get("status") == "transcribed":
-            record["transcript_content"] = dict(status="error", reason="独立内容评分异常")
-        else:
-            record["transcription"] = dict(status="error", reason="本机独立转写异常")
+        record["transcript_content"] = dict(status="error", reason="独立内容评分异常")
 
 
 def summary(played):

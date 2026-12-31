@@ -3,6 +3,7 @@ import subprocess
 import sys
 from unittest.mock import Mock
 
+from echo_eval.s50_local.releases import available as environment_available
 from echo_eval import cloud_agent, cloud_env_check
 
 
@@ -101,14 +102,20 @@ def test_agent_performs_check_requested_while_device_is_offline(tmp_path, monkey
     cloud_agent.main()
 
     assert calls == [
-        ("heartbeat", {"deviceOk": False, "detail": "device offline", "s50Ip": None, "envCheckSupported": True,
+        ("heartbeat", {"deviceOk": False, "detail": "device offline", "s50Ip": None, **({"s50Environment": True} if environment_available() else {}), "envCheckSupported": True,
+                       "moduleScanSupported": True, "moduleRealtimeSupported": True,
+                       "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT),
+                       "backgroundS50FixedRate": cloud_agent.background_available(cloud_agent.REPO_ROOT, fixed_rate=True),
                        "voiceBatch": cloud_agent.os.name == "nt", "dialogueBarge": cloud_agent.os.name == "nt", "dialogueNoise": cloud_agent.os.name == "nt",
                        "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                        "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True}),
         ("env-check-claim", {"checkId": check_id}),
         ("env-check-finish", {"checkId": check_id, "items": items}),
         ("heartbeat", {"deviceOk": False, "detail": "S50 ADB 未连接，请查看环境检查结果。", "s50Ip": None,
-                       "envCheckSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "dialogueBarge": cloud_agent.os.name == "nt", "dialogueNoise": cloud_agent.os.name == "nt",
+                       **({"s50Environment": True} if environment_available() else {}), "envCheckSupported": True, "moduleScanSupported": True, "moduleRealtimeSupported": True,
+                       "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT),
+                       "backgroundS50FixedRate": cloud_agent.background_available(cloud_agent.REPO_ROOT, fixed_rate=True),
+                       "voiceBatch": cloud_agent.os.name == "nt", "dialogueBarge": cloud_agent.os.name == "nt", "dialogueNoise": cloud_agent.os.name == "nt",
                                                   "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                                                   "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True}),
     ]

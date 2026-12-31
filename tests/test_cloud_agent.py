@@ -9,6 +9,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
 
+from echo_eval.s50_local.releases import available as environment_available
 from echo_eval import cloud_agent
 from echo_eval.cloud_transport import CloudResponseError
 from echo_eval.device.adb import AdbError, DeviceState
@@ -38,7 +39,7 @@ def test_agent_claims_after_websocket_notification(tmp_path, monkeypatch):
     cloud_agent.main()
 
     assert claims == [(action, {"deviceOk": True, "detail": "device ready", "s50Ip": "192.0.2.42",
-                                "envCheckSupported": True, "moduleScanSupported": True, "moduleRealtimeSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "dialogueBarge": cloud_agent.os.name == "nt", "dialogueNoise": cloud_agent.os.name == "nt",
+                                **({"s50Environment": True} if environment_available() else {}), "envCheckSupported": True, "moduleScanSupported": True, "moduleRealtimeSupported": True, "voiceBatch": cloud_agent.os.name == "nt", "dialogueBarge": cloud_agent.os.name == "nt", "dialogueNoise": cloud_agent.os.name == "nt",
                                                            "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                                                            "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
                                                            "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT),
@@ -120,13 +121,13 @@ def test_startup_adb_failure_recovers_in_same_session(tmp_path, monkeypatch):
     cloud_agent.main()
 
     assert reports == [
-        {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, "envCheckSupported": True, "moduleScanSupported": True, "moduleRealtimeSupported": True,
+        {"deviceOk": False, "detail": "ADB 正在启动", "s50Ip": None, **({"s50Environment": True} if environment_available() else {}), "envCheckSupported": True, "moduleScanSupported": True, "moduleRealtimeSupported": True,
          "voiceBatch": cloud_agent.os.name == "nt", "dialogueBarge": cloud_agent.os.name == "nt", "dialogueNoise": cloud_agent.os.name == "nt",
          "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
          "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
          "backgroundS50": cloud_agent.background_available(cloud_agent.REPO_ROOT),
          "backgroundS50FixedRate": cloud_agent.background_available(cloud_agent.REPO_ROOT, fixed_rate=True)},
-        {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, "envCheckSupported": True, "moduleScanSupported": True, "moduleRealtimeSupported": True,
+        {"deviceOk": True, "detail": "已连接", "s50Ip": device_ip, **({"s50Environment": True} if environment_available() else {}), "envCheckSupported": True, "moduleScanSupported": True, "moduleRealtimeSupported": True,
          "voiceBatch": cloud_agent.os.name == "nt", "dialogueBarge": cloud_agent.os.name == "nt", "dialogueNoise": cloud_agent.os.name == "nt",
          "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
          "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,
@@ -168,7 +169,7 @@ def test_active_worker_reports_offline_s50_without_reconnecting(tmp_path, monkey
     job = {"id": "job_test", "claimId": "test"}
 
     assert cloud_agent.monitor_worker(Client(), job, tmp_path, worker, set()) is False
-    assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, "envCheckSupported": True, "moduleScanSupported": True, "moduleRealtimeSupported": True,
+    assert messages == [{"deviceOk": False, "detail": "S50 ADB 未连接", "s50Ip": None, **({"s50Environment": True} if environment_available() else {}), "envCheckSupported": True, "moduleScanSupported": True, "moduleRealtimeSupported": True,
                          "voiceBatch": cloud_agent.os.name == "nt", "dialogueBarge": cloud_agent.os.name == "nt", "dialogueNoise": cloud_agent.os.name == "nt",
                          "voiceprintBatch": cloud_agent.os.name == "nt" and (cloud_agent.REPO_ROOT / "artifacts" / "voiceprints").is_dir(),
                          "agentTask": True, "agentTaskCoverage": True, "agentTaskOptions": True, "wakeCheckControl": True, "resumableRun": True, "liveExperience": True, "assistantUpdateSupported": True,

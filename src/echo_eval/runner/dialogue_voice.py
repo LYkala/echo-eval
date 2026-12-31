@@ -1343,7 +1343,13 @@ def capture_case(args, case, index, directory, seen_wakes, require_identity, bef
                 except (AdbError, ValueError, OSError, subprocess.TimeoutExpired):
                     pass
             if inherited_wake is None:
-                time.sleep(0.35)
+                # Sample before the wake sound. Do not move a follow-up or
+                # planned interruption, or use the preceding reply as a floor.
+                if not barge and not next_barge:
+                    result["pre_roll_ms"] = 850
+                    time.sleep(.85)
+                else:
+                    time.sleep(.35)
                 start = stream.mark()
             else:
                 start = len(stream.items)

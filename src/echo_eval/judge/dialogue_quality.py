@@ -30,6 +30,8 @@ from echo_eval.judge.dialogue_mos_gateway import environment_profile, submit_aud
 from echo_eval.judge.dialogue_timing import turn_timing
 from echo_eval.judge import dialogue_session_mos as session_mos
 from echo_eval.judge import dialogue_health, dialogue_supplementary, dialogue_transcription
+from echo_eval.judge import dialogue_reply_audio, dialogue_environment
+from echo_eval.judge import dialogue_checkpoint, dialogue_metric_progress
 from echo_eval.judge.dialogue_reply_tail import mos_input
 from echo_eval.judge.dialogue_segment import segment_clip
 from echo_eval.judge import dialogue_qa, dialogue_stop, dialogue_mos_result as speech_mos
@@ -148,15 +150,27 @@ def evaluate(kind, model, data, old, audio=None):
     elif audio is not None:
         digest.update(audio)
     key = digest.hexdigest()
+    journal = dialogue_checkpoint.current.get()
+    name = "transcript_content" if kind == "text" and data.get("answer_source") == "local_transcription" else kind
     # The latest recovery and the original batch may have finished different
     # metrics. Only reuse a result for this exact prompt, model and input.
     for candidate in old if isinstance(old, tuple) else (old,):
+        if (isinstance(candidate, dict) and candidate.get("status") == "skipped"
+                and candidate.get("fingerprint") == key and candidate.get("model_skip") is True):
+            if journal is not None:
+                journal.reused.add(name)
+            return candidate
         if (isinstance(candidate, dict) and candidate.get("status") == "scored"
                 and candidate.get("fingerprint") == key and type(candidate.get("score")) in (int, float)
                 and (0 <= candidate["score"] <= 100 if kind == "text" else 1 <= candidate["score"] <= 5)):
+            if journal is not None:
+                journal.reused.add(name)
             return candidate
     if audio is not None and model.get("_audio_rejected"):
         return dict(status="unsupported_audio", reason="网关明确拒绝该模型的音频输入", model=model["model_id"])
+    if journal is not None and not journal.begin(name, key):
+        return dict(status="error", error_code="outcome_unknown", fingerprint=key,
+                    reason="上次送评未保存回执，请先核对服务端结果，已暂停自动重发")
     attempts = 0
     mos_retry = None
     retries = []
@@ -165,6 +179,8 @@ def evaluate(kind, model, data, old, audio=None):
             attempts += 1
             try:
                 result = request_score(model, kind, data, audio, retry_format=mos_retry in speech_mos.FORMAT_ERRORS)
+                if result.get("status") == "skipped":
+                    result = dict(result, model_skip=True)
                 break
             except speech_mos.MosResponseError as exc:
                 if (audio is None or mos_retry or attempts >= 3
@@ -182,10 +198,20 @@ def evaluate(kind, model, data, old, audio=None):
                 transient = (int(code[1]) in {408, 429, 500, 502, 503, 504} if code else
                              isinstance(exc.__cause__, (OSError, IncompleteRead))
                              or type(exc.__cause__).__name__ in {"APIConnectionError", "APITimeoutError"})
+                if journal and not code and (transient or str(exc) in ("音频模型请求超时", "音频模型网络传输失败")):
+                    result = dict(status="error", error_code="outcome_unknown", request_sent=True,
+                                  reason="评分连接中断或超时，回执待查，已停止自动重发")
+                    break
                 if not transient or attempts >= 3:
                     raise
                 retries.append("http_" + code[1] if code else "network")
                 time.sleep(2 ** (attempts - 1))
+            except (TimeoutError, ConnectionError, IncompleteRead):
+                if not journal:
+                    raise
+                result = dict(status="error", error_code="outcome_unknown", request_sent=True,
+                              reason="未收到评分回执，核对结果前不自动重发")
+                break
     except JudgeClientError as exc:
         # Provider messages may echo credentials or input audio. Persist only a safe category.
         message = str(exc)
@@ -218,9 +244,10 @@ def metric_error(name, exc):
     return dict(status="error", reason=f"{name}计算异常（{type(exc).__name__}）")
 
 
-def evaluate_metric(kind, *args):
+def evaluate_metric(kind, *args, journal=None):
     try:
-        return evaluate(kind, *args)
+        with dialogue_checkpoint.tracking(journal):
+            return evaluate(kind, *args)
     except MemoryError:
         raise
     except Exception as exc:
@@ -228,9 +255,11 @@ def evaluate_metric(kind, *args):
 
 
 def score_segment(directory, meta, events, record, dest, model, old, original, *,
-                  archive=None, replay_mode=None, report_only=False, preview=None):
+                  archive=None, replay_mode=None, report_only=False, preview=None, journal=None):
     """A separate, audio-only fallback. Never replace a whole-turn model failure."""
     whole = record["mos"]
+    if meta.get("review_only"):
+        return dict(missing("本轮仅复核录音"), eligible=False)
     if whole.get("end_basis") or whole.get("status") != "skipped":
         return dict(missing("已有整段播报切片或评分记录"), eligible=False)
     if not record["played"] or record.get("interrupted_caption") or record["timing"].get("status") == "error":
@@ -281,7 +310,8 @@ def score_segment(directory, meta, events, record, dest, model, old, original, *
     if preview:
         preview(dict(status="pending", reason="等待片段音质评分", **info))
     data = {"片段起点(ms)": info["start_ms"], "片段终点(ms)": info["end_ms"]}
-    result = evaluate_metric("segment_mos", model, data, (previous, original.get("segment_mos")), wav)
+    result = evaluate_metric("segment_mos", model, data, (previous, original.get("segment_mos")), wav,
+                             journal=journal)
     return with_current_bounds(result)
 
 
@@ -293,10 +323,10 @@ def cached_score(path):
         value = retry_windows_file_access(lambda: read_json(path))
     except ValueError:
         return {}
-    return value if isinstance(value, dict) else {}
+    return dialogue_checkpoint.restore(value) if isinstance(value, dict) else {}
 
 
-def score_session(directories, records, model, dest, cached, fallback=None, retain_clips=True):
+def score_session(directories, records, model, dest, cached, fallback=None, retain_clips=True, retry_unknown=False):
     case = records[0]["case_id"]
     old = cached_score(cached)
     if old.get("case_id") != case or old.get("rounds") != len(records):
@@ -307,6 +337,8 @@ def score_session(directories, records, model, dest, cached, fallback=None, reta
         original = cached_score(fallback)
         if original.get("case_id") == case and original.get("rounds") == len(records):
             old = old, original
+    journal = dialogue_checkpoint.Journal(dest/"session.json", {}, {}, write_atomic,
+                                          original=fallback.parent if fallback else None, retry=retry_unknown)
     try:
         audio, info = session_mos.session_audio(directories, records)
         data = {"turns":[{"question":r["question"],"reply":r["reply"]} for r in records[:info["actual_rounds"]]],
@@ -324,14 +356,17 @@ def score_session(directories, records, model, dest, cached, fallback=None, reta
         if retain_clips:
             with open_report(dest/"session.wav", binary=True) as tmp:
                 tmp.write(audio)
-        result = evaluate_metric("e2e_mos", model, data, old, transmitted)
+        result = dict(evaluate_metric("e2e_mos", model, data, old, transmitted, journal=journal))
+        if journal.reused:
+            result["reused"] = True
         result.update(encoding=encoding, **info)
         if retain_clips:
             result["clip"] = "session.wav"
     except (ValueError, OSError, EOFError, wave.Error) as exc:
         result = missing(str(exc))
     result.update(case_id=case, rounds=len(records))
-    write_atomic(dest/"session.json", result)
+    journal.record = result
+    journal.save(final=True)
     return result
 
 
@@ -383,7 +418,7 @@ def recover_session(case_dir, dest, model):
                 # The model must rely on the audio when no verified caption exists.
                 record = dict(case_id=ident, turn=m["turn"], question=m.get("expected_text") or "", reply="")
             records.append(record)
-        return score_session(directories, records, model, dest, dest/"session.json")
+        return score_session(directories, records, model, dest, dest/"session.json", original/"session.json")
 
 
 def recover_batch_sessions(batch, out, model):
@@ -425,8 +460,10 @@ def recover_batch_sessions(batch, out, model):
         return summary
 
 
-def publish(out, records, planned, state, *, recovery=None, replay_mode=None):
+def publish(out, records, planned, state, *, recovery=None, replay_mode=None, paired_metadata=None):
     summary = dict(state=state, planned_rounds=planned, processed_rounds=len(records), asr={})
+    if paired_metadata:
+        summary.update({key:paired_metadata[key] for key in ("evidence_source","audio_import_issues","recording_options")})
     if replay_mode:
         summary["report_mode"] = replay_mode
     if recovery:
@@ -500,6 +537,14 @@ def publish(out, records, planned, state, *, recovery=None, replay_mode=None):
     supplemental = dialogue_supplementary.summary(played)
     if supplemental:
         summary["supplementary"] = supplemental
+    if any("metric_options" in r for r in records):
+        metric_counts = dialogue_metric_progress.aggregate(records)
+        if metric_counts:
+            summary["metric_progress"] = metric_counts
+    for key, module in (("reply_audio", dialogue_reply_audio), ("environment", dialogue_environment)):
+        result = module.aggregate(played)
+        if result:
+            summary[key] = result
     retried = [r[k] for r in records for k in (*PROMPTS, "transcript_content")
                if type(r.get(k, {}).get("attempts")) is int and r[k]["attempts"] > 1]
     summary["metric_retries"] = dict(attempted=len(retried), recovered=sum(s["status"] == "scored" for s in retried))
@@ -603,12 +648,77 @@ def _resume_directory(batch, out, locks):
         write_atomic(marker, {"batch":str(source)})
 
 
+def prepare_turn_audio(d, meta, r, risk, original_reply, audio_caption, playback, with_qa):
+    """Observe the turn and cut once, before consulting any model or cache.
+
+    A verified linked output can feed the recognizer even if QA did not
+    complete. Keep the original, narrower gates for charging a MOS request.
+    """
+    owner = meta.get("attribution") or {}
+    linked = (r["played"] and not meta.get("planned_interruption")
+              and not meta.get("context_reset_at") and meta.get("match_status") == "matched" and meta.get("tts_first_output")
+              and not owner.get("reply_reassigned") and not owner.get("reply_source_turns")
+              and owner.get("status") != "uncertain" and not meta.get("reply_interrupted")
+              and meta.get("recording_end_reason") != "interrupted_reply_ready")
+    # A clean, isolated acoustic reply may be assessed without a
+    # device transcript. Never use it to upgrade a QA verdict.
+    acoustic = bool(r["timing"].get("acoustic_clip_ready") and r["played"]
+                    and not r["interrupted_caption"] and not meta.get("planned_interruption")
+                    and not meta.get("context_reset_at") and not meta.get("reply_interrupted")
+                    and not owner.get("reply_reassigned") and not owner.get("reply_source_turns")
+                    and owner.get("status") != "uncertain"
+                    and meta.get("recording_end_reason") != "interrupted_reply_ready")
+    audio_only = not (original_reply or audio_caption) or (acoustic and not linked)
+    if audio_only:
+        can_cut = acoustic or bool(linked and playback == "成功" and not r["interrupted_caption"])
+    else:
+        can_cut = acoustic or not with_qa or (linked and dialogue_qa.playback_confirmed(meta, r["timing"]))
+    levels = []
+    if r["played"]:
+        try:
+            levels = dialogue_environment.read_raw_levels(d)
+            r["environment"] = dialogue_environment.inspect_environment(
+                d, meta, dict(r["timing"], recording_risk=risk), raw_levels=levels)
+        except MemoryError:
+            raise
+        except Exception:
+            r["environment"] = dict(version=1, status="unavailable", events=[],
+                                    reason="未取得可分析的声学环境数据")
+        try:
+            r["reply_audio"] = dialogue_reply_audio.observe(meta, r, levels)
+        except MemoryError:
+            raise
+        except Exception:
+            r["reply_audio"] = dict(version=1, status="unavailable", source="microphone.wav",
+                                   capture_status="unknown", reply_end="unknown", reason="录音边界复核异常")
+    # One cut, independent of whether either model is enabled.
+    cut, cut_issue = None, None
+    confirmed_output = (linked and r["timing"].get("recording_status") == "speech"
+                        and dialogue_qa.playback_confirmed(meta, r["timing"])
+                        and not r["interrupted_caption"] and not (r.get("reply_audio") or {}).get("risk"))
+    if (can_cut or confirmed_output) and r["played"]:
+        try:
+            cut = scored_clip(d, meta, r["timing"])
+            dialogue_reply_audio.attach(r, cut[1], levels, wav=cut[0], review=meta.get("review_only"))
+        except (ValueError, OSError, EOFError, wave.Error) as exc:
+            cut_issue = missing(str(exc))
+        except MemoryError:
+            raise
+        except Exception as exc:
+            cut_issue = metric_error("播报切分", exc)
+    return cut, cut_issue, levels, audio_only, can_cut and not meta.get("review_only")
+
+
 def score_batch(batch, out, config, audio_profile, text_profile, follow=False, report_only=False,
                 resume=False, *, archived_rows=None, replay_mode=None, local_transcription=False,
-                paired_metrics=frozenset()):
+                paired_metrics=frozenset(), retry_unknown=False, paired_resume=False, paired_metadata=None):
     # A WAV import can opt in to either judge independently. In particular,
     # allowing a text request never authorizes sending the underlying audio.
     paired = replay_mode == "paired"
+    if paired_resume and (replay_mode not in ("paired","offline") or follow or report_only or resume or archived_rows):
+        raise ValueError("纯录音补算模式无效")
+    if retry_unknown and not paired_resume and (not resume or replay_mode or report_only or follow):
+        raise ValueError("核对回执后仅可通过手动 --resume 明确重试")
     if paired or paired_metrics:
         if (not paired or not paired_metrics or not paired_metrics <= {"mos", "text"}
                 or ("text" in paired_metrics and not local_transcription)
@@ -622,6 +732,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
         recognizer = dialogue_transcription.configured()
         if local_transcription and recognizer is None:
             raise ValueError("请先设置本机转写程序 ECHO_EVAL_REPLY_RECOGNIZER")
+    allow_content = "text" in paired_metrics or (
+        replay_mode is None and os.environ.get("ECHO_EVAL_SCORE_LOCAL_REPLY") == "1")
     if resume and (follow or report_only):
         raise ValueError("手动补算不能与实时采集或仅生成报告同时启用")
     with ExitStack() as locks:
@@ -823,12 +935,6 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     elif not reply and pending_end:
                         r["reply_anomaly"] = "播完未确认，未取得可评分的完整字幕"
                     caption_hash = hashlib.sha256(audio_caption.encode()).hexdigest() if audio_caption else None
-                    owner = meta.get("attribution") or {}
-                    linked = (r["played"] and not meta.get("planned_interruption")
-                              and not meta.get("context_reset_at") and meta.get("match_status") == "matched" and meta.get("tts_first_output")
-                              and not owner.get("reply_reassigned") and not owner.get("reply_source_turns")
-                              and owner.get("status") != "uncertain" and not meta.get("reply_interrupted")
-                              and meta.get("recording_end_reason") != "interrupted_reply_ready")
                     text_error = None
                     try:
                         evidence = text_evidence(meta, r, events)
@@ -840,20 +946,20 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                                         standalone=False, inferred=False, without_output=False)
                     r["text_evidence"] = evidence
                     text_ok = evidence["eligible"]
-                    # A clean, isolated acoustic reply may be assessed without a
-                    # device transcript. Never use it to upgrade a QA verdict.
-                    acoustic = bool(r["timing"].get("acoustic_clip_ready") and r["played"]
-                                    and not r["interrupted_caption"] and not meta.get("planned_interruption")
-                                    and not meta.get("context_reset_at") and not meta.get("reply_interrupted")
-                                    and not owner.get("reply_reassigned") and not owner.get("reply_source_turns")
-                                    and owner.get("status") != "uncertain"
-                                    and meta.get("recording_end_reason") != "interrupted_reply_ready")
-                    audio_only = not (original_reply or audio_caption) or (acoustic and not linked)
-                    if audio_only:
-                        mos_ok = acoustic or bool(linked and playback == "成功" and not r["interrupted_caption"])
-                    else:
-                        mos_ok = acoustic or not with_qa or (linked and dialogue_qa.playback_confirmed(meta, r["timing"]))
+                    cut, cut_issue, levels, audio_only, mos_ok = prepare_turn_audio(
+                        d, meta, r, risk, original_reply, audio_caption, playback, with_qa)
+                    r["metric_options"] = dict(text=not skip_standard, mos=allow_mos,
+                                               e2e_mos=not skip_standard,
+                                               transcription=recognizer is not None,
+                                               transcript_content=recognizer is not None and allow_content)
+                    r["mos_eligible"] = bool(cut and mos_ok)
+                    try:
+                        r["transcription_eligible"] = bool(cut and dialogue_transcription.eligible(meta, r))
+                    except (KeyError, ValueError, TypeError, AttributeError):
+                        r["transcription_eligible"] = False
                     if report_only:
+                        if isinstance(old.get("metric_options"), dict):
+                            r["metric_options"] = old["metric_options"]
                         if old and (old.get("case_id"),old.get("turn")) != (case,turn):
                             raise ValueError(f"{d} 与已保存评分的轮次不符")
                         for name in ("mos", "text"):
@@ -870,20 +976,33 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                                 same = same and audio_only and (old.get("mos") or {}).get("caption_source") == "audio_only"
                             elif name == "mos" and not original_reply:
                                 same = old.get("question")==r["question"] and bool(caption_hash) and (old.get("mos") or {}).get("caption_sha256")==caption_hash
+                            if name == "mos" and (old.get("reply_audio") or {}).get("clip_sha256"):
+                                same = same and bool(cut) and all(
+                                    old["reply_audio"].get(k) == r.get("reply_audio", {}).get(k)
+                                    for k in ("start_ms", "end_ms", "clip_sha256"))
                             r[name] = (old.get(name) if same else None) or missing("待评")
                         if mos_ok and r["mos"] is not old.get("mos"):
                             # Re-rendering a missing or stale full-turn score does not establish a failed cut.
                             r["segment_mos"] = dict(missing("缺少原整段切分记录"), eligible=False)
                         else:
                             r["segment_mos"] = score_segment(d, meta, events, r, dest, None, old, original, report_only=True)
-                        if mos_ok and old.get("transcription"):
-                            dialogue_supplementary.restore(r, meta, old, lambda: scored_clip(d, meta, r["timing"]))
+                        if cut and old.get("transcription"):
+                            dialogue_supplementary.restore(r, meta, old, lambda: cut)
+                        if r["segment_mos"].get("eligible"):
+                            dialogue_reply_audio.attach(r, r["segment_mos"], levels, segment=True)
                         if r["played"]:
                             r["platform_health"] = dialogue_health.inspect_turn(d, meta, r, risk)
+                        r["metric_reused"] = [k for k in dialogue_checkpoint.FIELDS
+                                              if r.get(k, {}).get("status") in ("scored", "transcribed")]
                         write_atomic(path, r)
                         records.append(r)
                         continue
                     archive = archived_rows.for_turn(r) if archived_rows is not None else {}
+                    journal = dialogue_checkpoint.Journal(
+                        path, r, old, write_atomic, original=batch/"quality"/d.relative_to(batch) if resume else None,
+                        retry=retry_unknown)
+                    if not skip_standard or recognizer is not None or allow_mos:
+                        journal.save()
                     if text_ok and "text" in archive:
                         r["text"] = archive["text"]
                     elif text_ok and skip_standard:
@@ -897,18 +1016,28 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             data.update(history=[], standalone=True)
                         if meta.get("expected_answer"):
                             data["expected_answer"] = meta["expected_answer"]
-                        r["text"] = evaluate_metric("text",models["text"],data,(old.get("text"),original.get("text")))
+                        r["text"] = evaluate_metric("text",models["text"],data,(old.get("text"),original.get("text")),
+                                                    journal=journal)
                     else:
                         r["text"] = text_error or missing(evidence["reason"])
-                    write_atomic(path,dict(r,mos=old.get("mos",{}),segment_mos=old.get("segment_mos",{})))
-                    whole_wav = None
+                    if not skip_standard or recognizer is not None or allow_mos:
+                        journal.save()
+                    if cut and recognizer is not None and not meta.get("review_only"):
+                        # Make the recognizer independent of MOS configuration, request
+                        # latency, and failure to save the optional playback file.
+                        dialogue_supplementary.assess(r, meta, cut[0], recognizer, None, old, original)
+                        journal.save()
                     if "mos" in archive:
                         r["mos"] = archive["mos"]
+                    elif meta.get("review_only"):
+                        r["mos"] = missing("本轮仅复核录音")
                     elif not mos_ok:
                         r["mos"] = missing("缺少可归属的播报字幕" if not (original_reply or audio_caption) else "播完未确认或归属不明")
+                    elif not cut:
+                        r["mos"] = cut_issue or missing("本轮没有可用录音")
                     else:
                         try:
-                            wav,bounds = scored_clip(d,meta,r["timing"])
+                            wav,bounds = cut[0],dict(cut[1])
                             if retain_clips:
                                 with open_report(dest/"reply.wav", binary=True) as tmp:
                                     tmp.write(wav)
@@ -923,12 +1052,12 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                                 bounds["caption_source"] = "window_partial"
                                 bounds["caption_sha256"] = caption_hash
                             if allow_mos:
-                                r["mos"] = evaluate_metric("mos",models["mos"],payload,(old.get("mos"),original.get("mos")),wav)
+                                r["mos"] = dict(evaluate_metric("mos",models["mos"],payload,
+                                                               (old.get("mos"),original.get("mos")),wav,
+                                                               journal=journal))
                             else:
                                 r["mos"] = missing("未启用录音音质评分" if paired else "离线复算未调用音质模型")
                             r["mos"].update(**bounds)
-                            if recognizer is not None:
-                                whole_wav = wav
                             if retain_clips:
                                 r["mos"]["clip"] = "reply.wav"
                         except (ValueError,OSError,EOFError,wave.Error) as exc:
@@ -937,12 +1066,13 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             raise
                         except Exception as exc:
                             r["mos"] = metric_error("播报切分", exc)
-                    if whole_wav is not None:
-                        grade = None
-                        if "text" in paired_metrics or (replay_mode is None and os.environ.get("ECHO_EVAL_SCORE_LOCAL_REPLY") == "1"):
-                            def grade(payload, previous_scores):
-                                return evaluate_metric("text", models["text"], payload, previous_scores)
-                        dialogue_supplementary.assess(r, meta, whole_wav, recognizer, grade, old, original)
+                    if allow_mos:
+                        journal.save()
+                    if allow_content and r.get("transcription", {}).get("status") == "transcribed":
+                        def grade(payload, previous_scores):
+                            return evaluate_metric("text", models["text"], payload, previous_scores, journal=journal)
+                        dialogue_supplementary.score_content(r, meta, grade, old, original)
+                        journal.save()
 
                     def preview_segment(pending):
                         publish(out, [*records, dict(r, segment_mos=pending)], planned, "running", recovery=recovery)
@@ -950,10 +1080,12 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     r["segment_mos"] = score_segment(
                         d, meta, events, r, dest, models.get("mos"), old, original,
                         archive=archived_rows, replay_mode=replay_mode if allow_mos else "offline",
-                        preview=preview_segment if follow else None)
+                        preview=preview_segment if follow else None, journal=journal)
+                    if r["segment_mos"].get("eligible"):
+                        dialogue_reply_audio.attach(r, r["segment_mos"], levels, segment=True)
                     if r["played"]:
                         r["platform_health"] = dialogue_health.inspect_turn(d, meta, r, risk)
-                    write_atomic(path,r)
+                    journal.save(final=True)
                     history.append({"question":r["question"],"answer":reply if text_ok else None})
                     records.append(r)
                     progress()
@@ -973,7 +1105,7 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     else:
                         case_records[0]["e2e_mos"] = score_session(
                             directories, case_records, models.get("mos"), case_out, saved, original_session if resume else None,
-                            retain_clips)
+                            retain_clips, retry_unknown)
                 except (MemoryError, OSError):
                     raise
                 except Exception as exc:
@@ -995,7 +1127,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
             if type(expected) is int and played != expected:
                 publish(out, records, planned, "interrupted", recovery=recovery)
                 raise RuntimeError(f"已播放 {expected} 轮，评分记录中有 {played} 轮播放，需检查采集证据")
-        return publish(out,records,planned,"completed", recovery=recovery, replay_mode=replay_mode)
+        return publish(out,records,planned,"completed", recovery=recovery, replay_mode=replay_mode,
+                       paired_metadata=paired_metadata)
 
 
 def default_config():
@@ -1096,6 +1229,8 @@ def add_score_arguments(parser):
     parser.add_argument("--model-config",type=Path,default=default_config())
     parser.add_argument("--audio-profile",default=os.environ.get("ECHO_EVAL_AUDIO_PROFILE","voxtest-mos"))
     parser.add_argument("--text-profile",default=os.environ.get("ECHO_EVAL_TEXT_PROFILE","vl_eval"))
+    parser.add_argument("--retry-uncertain-requests", action="store_true",
+                        help="仅限 --resume。核对未取得回执的请求后允许重发，可能重复计费")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--follow", action="store_true", help=argparse.SUPPRESS)
     modes.add_argument("--resume", action="store_true", help="从已有证据补算，复用匹配的已评分项，输出到独立目录")
@@ -1105,6 +1240,9 @@ def add_score_arguments(parser):
 
 def run_score(args):
     try:
+        retry_unknown = getattr(args, "retry_uncertain_requests", False)
+        if retry_unknown and not getattr(args, "resume", False):
+            raise ValueError("--retry-uncertain-requests 必须配合 --resume")
         if getattr(args, "sessions_only", False):
             summary = recover_batch_sessions(args.batch, args.output or args.batch/"session-recovery",
                                              configured(args.model_config,args.audio_profile))
@@ -1113,7 +1251,7 @@ def run_score(args):
         resume = getattr(args,"resume",False)
         out = args.output or args.batch/("quality-recovery" if resume else "quality")
         summary = score_batch(args.batch,out,args.model_config,args.audio_profile,args.text_profile,
-                              args.follow,args.report_only,resume=resume)
+                              args.follow,args.report_only,resume=resume,retry_unknown=retry_unknown)
     except (RuntimeError,ValueError,OSError) as exc:
         print(str(exc),file=sys.stderr)
         return 2

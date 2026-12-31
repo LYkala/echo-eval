@@ -7,6 +7,8 @@ import { Button } from "@/components/ui/button";
 import { VoicePlatformHealth } from "./voice-platform-health";
 import { VoiceSegmentMos } from "./voice-segment-mos";
 import { VoiceSupplementary } from "./voice-supplementary";
+import { VoiceRecordingSummary } from "./voice-recording-summary";
+import { VoiceMetricProgress } from "./voice-metric-progress";
 
 const modes = {offline:"离线复算", missing:"补算缺失指标", full:"重新评分"} as const;
 const descriptions = {
@@ -32,8 +34,10 @@ function Report({run, url}: {run: Replay; url: string}) {
         {run.invalidEvidence ? "请核对采集清单、已上传的逐轮证据和输出目录权限。" : "请检查服务器 Python 环境和模型配置。"}原报告已保留。</p>}
       {run.status === "completed" && <>
         <VoicePlatformHealth health={run.health} />
+        <VoiceMetricProgress metricProgress={run.metricProgress} />
         <VoiceSegmentMos segment={run.segment} retries={run.retries} />
         <VoiceSupplementary supplementary={run.supplementary} />
+        <VoiceRecordingSummary recording={run.recording} environment={run.environment} />
       </>}
       {run.status === "completed" && (
         <div className="flex flex-wrap gap-4 text-primary">

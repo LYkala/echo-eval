@@ -6,6 +6,7 @@ import { reviewCaption } from "./dialogue-caption-review";
 import { readOriginal } from "./dialogue-original";
 import { keyLog, type LogMeta } from "./dialogue-key-log";
 import { voiceReportRows } from "./voice-report-csv";
+import { recordingDetails } from "./voice-recording";
 import { latencyStatistics } from "./latency-statistics";
 
 export const turnMetricNames = ["ASR 字符准确率", "ASR 首字时延（ms）", "端到端首音时延（ms）",
@@ -45,6 +46,26 @@ function caseRows(file: string, caseId: string) {
     if (row[0] === caseId) result.set(Number(row[1]), Object.fromEntries(headers.map((key, col) => [key, row[col] ?? ""])));
   }
   return result;
+}
+
+// Read the uploaded CSV once for the attempt. A case page can display all
+// attempts, so link to both the attempt and the specific turn being reviewed.
+export function recordingReviews(dir: string, caseIds: Set<string>) {
+  const reviews = [];
+  for (const { headers, row } of voiceReportRows(path.join(dir, "batch", "quality", "turns.csv"))) {
+    const turn = Number(row[1]);
+    if (headers.length !== row.length || !caseIds.has(row[0]) || !Number.isSafeInteger(turn) || turn < 1) continue;
+    const details = recordingDetails({
+      "回复录音证据 JSON": row[headers.indexOf("回复录音证据 JSON")],
+      "现场环境诊断 JSON": row[headers.indexOf("现场环境诊断 JSON")],
+    });
+    if (!details?.reply?.review && !details?.environment?.warning) continue;
+    const labels = details.environment?.events.map(event => event.label) ?? [];
+    if (details.environment?.warning && !labels.length) labels.push("现场告警");
+    if (details.reply?.review) labels.unshift(details.reply.status);
+    reviews.push({ caseId: row[0], turn, labels });
+  }
+  return reviews;
 }
 
 type Capture = LogMeta & {

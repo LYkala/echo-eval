@@ -1,5 +1,6 @@
 """Render turn metrics and one MOS per dialogue session."""
 import csv
+import json
 from contextlib import contextmanager
 from html import escape
 from pathlib import Path
@@ -8,6 +9,7 @@ from tempfile import NamedTemporaryFile
 from echo_eval.file_access import retry_windows_file_access
 from echo_eval.judge import dialogue_asr_tail, dialogue_health, dialogue_qa, dialogue_mos_result as speech_mos
 from echo_eval.judge import dialogue_supplementary as supplement
+from echo_eval.judge import dialogue_reply_audio
 from echo_eval.judge.dialogue_evidence import units
 from echo_eval.judge.dialogue_independent import CONTEXT_SCOPE, RECORDING_LABELS, STANDALONE_SCOPE
 from echo_eval.judge.dialogue_wer import edit_distance
@@ -221,6 +223,12 @@ def write_table(out, records, summary):
     segments = summary.get("segment_mos")
     health = summary.get("platform_health")
     extra_stats = summary.get("supplementary")
+    audio_summary = summary.get("reply_audio")
+    environment = summary.get("environment")
+
+    def diagnostic(record, name):
+        value = record.get(name)
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False) if value else ""
     extra_headers = ("文本可评", "文本评估范围", "文本跳过原因", "录音观察结果", "录音观察时长(ms)",
                      "录音判定依据", "独立切片就绪") if independent else ()
     with open_report(out / "turns.csv", encoding="utf-8-sig", newline="") as tmp:
@@ -232,7 +240,10 @@ def write_table(out, records, summary):
                          *(dialogue_asr_tail.COLUMNS if asr_tail else ()), *barge_details.values(),
                          *(f"波形候选 {name}(ms)" for name in wave_fields.values()), *noise_fields.values(), *extra_headers,
                          *(SEGMENT_COLUMNS if segments else ()), *(HEALTH_COLUMNS if health else ()),
-                         *(supplement.COLUMNS if extra_stats else ())])
+                         *(supplement.COLUMNS if extra_stats else ()),
+                         *(dialogue_reply_audio.COLUMNS if audio_summary else ()),
+                         *(("回复录音证据 JSON",) if audio_summary else ()),
+                         *(("现场环境诊断 JSON",) if environment else ())])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
             evidence = record.get("text_evidence") or {}
@@ -265,7 +276,10 @@ def write_table(out, records, summary):
                              *((record["timing"].get("waveform_review") or {}).get(key) for key in wave_fields),
                              *(record.get("noise_mix", {}).get(k) for k in noise_fields), *extra,
                              *(extra_segment if segments else ()), *(health_cells(record) if health else ()),
-                             *(supplement.cells(record) if extra_stats else ())])
+                             *(supplement.cells(record) if extra_stats else ()),
+                             *(dialogue_reply_audio.cells(record) if audio_summary else ()),
+                             *((diagnostic(record,"reply_audio"),) if audio_summary else ()),
+                             *((diagnostic(record,"environment"),) if environment else ())])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -406,6 +420,40 @@ def write_table(out, records, summary):
                     '单独统计，不计入设备 ASR、原文本均分或问答成功。</p>')
         for row, record in zip(rows, records):
             row[9] = " · ".join(filter(None, (row[9], supplement.note(record))))
+    if audio_summary:
+        totals = " · ".join(f'{label} {audio_summary["counts"].get(k,0)}' for k, label in dialogue_reply_audio.LABELS.items())
+        sdk += f"<h2>回复录音</h2><p>{totals}。录音区间不证明设备播完。候选只供复核。</p>"
+        for row, record in zip(rows, records):
+            a = record.get("reply_audio")
+            if not a:
+                continue
+            span = f' {a["start_ms"]}–{a["end_ms"]} ms' if "end_ms" in a else ""
+            row[9] = " · ".join(filter(None, (row[9], dialogue_reply_audio.LABELS[a["status"]]+span,
+                                               dialogue_reply_audio.END[a["reply_end"]], a.get("risk"))))
+    if environment:
+        sdk += (f'<h2>现场环境</h2><p>分析 {environment["analyzed"]} 轮，告警 {environment["warning"]} 轮。'
+                '现场电平差与合成信噪比分开统计，告警仅用于排查。</p>')
+        for row, record in zip(rows, records):
+            env = record.get("environment") or {}
+            notes = [f'{e["label"]} {e["start_ms"]}–{e["end_ms"]} ms · {e["advice"]}' for e in env.get("events", [])]
+            if env.get("noise_dbfs") is not None:
+                notes.insert(0, f'底噪 {env["noise_dbfs"]} dBFS')
+            row[9] = " · ".join(filter(None, (row[9], *notes)))
+    progress = summary.get("metric_progress")
+    if progress:
+        labels = {"asr":"设备 ASR", "first_audio_ms":"首音时延", "text":"字幕内容分",
+                  "mos":"整段音质", "segment_mos":"片段音质", "transcription":"本机转写",
+                  "transcript_content":"独立内容分", "e2e_mos":"整场音质（场）"}
+        sdk += ("<h2>分项结果</h2><p>按已播轮次统计，整场音质按场计。本机转写实得指取得文字。"
+                "复用和零分包含在实得中。待查回执的请求暂停自动重发。</p>"
+                "<section><table><thead>"+html_row(("指标","总数","可评","本次送评","实得","复用","零分",
+                                                     "失败","待查回执","跳过","未启用","进行中"), "th")+"</thead><tbody>")
+        for key, item in progress["metrics"].items():
+            sdk += html_row((labels[key], item["total"], item["eligible"],
+                             item["submitted"] if key not in ("asr", "first_audio_ms", "transcription") else None,
+                             item["scored"], item["reused"], item["zero"], item["failed"],
+                             item["reasons"].get("outcome_unknown", 0), item["skipped"], item["disabled"], item["pending"]))
+        sdk += "</tbody></table></section>"
     mode = summary.get("report_mode")
     if mode:
         label = {"offline": "离线复算，未调用模型", "missing": "补算缺失指标", "full": "重新评分",

@@ -59,6 +59,47 @@ class ReplyLevels:
         with self.lock:
             return len(self.blocks)
 
+    def _live_blocks(self, start):
+        with self.lock:
+            blocks = self.blocks[start:]
+        if self.error or not blocks or time.monotonic() - blocks[-1][2] > 1:
+            raise RuntimeError("麦克风未持续收到音频，请检查输入设备")
+        return blocks
+
+    def ambient_floor(self):
+        """Freeze the activity baseline before playing the prompt on a generic sound card."""
+        blocks = self._live_blocks(0)
+        # Ignore the first buffer while the input opens. A varying baseline
+        # (for example a wake chime) cannot safely calibrate the extension.
+        levels = sorted(rms for _, rms, _ in blocks[1:])
+        if len(levels) < 5:
+            return None
+        floor = levels[len(levels) // 4]
+        if levels[-2] > max(100, 3 * floor) or floor >= 8000:
+            return None
+        return floor
+
+    def activity_tail(self, start, floor):
+        """Return seconds since sustained activity, or None for no activity.
+
+        These are stop suggestions, never speaker identity or a device verdict.
+        Keep a newly started sound through the following buffer. A lone click
+        that already subsided must not count as a sustained response.
+        """
+        attack, release = max(100, 2.5 * floor), max(60, 1.5 * floor)
+        blocks = self._live_blocks(start)
+        quiet, run = None, 0
+        for duration, rms, _ in blocks:
+            if rms >= (release if run else attack):
+                run += duration
+                if run >= .2:
+                    quiet = 0
+            else:
+                run = 0
+            if quiet is not None and not run:
+                quiet += duration
+        return 0 if run else quiet
+
     def status(self, start):
         with self.lock:
             blocks = self.blocks[start:]

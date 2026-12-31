@@ -16,6 +16,10 @@ import { VoicePlatformHealth } from "./voice-platform-health";
 import { VoiceSegmentMos } from "./voice-segment-mos";
 import { VoiceSupplementary } from "./voice-supplementary";
 import { turnTranscription } from "./turn-transcription";
+import { recordingDetails } from "@/lib/voice-recording";
+import { VoiceRecordingSummary } from "./voice-recording-summary";
+import { VoiceMetricProgress } from "./voice-metric-progress";
+import { TurnRecording } from "./turn-recording";
 import { cloudMode } from "@/lib/cloud-mode";
 import { hasReplayEvidence, listReplays } from "@/lib/voice-replay";
 import {
@@ -26,7 +30,7 @@ import {
   voiceCaseDir,
   voiceReports,
 } from "@/lib/cloud-voice-reports";
-import { readCaptureSummary, readVoiceCase, turnMetricNames } from "@/lib/cloud-voice-turns";
+import { readCaptureSummary, readVoiceCase, recordingReviews, turnMetricNames } from "@/lib/cloud-voice-turns";
 import type { JobMeta } from "@/lib/jobs";
 
 function attemptsFor(job: JobMeta) {
@@ -217,6 +221,8 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
         );
         const metrics = overview ? [] : readDisplayMetrics(dir);
         const counts = readAttemptCoverage(dir);
+        const reviews = counts.recording || counts.environment
+          ? recordingReviews(dir, new Set(job.results.map(row => row.case_id))) : [];
         const { coverage, independent, segment, health, supplementary } = counts;
         const scoring = readVoiceScoring(dir, job.voiceScoringByAttempt?.[attempt]);
         const voiceprint = readVoiceprintDiagnostic(dir);
@@ -246,14 +252,28 @@ export function CloudVoiceResults({ job }: { job: JobMeta }) {
                   <p className="text-xs text-muted-foreground">本批原始口径 · 未取得完整的任务级问答统计</p>
                   <MetricGrid values={metrics} />
                 </>
-              ) : !independent && !segment && !supplementary && (!health || voiceprint?.noPlayback) && (
+              ) : !independent && !segment && !supplementary && !counts.recording && !counts.environment && !counts.metricProgress && (!health || voiceprint?.noPlayback) && (
                 <p className="text-sm text-muted-foreground">
                   {voiceprint?.noPlayback ? "本次未播放问句，无评分结果" : "等待主对话评分结果"}
                 </p>
               ))}
             <VoicePlatformHealth health={health} />
+            <VoiceMetricProgress metricProgress={counts.metricProgress} />
             <IndependentMetrics {...counts} />
             <VoiceSupplementary supplementary={supplementary} />
+            <VoiceRecordingSummary recording={counts.recording} environment={counts.environment} />
+            {reviews.length > 0 && <details className="text-sm">
+              <summary className="cursor-pointer text-primary">按轮回听告警与待复核候选（{reviews.length} 轮）</summary>
+              <ul className="mt-2 max-h-60 divide-y overflow-auto rounded-md border px-3">
+                {reviews.map(({ caseId, turn, labels }, i) => <li key={i} className="flex flex-wrap items-baseline gap-x-3 py-2">
+                  <a className="font-medium text-primary hover:underline"
+                    href={`/runs/${encodeURIComponent(job.id)}/cases/${encodeURIComponent(caseId)}#attempt-${attempt}-turn-${turn}`}>
+                    用例 {caseId} · 第 {turn} 轮
+                  </a>
+                  <span className="text-xs text-muted-foreground">{labels.join(" · ")}</span>
+                </li>)}
+              </ul>
+            </details>}
             {coverage.length > 0 && (
               <details className="text-sm">
                 <summary className="cursor-pointer">评分覆盖率与推定数量</summary>
@@ -557,17 +577,10 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                     <AudioLines className="size-4 text-primary" aria-hidden />
                     本轮录音
                   </h4>
-                  {turn.audio !== undefined ? (
-                    <audio
-                      className="w-full"
-                      controls
-                      preload={turn.n === 1 && attempt === attempts[0].attempt ? "metadata" : "none"}
-                      aria-label={`第 ${turn.n} 轮录音`}
-                      src={base + "microphone.wav?" + new URLSearchParams({ case: caseId, turn: turn.audio })}
-                    />
-                  ) : (
-                    <p className="text-sm text-muted-foreground">暂无本轮录音</p>
-                  )}
+                  <TurnRecording turn={turn.n} details={recordingDetails(turn.score)}
+                    preload={turn.n === 1 && attempt === attempts[0].attempt ? "metadata" : "none"}
+                    src={turn.audio === undefined ? undefined
+                      : base + "microphone.wav?" + new URLSearchParams({ case: caseId, turn: turn.audio })} />
                 </div>
                 <DialogueKeyLog log={turn.log} question={turn.question} input={turn.capturedAsr ?? turn.scoredAsr}
                   reply={reply}

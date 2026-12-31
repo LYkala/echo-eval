@@ -217,6 +217,11 @@ test("admin route runs the actual offline CLI and only serves the finished repor
   assert.equal(entry.health.captured,0);
   assert.equal(entry.health.issues.capture,1);
   assert.deepEqual(entry.health.models,{scored:0,failed:0,reused:0});
+  assert.equal(entry.recording.played,1);
+  assert.equal(entry.environment.unavailable,1);
+  assert.equal(entry.environment.analyzed,0);
+  assert.ok(entry.metricProgress.rows.length >= 7);
+  assert.ok(entry.metricProgress.rows.every(row => row.total === 1 && row.submitted === 0));
   const download = (file, auth=headers) => report(new Request(url+"/"+entry.id+"/"+file,{headers:auth}),
     {params:Promise.resolve({id,attempt:"1",run:entry.id,file})});
   assert.equal((await download("turns.html",{})).status,401);
@@ -224,7 +229,10 @@ test("admin route runs the actual offline CLI and only serves the finished repor
   assert.equal(html.status,200);
   assert.match(html.headers.get("Content-Security-Policy"), /sandbox/);
   assert.match(await html.text(),/case-test-1/);
-  assert.match(await (await download("turns.csv")).text(), /测试问题/);
+  const csv = await (await download("turns.csv")).text();
+  assert.match(csv, /测试问题/);
+  assert.match(csv, /回复录音证据 JSON/);
+  assert.match(csv, /现场环境诊断 JSON/);
   const review = await download("ASR待复核.csv");
   assert.equal(review.status,200);
   assert.ok(await review.text());

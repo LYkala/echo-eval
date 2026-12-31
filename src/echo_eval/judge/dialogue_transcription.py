@@ -106,15 +106,23 @@ def configured():
                       os.environ.get("ECHO_EVAL_REPLY_RECOGNIZER_REVISION", ""), windows_zh=builtin)
 
 
+def boundaries(record):
+    """Use independent audio evidence, with a read-only fallback for older reports."""
+    if "reply_audio" in record:
+        audio = record.get("reply_audio") or {}
+        return audio if audio.get("status") == "whole" and not audio.get("risk") else {}
+    return record.get("mos") or {}
+
+
 def eligible(meta, record):
     owner = meta.get("attribution") or {}
-    if (not record.get("played") or record.get("reply") or record.get("interrupted_caption")
+    if (meta.get("review_only") or not record.get("played") or record.get("reply") or record.get("interrupted_caption")
             or (record.get("text_evidence") or {}).get("eligible")
             or disrupted(meta) or meta.get("context_reset_at") or not _local_reply_allowed(meta)
             or meta.get("match_status") == "ambiguous" or owner.get("status") in ("uncertain", "review")
             or owner.get("mixed_finals") or (meta.get("asr_ownership") or {}).get("inferred")):
         return False
-    timing, clip = record.get("timing") or {}, record.get("mos") or {}
+    timing, clip = record.get("timing") or {}, boundaries(record)
     if (clip.get("source") != "microphone.wav" or not clip.get("end_basis")
             or clip.get("clip") not in (None, "reply.wav") or clip.get("eligible")
             or timing.get("recording_status") in ("unavailable", "no_speech")):
@@ -196,7 +204,9 @@ def transcribe(recognizer, wav, meta, record, previous=()):
     try:
         if not eligible(meta, record):
             return dict(result, reason="已有回复或缺少可独立归属的整段回复录音")
-        if not _valid_audio(wav, record["mos"]):
+        clip = boundaries(record)
+        if (not _valid_audio(wav, clip)
+                or ("clip_sha256" in clip and hashlib.sha256(wav).hexdigest() != clip["clip_sha256"])):
             return dict(result, reason="整段回复录音格式、时长或内容异常")
     except (OSError, EOFError, wave.Error, ValueError, TypeError, RuntimeError, KeyError, AttributeError):
         return dict(result, reason="整段回复录音或归属证据不可用")
