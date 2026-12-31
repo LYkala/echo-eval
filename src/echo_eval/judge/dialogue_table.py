@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from echo_eval.file_access import retry_windows_file_access
-from echo_eval.judge import dialogue_asr_tail, dialogue_qa, dialogue_mos_result as speech_mos
+from echo_eval.judge import dialogue_asr_tail, dialogue_health, dialogue_qa, dialogue_mos_result as speech_mos
 from echo_eval.judge.dialogue_evidence import units
 from echo_eval.judge.dialogue_independent import CONTEXT_SCOPE, RECORDING_LABELS, STANDALONE_SCOPE
 from echo_eval.judge.dialogue_wer import edit_distance
@@ -16,6 +16,7 @@ METRICS = ("ASR 字符准确率", "端到端首音时延（ms）", "文本回复
            "端到端 MOS（每场一次，5 分制）", "TTS 播报 MOS（5 分制）", "ASR 首字时延（ms）")
 HEADERS = ("用例 ID", "轮次", *METRICS, "ASR 评分原文", "备注")
 SEGMENT_SCORE = "片段 MOS（5 分制）"
+HEALTH_COLUMNS = ("纯录音导入", "音频文件完整", "有单轮指标", "平台排查项", "排查建议")
 SEGMENT_COLUMNS = (SEGMENT_SCORE, "片段可评", "片段起点(ms)", "片段终点(ms)", "片段切分",
                    "片段SHA256", "片段状态", "片段说明", "片段会话重建")
 SDK_INTERVALS = {"sdk_asr_ms": "上行首包到识别首字", "sdk_output_ms": "首次终稿到首个播放输出"}
@@ -178,6 +179,16 @@ def write_asr_review(out, records):
                                  ownership.get("evidence", {}).get("record_seq")])
 
 
+def health_cells(record):
+    health = record.get("platform_health")
+    if not health:
+        return [""] * len(HEALTH_COLUMNS)
+    issues = health["issues"]
+    labels = "、".join(dialogue_health.LABELS[k] for k in issues)
+    notes = " · ".join(dialogue_health.NOTES[code] for reasons in issues.values() for code in reasons)
+    return [*("是" if health[key] else "否" for key in ("audio_only", "captured", "measured")), labels, notes]
+
+
 def write_table(out, records, summary):
     write_asr_review(out, records)
     qa = summary.get("qa")
@@ -207,6 +218,7 @@ def write_table(out, records, summary):
                          "onset_candidate_ms": "首播至插话开口候选(ms)"}
     independent = summary.get("independent")
     segments = summary.get("segment_mos")
+    health = summary.get("platform_health")
     extra_headers = ("文本可评", "文本评估范围", "文本跳过原因", "录音观察结果", "录音观察时长(ms)",
                      "录音判定依据", "独立切片就绪") if independent else ()
     with open_report(out / "turns.csv", encoding="utf-8-sig", newline="") as tmp:
@@ -217,7 +229,7 @@ def write_table(out, records, summary):
                          *(dialogue_qa.VERDICT_COLUMNS if verdicts else ()),
                          *(dialogue_asr_tail.COLUMNS if asr_tail else ()), *barge_details.values(),
                          *(f"波形候选 {name}(ms)" for name in wave_fields.values()), *noise_fields.values(), *extra_headers,
-                         *(SEGMENT_COLUMNS if segments else ())])
+                         *(SEGMENT_COLUMNS if segments else ()), *(HEALTH_COLUMNS if health else ())])
         for row, record, pair in zip(rows, records, counts):
             asr = record["asr"]
             evidence = record.get("text_evidence") or {}
@@ -246,7 +258,7 @@ def write_table(out, records, summary):
                              *(record.get("barge", {}).get(key) for key in barge_details),
                              *((record["timing"].get("waveform_review") or {}).get(key) for key in wave_fields),
                              *(record.get("noise_mix", {}).get(k) for k in noise_fields), *extra,
-                             *(extra_segment if segments else ())])
+                             *(extra_segment if segments else ()), *(health_cells(record) if health else ())])
 
     def html_row(values, tag="td", row_id=None):
         anchor = f' id="{escape(row_id, quote=True)}"' if row_id else ""
@@ -364,6 +376,18 @@ def write_table(out, records, summary):
     retries = summary.get("metric_retries") or {}
     if retries.get("attempted"):
         sdk += f'<p>单项重试 {retries["attempted"]} 项，其中 {retries["recovered"]} 项已取得评分。</p>'
+    if health:
+        n, models = health["processed"], health["models"]
+        counts_text = " · ".join(f'{label} {health["issues"][k]} 轮' for k, label in dialogue_health.LABELS.items())
+        sdk += (f'<h2>平台健康</h2><p>已播 {health["played"]} 轮，已处理 {n} 轮，其中音频文件完整 {health["captured"]} 轮，'
+                f'有单轮指标 {health["measured"]} 轮，纯录音导入 {health["audio_only"]} 轮。零分计入有效指标。</p>'
+                f'<p>{counts_text}。排查项可重叠，仅提示复核方向。设备低分不算平台故障。</p>'
+                f'<p>模型成功 {models["scored"]} 项，失败 {models["failed"]} 项（含缓存中的原请求），'
+                f'另沿用历史报告 {models["reused"]} 项。跳过、未调用和重试次数不计入成功或失败项。</p>')
+        for row, record in zip(rows, records):
+            labels, notes = health_cells(record)[-2:]
+            if labels:
+                row[9] = " · ".join(filter(None, (row[9], labels, notes)))
     mode = summary.get("report_mode")
     if mode:
         label = {"offline": "离线复算，未调用模型", "missing": "补算缺失指标", "full": "重新评分"}[mode]

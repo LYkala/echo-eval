@@ -29,6 +29,7 @@ from echo_eval.judge.client import JudgeClientError, chat_vision
 from echo_eval.judge.dialogue_mos_gateway import environment_profile, submit_audio
 from echo_eval.judge.dialogue_timing import turn_timing
 from echo_eval.judge import dialogue_session_mos as session_mos
+from echo_eval.judge import dialogue_health
 from echo_eval.judge.dialogue_reply_tail import mos_input
 from echo_eval.judge.dialogue_segment import segment_clip
 from echo_eval.judge import dialogue_qa, dialogue_stop, dialogue_mos_result as speech_mos
@@ -496,6 +497,9 @@ def publish(out, records, planned, state, *, recovery=None, replay_mode=None):
         reused_mos=sum(bool(r["mos"].get("reused_from_report")) for r in played))
     summary["interim_only_count"] = sum(bool(r["asr"].get("interim_text")) for r in played)
     summary["processed_played_rounds"] = processed_played(played)
+    health = dialogue_health.aggregate(records)
+    if health is not None:
+        summary["platform_health"] = health
     summary["coverage"] = {}
     for key in ("asr","asr_first_ms","first_audio_ms","tail_to_output_ms","text","mos"):
         scored = [r for r in played if (dialogue_qa.timing_value(r, key) is not None if key.endswith("_ms")
@@ -511,9 +515,7 @@ def publish(out, records, planned, state, *, recovery=None, replay_mode=None):
 
 def processed_played(records):
     # The pending row is published before the model call for live preview.
-    return sum(r["text"]["status"] != "pending" and r["mos"]["status"] != "pending"
-               and r.get("segment_mos", {}).get("status") != "pending"
-               for r in records if r.get("played"))
+    return sum(1 for r in records if dialogue_health.processed(r))
 
 
 @contextmanager
@@ -719,6 +721,12 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                         raise
                     except Exception as exc:
                         r["timing"] = metric_error("时延", exc)
+                    risk = r["timing"].pop("recording_risk", None)
+                    if meta.get("evidence_source") == "audio_only" and meta.get("audio_import_issue"):
+                        code = meta["audio_import_issue"]
+                        reason = dialogue_health.AUDIO_IMPORT_MESSAGES.get(code) if isinstance(code, str) else None
+                        if reason:
+                            r["timing"].update(acoustic_reason=reason, recording_reason=reason, recording_status="unavailable")
                     if not reply and r["timing"].get("local_drain_quiet_ms"):
                         reply = drained_caption(meta, extended, r["timing"])
                         if reply:
@@ -832,6 +840,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             r["segment_mos"] = dict(missing("缺少原整段切分记录"), eligible=False)
                         else:
                             r["segment_mos"] = score_segment(d, meta, events, r, dest, None, old, original, report_only=True)
+                        if r["played"]:
+                            r["platform_health"] = dialogue_health.inspect_turn(d, meta, r, risk)
                         write_atomic(path, r)
                         records.append(r)
                         continue
@@ -891,6 +901,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                         d, meta, events, r, dest, models.get("mos"), old, original,
                         archive=archived_rows, replay_mode=replay_mode,
                         preview=preview_segment if follow else None)
+                    if r["played"]:
+                        r["platform_health"] = dialogue_health.inspect_turn(d, meta, r, risk)
                     write_atomic(path,r)
                     history.append({"question":r["question"],"answer":reply if text_ok else None})
                     records.append(r)

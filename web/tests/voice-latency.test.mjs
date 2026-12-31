@@ -48,6 +48,39 @@ test("each attempt separates text eligibility, inference, scoring and acoustic e
   assert.equal(readAttemptCoverage(dir).independent.text.scored, 4);
 });
 
+test("platform health separates processed turns, overlapping issues and model items", async t => {
+  const health = {
+    played: 8, processed: 6, captured: 4, measured: 5, audio_only: 3,
+    models: {scored: 8, failed: 2, reused: 3},
+    issues: {capture: 2, acoustic: 3, response: 4, scoring: 2, insufficient: 1},
+  };
+  const platform_health = {version: 1, ...health, path: "private",
+    models: {...health.models, raw: "private"}, issues: {...health.issues, reason: "private"}};
+  const summary = {independent, platform_health, processed_played_rounds: 6, metric_retries: {attempted: 2, recovered: 1}};
+  const {dir} = await report(t, summary);
+  const result = readAttemptCoverage(dir);
+  assert.deepEqual(result.health, health);
+  const file = path.join(dir, "batch", "quality", "summary.json");
+  for (const change of [
+    {version: 2}, {played: 9}, {played: 5}, {processed: 7}, {captured: 7}, {measured: -1}, {audio_only: "3"},
+    {models: null}, {models: {...health.models, failed: 0.5}}, {models: {...health.models, scored: Number.MAX_SAFE_INTEGER}},
+    {issues: []}, {issues: {...health.issues, capture: 7}}, {issues: {...health.issues, scoring: undefined}},
+  ]) {
+    await writeFile(file, JSON.stringify({...summary, platform_health: {...platform_health, ...change}}));
+    const current = readAttemptCoverage(dir);
+    assert.equal(current.health, undefined);
+    assert.deepEqual(current.retries, result.retries);
+    assert.deepEqual(current.independent, result.independent);
+  }
+  const pending = {
+    played: 1, processed: 0, captured: 0, measured: 0, audio_only: 0,
+    models: {scored: 0, failed: 0, reused: 0},
+    issues: {capture: 0, acoustic: 0, response: 0, scoring: 0, insufficient: 0},
+  };
+  await writeFile(file, JSON.stringify({platform_health: {version: 1, ...pending}}));
+  assert.deepEqual(readAttemptCoverage(dir).health, pending);
+});
+
 test("segment MOS and retries are independent of TTS and session coverage", async t => {
   const coverage = {mos: {scored: 1, total: 8, inferred: 0}, e2e_mos: {scored: 0, total: 2, inferred: 0}};
   const segment = {played: 8, eligible: 3, scored: 2, mean: 3.75, reset_eligible: 1, errors: 1};

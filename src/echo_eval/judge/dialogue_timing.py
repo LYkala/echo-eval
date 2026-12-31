@@ -684,7 +684,8 @@ def independent_audio(directory, meta, events, result, *, high_pass=False, pcm_l
     else:
         result["acoustic_reason"] = "首音已定位，回复尾界缺少静音或存在多段歧义"
         if unsupported and any(b-a > 150 for a,b in zip(active,active[1:])):
-            result.update(recording_status="uncertain", recording_reason="录音含多段分离的声音，回复归属不明")
+            result.update(recording_status="uncertain", recording_risk="multiple",
+                          recording_reason="录音含多段分离的声音，回复归属不明")
     if linked:
         # MOS needs a clean tail too. Do not use a second, unlinked output.
         if (owned == {token(o) for o in outputs}
@@ -875,6 +876,7 @@ def turn_timing(directory, meta, events):
             pass
         if retry.get("first_audio_ms") is not None:
             result.pop("acoustic_reason", None)
+            result.pop("recording_risk", None)
             result.update(retry)
             if result.get("asr_first_ms") is None:
                 _measure_first_text(meta, events, result)

@@ -118,27 +118,37 @@ test("spawn failure and incomplete report don't expose partial results or block 
   assert.equal(replayDownload(dir, first, "summary.json"),undefined);
 });
 
-test("only completed replays expose validated segment and retry counts", t => {
+test("only completed replays expose validated segment, retry and platform health counts", t => {
   const {root, dir, children} = setup(t);
   const id = startReplay(dir,"missing","python",root,{});
   const output = path.join(dir, "replays", id, "report");
   fs.mkdirSync(output);
   const segment = {played: 3, eligible: 2, scored: 1, mean: 4, reset_eligible: 2, errors: 0};
   const retries = {attempted: 3, recovered: 2};
+  const health = {
+    played: 3, processed: 3, captured: 3, measured: 2, audio_only: 0,
+    models: {scored: 3, failed: 1, reused: 2},
+    issues: {capture: 0, acoustic: 1, response: 0, scoring: 1, insufficient: 1},
+  };
   const summary = {state:"completed", replay:{mode:"missing"}, segment_mos:{version:1, ...segment, raw:"private"},
+    platform_health:{version:1, ...health, raw:"private", models:{...health.models, prompt:"private"}},
     metric_retries:{...retries, raw:"private"}};
   const save = data => fs.writeFileSync(path.join(output,"summary.json"),JSON.stringify(data));
   save(summary);
   assert.equal(listReplays(dir)[0].segment, undefined);
+  assert.equal(listReplays(dir)[0].health, undefined);
   children[0].emit("close",0);
   const [result] = listReplays(dir);
   assert.deepEqual(result.segment, segment);
   assert.deepEqual(result.retries, retries);
-  save({...summary, segment_mos:{...summary.segment_mos, scored: 3}, metric_retries:{...retries, recovered: 4}});
+  assert.deepEqual(result.health, health);
+  save({...summary, segment_mos:{...summary.segment_mos, scored: 3}, metric_retries:{...retries, recovered: 4},
+    platform_health:{...summary.platform_health, measured: 4}});
   const [invalid] = listReplays(dir);
   assert.equal(invalid.status,"completed");
   assert.equal(invalid.segment, undefined);
   assert.equal(invalid.retries, undefined);
+  assert.equal(invalid.health, undefined);
 });
 
 test("admin route runs the actual offline CLI and only serves the finished reports", async t => {
@@ -192,6 +202,11 @@ test("admin route runs the actual offline CLI and only serves the finished repor
   }
   assert.equal(entry.status,"completed");
   assert.equal(entry.processed,1);
+  assert.equal(entry.health.played,1);
+  assert.equal(entry.health.processed,1);
+  assert.equal(entry.health.captured,0);
+  assert.equal(entry.health.issues.capture,1);
+  assert.deepEqual(entry.health.models,{scored:0,failed:0,reused:0});
   const download = (file, auth=headers) => report(new Request(url+"/"+entry.id+"/"+file,{headers:auth}),
     {params:Promise.resolve({id,attempt:"1",run:entry.id,file})});
   assert.equal((await download("turns.html",{})).status,401);

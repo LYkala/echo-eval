@@ -18,9 +18,37 @@ function retryCounts(value: unknown) {
   if (count(attempted) && count(recovered, attempted)) return { attempted, recovered };
 }
 
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function healthCounts(value: unknown, expectedPlayed: unknown, expectedProcessed: unknown) {
+  if (!record(value)) return;
+  const { version, played, processed, captured, measured, audio_only, models, issues } = value;
+  if (version !== 1 || !count(played) || !count(processed, played)
+      || (expectedPlayed !== undefined && played !== expectedPlayed)
+      || (expectedProcessed !== undefined && processed !== expectedProcessed)
+      || !count(captured, processed) || !count(measured, processed) || !count(audio_only, processed)
+      || !record(models) || !record(issues)) return;
+  // A turn can contribute multiple model items and belong to multiple review groups.
+  const { scored, failed, reused } = models;
+  const { capture, acoustic, response, scoring, insufficient } = issues;
+  if (!count(scored) || !count(failed) || !count(reused) || !count(scored + failed + reused)
+      || !count(capture, processed) || !count(acoustic, processed) || !count(response, processed)
+      || !count(scoring, processed) || !count(insufficient, processed)) return;
+  return {
+    played, processed, captured, measured, audio_only,
+    models: { scored, failed, reused },
+    issues: { capture, acoustic, response, scoring, insufficient },
+  };
+}
+
 // The replay API also uses this allowlist. Retries span all metrics, independent of clip availability.
-export function qualityExtras(summary: {segment_mos?: unknown; metric_retries?: unknown}, played?: unknown) {
+export function qualityExtras(summary: {
+  segment_mos?: unknown; metric_retries?: unknown; platform_health?: unknown; processed_played_rounds?: unknown;
+}, played?: unknown) {
   const segment = segmentCounts(summary.segment_mos, played);
   const retries = retryCounts(summary.metric_retries);
-  return { ...(segment && { segment }), ...(retries && { retries }) };
+  const health = healthCounts(summary.platform_health, played, summary.processed_played_rounds);
+  return { ...(segment && { segment }), ...(retries && { retries }), ...(health && { health }) };
 }

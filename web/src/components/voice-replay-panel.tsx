@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { formatBeijingTime } from "@/lib/beijing-time";
 import type { Replay, ReplayMode } from "@/lib/voice-replay";
 import { Button } from "@/components/ui/button";
+import { VoicePlatformHealth } from "./voice-platform-health";
 import { VoiceSegmentMos } from "./voice-segment-mos";
 
 const modes = {offline:"离线复算", missing:"补算缺失指标", full:"重新评分"} as const;
@@ -28,7 +29,10 @@ function Report({run, url}: {run: Replay; url: string}) {
       </div>
       {run.status === "failed" && <p className="text-destructive">复算未完成。
         {run.invalidEvidence ? "请核对采集清单、已上传的逐轮证据和输出目录权限。" : "请检查服务器 Python 环境和模型配置。"}原报告已保留。</p>}
-      {run.status === "completed" && <VoiceSegmentMos segment={run.segment} retries={run.retries} />}
+      {run.status === "completed" && <>
+        <VoicePlatformHealth health={run.health} />
+        <VoiceSegmentMos segment={run.segment} retries={run.retries} />
+      </>}
       {run.status === "completed" && (
         <div className="flex flex-wrap gap-4 text-primary">
           <a className="hover:underline" href={base+"turns.html"} target="_blank" rel="noreferrer">查看复算报告</a>

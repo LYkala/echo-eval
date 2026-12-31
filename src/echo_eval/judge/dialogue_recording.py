@@ -45,10 +45,12 @@ def classify_quiet_window(result, meta, levels, start, gate, candidates, *, has_
     # A digital dropout can look quieter than any real room. Also reject flat
     # high-level interference and a weak response masked by background noise.
     if floor < 1:
+        result["recording_risk"] = "dropout"
         result["recording_reason"] = "问句后存在长段数字静音，无法排除录音中断"
         return
     if (ambient > 820 or ambient > 2.8 * floor or max(after) >= gate
             or quantile(prompt, .95) < max(120, 4 * ambient)):
+        result["recording_risk"] = "interference"
         result["recording_reason"] = "录音有干扰、瞬态声或问句对比度不足，无法确认回复"
         return
     result.update(recording_status="no_speech", recording_reason="问句后观察窗内未检出持续回复声")
