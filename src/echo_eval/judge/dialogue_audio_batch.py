@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import wave
@@ -12,7 +13,7 @@ from tempfile import TemporaryDirectory
 
 from echo_eval.cases.voice_archive import MAX_BYTES
 from echo_eval.judge.dialogue_health import AUDIO_IMPORT_MESSAGES
-from echo_eval.judge.dialogue_quality import score_batch, write_atomic
+from echo_eval.judge.dialogue_quality import default_config, score_batch, write_atomic
 from echo_eval.judge.dialogue_replay import checked
 from echo_eval.judge import dialogue_transcription
 
@@ -20,7 +21,8 @@ from echo_eval.judge import dialogue_transcription
 FLAGS = ("played", "mixed", "interrupted")
 MARKS = ("speech_onset_ms", "speech_offset_ms")
 MAX_MIC_SECONDS = 300
-FIELDS = {"case_id", "turn", "mixed_sha256", *FLAGS, *MARKS}
+REFERENCES = ("expected_text", "expected_answer")
+FIELDS = {"case_id", "turn", "mixed_sha256", *FLAGS, *MARKS, *REFERENCES}
 
 
 class _AudioIssue(ValueError):
@@ -58,6 +60,15 @@ def _manifest(source):
             raise ValueError(f"清单第 {i} 项必须明确填写 played、mixed 和 interrupted 布尔值")
         if not row["mixed"] and "mixed_sha256" in row:
             raise ValueError(f"清单第 {i} 项混噪标记与摘要冲突")
+        for key in REFERENCES:
+            if key not in row:
+                continue
+            value = row[key]
+            if (not isinstance(value, str) or not value.strip() or len(value) > 4096 or "\0" in value
+                    or any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)):
+                raise ValueError(f"清单第 {i} 项 {key} 需要 1 到 4096 字符的有效文本")
+        if "expected_answer" in row and "expected_text" not in row:
+            raise ValueError(f"清单第 {i} 项有参考答案但没有参考问句 expected_text")
         yield number, row
 
 
@@ -91,6 +102,7 @@ def _stage(source, batch):
         dest.mkdir(parents=True)
         meta = dict(case_id=case, turn=turn, evidence_source="audio_only",
                     question_playback_completed=row["played"], reply_interrupted=row["interrupted"])
+        meta.update({key:row[key] for key in REFERENCES if key in row})
         if row["played"]:
             root = source / case / folder
             prompt = checked(root / "question.wav")
@@ -122,7 +134,10 @@ def _stage(source, batch):
     return issues
 
 
-def score_audio_batch(source: Path, output: Path, *, transcribe=False):
+def score_audio_batch(source: Path, output: Path, *, transcribe=False, score_content=False,
+                      score_mos=False, model_config=None, audio_profile=None, text_profile=None):
+    if score_content and not transcribe:
+        raise ValueError("独立内容评分需同时指定 --transcribe")
     if transcribe and dialogue_transcription.configured() is None:
         raise ValueError("请先设置本机转写程序 ECHO_EVAL_REPLY_RECOGNIZER")
     if any(path.absolute().drive.startswith("\\\\") for path in (source, output)):
@@ -133,28 +148,49 @@ def score_audio_batch(source: Path, output: Path, *, transcribe=False):
     with TemporaryDirectory(dir=output.parent) as staging:
         batch = Path(staging)
         issues = _stage(source, batch)
+        requested = frozenset(k for k, enabled in (("text", score_content), ("mos", score_mos)) if enabled)
         output.mkdir()
-        summary = score_batch(batch, output, None, "", "", replay_mode="offline", local_transcription=transcribe)
+        summary = score_batch(
+            batch, output, (model_config or default_config()) if requested else None,
+            audio_profile or os.environ.get("ECHO_EVAL_AUDIO_PROFILE", "voxtest-mos"),
+            text_profile or os.environ.get("ECHO_EVAL_TEXT_PROFILE", "vl_eval"),
+            replay_mode="paired" if requested else "offline", local_transcription=transcribe,
+            paired_metrics=requested)
         summary.update(evidence_source="audio_only", audio_import_issues=issues)
+        summary["recording_options"] = dict(transcribe=transcribe, score_content=score_content, score_mos=score_mos)
         write_atomic(output / "summary.json", summary)
         return summary
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="离线分析逐轮问句与麦克风 WAV，无需设备日志")
+    parser = argparse.ArgumentParser(description="逐轮分析问句与麦克风 WAV，无需设备日志，默认离线", allow_abbrev=False)
     parser.add_argument("source", type=Path, help="含 manifest.json 的目录")
     parser.add_argument("output", type=Path, help="输入目录外的新报告目录，父目录应已存在")
     parser.add_argument("--transcribe", action="store_true", help="使用显式配置的本机程序独立转写完整回复")
+    parser.add_argument("--score-content", action="store_true",
+                        help="将参考问句、可选参考答案和转写正文发给文本模型评分，可能计费。需 --transcribe")
+    parser.add_argument("--score-mos", action="store_true",
+                        help="将可评的整段回复或单独片段发给音质模型评分，可能计费。不上传整场录音")
+    parser.add_argument("--model-config", type=Path, help="本机评审模型配置文件")
+    parser.add_argument("--audio-profile", help="音质模型配置名")
+    parser.add_argument("--text-profile", help="文本模型配置名")
     args = parser.parse_args(argv)
     try:
-        summary = score_audio_batch(args.source, args.output, transcribe=args.transcribe)
+        summary = score_audio_batch(**vars(args))
     except (OSError, RuntimeError, ValueError) as exc:
         parser.error(str(exc))
     stats = summary["recording"]
+    extra = summary.get("supplementary", {})
     print(f"已播问句 {stats['played']} 轮，测得首音 {stats['measured']} 轮，整段音质候选 {stats['isolated']} 轮，"
           f"片段音质候选 {summary['segment_mos']['eligible']} 轮，"
-          f"导入缺项 {len(summary['audio_import_issues'])} 轮。"
-          + ("未调用评分模型，已启用本机转写。" if args.transcribe else "未调用模型，未判定交互成败。"))
+          f"导入缺项 {len(summary['audio_import_issues'])} 轮。")
+    if args.transcribe:
+        print(f"本机转写成功 {extra.get('transcribed',0)} 轮，异常 {extra.get('transcription_errors',0)} 轮。")
+    if args.score_content or args.score_mos:
+        print(f"独立内容出分 {extra.get('content_scored',0)} 轮，整段 MOS 出分 {summary['mos_status'].get('scored',0)} 轮，"
+              f"片段 MOS 出分 {summary['segment_mos']['scored']} 轮。详见 turns.html。")
+    else:
+        print("未调用评分模型，未判定交互成败。")
 
 
 if __name__ == "__main__":

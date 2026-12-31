@@ -1,5 +1,7 @@
 """Exercise both local subprocess contracts with generated PCM, never a real model."""
 import copy
+import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -176,3 +178,51 @@ def test_audio_manifest_explicit_transcription_never_invokes_grader(tmp_path, mo
     segment = _result(enabled, 2)
     assert segment["segment_mos"]["eligible"] and "transcription" not in segment
     assert not list(enabled.rglob("*.wav"))
+
+
+def test_builtin_mode_is_explicit_and_incompatible_with_whisper_model(sample, monkeypatch, tmp_path):
+    monkeypatch.setenv("ECHO_EVAL_REPLY_RECOGNIZER", "windows-zh")
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"unrelated")
+    monkeypatch.setenv("ECHO_EVAL_REPLY_WHISPER_MODEL", str(model))
+    engine = tx.configured()
+    assert engine.windows_zh and engine.program.name == "powershell.exe"
+    result = tx.transcribe(engine, *sample)
+    assert result["status"] == "configuration_error"
+    assert result["engine"] == "windows-zh" and str(tmp_path) not in str(result)
+
+
+def test_windows_program_uses_only_constant_script_and_wav_stdin(sample, monkeypatch, tmp_path):
+    wav, meta, row = sample
+    meta.update(recognizer="from-task", question="from-task", executable="from-task")
+    row.update(question="from-task")
+    monkeypatch.setenv("ECHO_EVAL_REPLY_RECOGNIZER", "windows-zh")
+    monkeypatch.setenv("ECHO_EVAL_AGENT_TOKEN", "private")
+    monkeypatch.setattr(tx.Recognizer, "fingerprint", lambda *_: "stub")
+    monkeypatch.setattr(tx.tempfile, "tempdir", str(tmp_path))
+
+    def native(args, **options):
+        assert args[1:] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", tx.WINDOWS_ZH]
+        assert options["input"] == wav and options["shell"] is False
+        assert "from-task" not in str(args) and "private" not in str(options["env"])
+        assert "SetInputToWaveStream" in args[-1] and "SetInputToDefaultAudioDevice" not in args[-1]
+        assert os.listdir(options["cwd"]) == []
+        options["stdout"].write(json.dumps(dict(text="今天晴天"), ensure_ascii=False).encode("utf-8"))
+
+    monkeypatch.setattr(tx.subprocess, "run", native)
+    result = tx.transcribe(tx.configured(), wav, meta, row)
+    assert result["status"] == "transcribed" and result["text"] == "今天晴天"
+    assert result["source"] == "local_recognizer" and result["engine"] == "windows-zh"
+
+
+def test_missing_windows_language_pack_is_a_configuration_issue(sample, monkeypatch):
+    monkeypatch.setenv("ECHO_EVAL_REPLY_RECOGNIZER", "windows-zh")
+    monkeypatch.setattr(tx.Recognizer, "fingerprint", lambda *_: "stub")
+
+    def missing(*args, **options):
+        raise subprocess.CalledProcessError(44, ["secret"])
+
+    monkeypatch.setattr(tx.subprocess, "run", missing)
+    result = tx.transcribe(tx.configured(), *sample)
+    assert result["status"] == "configuration_error" and "简体中文" in result["reason"]
+    assert "secret" not in str(result)

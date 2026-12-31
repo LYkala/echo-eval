@@ -97,6 +97,8 @@ def request_score(model, kind, data, audio=None, *, retry_format=False):
     value = json.loads(re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text.strip(), flags=re.I))
     standalone = kind == "text" and data.get("standalone")
     if standalone and isinstance(value, dict) and value.get("insufficient_context") is True:
+        if data.get("answer_source") == "local_transcription":
+            return missing("转写内容证据不足，未取得独立内容分")
         return missing("重建会话后缺少回答所需的前文")
     if not isinstance(value,dict) or not isinstance(value.get("reason"), str) or not value["reason"].strip():
         raise ValueError("评分结果缺少依据")
@@ -602,11 +604,21 @@ def _resume_directory(batch, out, locks):
 
 
 def score_batch(batch, out, config, audio_profile, text_profile, follow=False, report_only=False,
-                resume=False, *, archived_rows=None, replay_mode=None, local_transcription=False):
-    offline = replay_mode == "offline"
+                resume=False, *, archived_rows=None, replay_mode=None, local_transcription=False,
+                paired_metrics=frozenset()):
+    # A WAV import can opt in to either judge independently. In particular,
+    # allowing a text request never authorizes sending the underlying audio.
+    paired = replay_mode == "paired"
+    if paired or paired_metrics:
+        if (not paired or not paired_metrics or not paired_metrics <= {"mos", "text"}
+                or ("text" in paired_metrics and not local_transcription)
+                or follow or resume or report_only or archived_rows is not None):
+            raise ValueError("纯录音送评选项不适用于当前模式")
+    skip_standard = replay_mode in ("offline", "paired")
+    allow_mos = not skip_standard or "mos" in paired_metrics
     retain_clips = replay_mode is None
     recognizer = None
-    if not report_only and (replay_mode is None or (offline and local_transcription)):
+    if not report_only and (replay_mode is None or (skip_standard and local_transcription)):
         recognizer = dialogue_transcription.configured()
         if local_transcription and recognizer is None:
             raise ValueError("请先设置本机转写程序 ECHO_EVAL_REPLY_RECOGNIZER")
@@ -618,7 +630,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
         else:
             out.mkdir(parents=True,exist_ok=True)
             locks.enter_context(exclusive(out/"worker.lock"))
-        models = {} if report_only or offline else {key:configured(config,p) for key,p in (("mos",audio_profile),("text",text_profile))}
+        models = {key:configured(config, profile) for key, profile in (("mos",audio_profile),("text",text_profile))
+                  if not report_only and (not skip_standard or key in paired_metrics)}
         planned = read_json(out/"capture.json")["planned"] if follow else sum(
             len(turn_directories(d)) for d in batch.iterdir() if d.is_dir() and d.name.isdecimal())
         captured = follow or (batch/"summary.json").is_file()
@@ -873,7 +886,7 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     archive = archived_rows.for_turn(r) if archived_rows is not None else {}
                     if text_ok and "text" in archive:
                         r["text"] = archive["text"]
-                    elif text_ok and offline:
+                    elif text_ok and skip_standard:
                         r["text"] = missing("离线复算未调用文本模型")
                     elif text_ok:
                         if follow:
@@ -909,8 +922,10 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                                 bounds["end_basis"] += " · 推定字幕（非终稿）"
                                 bounds["caption_source"] = "window_partial"
                                 bounds["caption_sha256"] = caption_hash
-                            r["mos"] = (missing("离线复算未调用音质模型") if offline else
-                                        evaluate_metric("mos",models["mos"],payload,(old.get("mos"),original.get("mos")),wav))
+                            if allow_mos:
+                                r["mos"] = evaluate_metric("mos",models["mos"],payload,(old.get("mos"),original.get("mos")),wav)
+                            else:
+                                r["mos"] = missing("未启用录音音质评分" if paired else "离线复算未调用音质模型")
                             r["mos"].update(**bounds)
                             if recognizer is not None:
                                 whole_wav = wav
@@ -924,7 +939,7 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                             r["mos"] = metric_error("播报切分", exc)
                     if whole_wav is not None:
                         grade = None
-                        if replay_mode is None and os.environ.get("ECHO_EVAL_SCORE_LOCAL_REPLY") == "1":
+                        if "text" in paired_metrics or (replay_mode is None and os.environ.get("ECHO_EVAL_SCORE_LOCAL_REPLY") == "1"):
                             def grade(payload, previous_scores):
                                 return evaluate_metric("text", models["text"], payload, previous_scores)
                         dialogue_supplementary.assess(r, meta, whole_wav, recognizer, grade, old, original)
@@ -934,7 +949,7 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
 
                     r["segment_mos"] = score_segment(
                         d, meta, events, r, dest, models.get("mos"), old, original,
-                        archive=archived_rows, replay_mode=replay_mode,
+                        archive=archived_rows, replay_mode=replay_mode if allow_mos else "offline",
                         preview=preview_segment if follow else None)
                     if r["played"]:
                         r["platform_health"] = dialogue_health.inspect_turn(d, meta, r, risk)
@@ -950,8 +965,8 @@ def score_batch(batch, out, config, audio_profile, text_profile, follow=False, r
                     saved = original_session
                 try:
                     prior = archived_rows.for_session(case_records) if archived_rows is not None else None
-                    if prior or offline:
-                        result = prior or missing("离线复算未调用整场音质模型")
+                    if prior or skip_standard:
+                        result = prior or missing("纯录音导入不评整场音质" if paired else "离线复算未调用整场音质模型")
                         result.update(case_id=case_records[0]["case_id"], rounds=len(case_records))
                         write_atomic(case_out/"session.json", result)
                         case_records[0]["e2e_mos"] = result

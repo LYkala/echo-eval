@@ -250,7 +250,10 @@ def write_table(out, records, summary):
                      RECORDING_LABELS.get(timing.get("recording_status")), timing.get("observed_ms"),
                      timing.get("recording_reason"), "是" if timing.get("acoustic_clip_ready") else "否") if independent else ()
             basis = ("推定·"+asr["ownership"]["basis"] if asr.get("ownership") else "本轮正文终稿") if asr["status"]=="scored" else ""
-            writer.writerow([*row, record.get("question"), record.get("reply"), asr.get("interim_text"), basis,
+            question = record.get("question")
+            if question and summary.get("report_mode") in ("offline", "paired") and question.lstrip().startswith(("=", "+", "-", "@")):
+                question = "'" + question
+            writer.writerow([*row, question, record.get("reply"), asr.get("interim_text"), basis,
                              record.get("reply_basis"),record["timing"].get("audio_source"),record["mos"].get("end_basis"),
                              *(dialogue_qa.csv_cells(record,pair) if qa else ()),
                              *(record["timing"].get(key) for key in SDK_INTERVALS),
@@ -405,7 +408,8 @@ def write_table(out, records, summary):
             row[9] = " · ".join(filter(None, (row[9], supplement.note(record))))
     mode = summary.get("report_mode")
     if mode:
-        label = {"offline": "离线复算，未调用模型", "missing": "补算缺失指标", "full": "重新评分"}[mode]
+        label = {"offline": "离线复算，未调用模型", "missing": "补算缺失指标", "full": "重新评分",
+                 "paired": "纯录音导入，仅对明确启用的单项送评，不判定设备识别或问答成败"}[mode]
         if mode == "offline" and any("transcription" in r for r in records):
             label = "离线复算，已启用本机转写，未调用评分模型"
         sdk = f"<p><strong>{label}</strong>。本次复算独立保存，未修改原报告。</p>" + sdk

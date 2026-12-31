@@ -59,7 +59,10 @@ def assess(record, meta, wav, recognizer, grade, old, original):
         tx = dialogue_transcription.transcribe(recognizer, wav, meta, record,
                                               previous=(old.get("transcription"), original.get("transcription")))
         record["transcription"] = tx
-        if tx["status"] != "transcribed" or not grade or not record["question"].strip():
+        if tx["status"] != "transcribed" or not grade:
+            return
+        if not record["question"].strip():
+            record["transcript_content"] = dict(status="skipped", reason="缺少参考问句，未提交独立内容评分")
             return
         data = dict(question=record["question"], answer=tx["text"], history=[],
                     standalone=True, answer_source="local_transcription")
@@ -114,6 +117,8 @@ def note(record):
         notes.append(tx["reason"])
     if item.get("status") == "scored":
         notes.append(f'独立内容分 {item["score"]}/100')
+    elif item.get("status") == "skipped" and item.get("reason"):
+        notes.append(item["reason"])
     elif item:
         notes.append("独立内容未出分")
     return " · ".join(notes)

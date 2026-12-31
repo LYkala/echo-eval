@@ -4,6 +4,32 @@
 
 默认关闭。Agent 包未附带语音识别模型。使用已安装、可信且能断网工作的识别器。程序和模型只从启动进程的环境变量读取，不接受任务、用例或上传文件提供的路径。不要把录音或模型放进公共分发包。
 
+## 快速开始 · Windows 简体中文
+
+在新版 Agent 目录双击 `START-WITH-LOCAL-ASR.cmd` 可为本次进程启用 Windows 简体中文转写。该入口关闭独立内容送评，沿用原任务的常规评分设置。**正常任务的转写文字会随报告回传到测试平台**，请先确认现场资料权限。只需在本机验证转写时，使用 `SCORE-AUDIO.cmd 输入目录 全新报告目录 --transcribe`，无需启动 Agent。不会把录音发给在线识别服务。
+
+在新便携机的 Agent 解压目录打开 **Windows PowerShell**。先列出本机的桌面识别器。
+
+~~~powershell
+Add-Type -AssemblyName System.Speech
+[System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() | Select-Object Name, Culture
+~~~
+
+如果列表中有 `zh-CN`，在同一窗口运行以下命令。把示例路径换成实际输入和全新输出目录。输入格式见[成对 WAV 清单](DIALOGUE_AUDIO_BATCH.md)。
+
+~~~powershell
+$env:ECHO_EVAL_REPLY_WHISPER_MODEL = $null
+$env:ECHO_EVAL_REPLY_RECOGNIZER = 'windows-zh'
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+& .\runtime\python.exe -B -m echo_eval.judge.dialogue_audio_batch D:\captures\run1 D:\captures\report1 --transcribe
+~~~
+
+打开输出目录的 `turns.csv`，查看“本机转写状态”“独立转写正文”和“独立转写说明”。如果要让后续现场任务也使用该识别器，从同一个窗口启动 `.\START.cmd`。已运行的 Agent 不会自动读取新变量。
+
+- 该模式使用系统自带的 Windows PowerShell 和 [System.Speech 的 WAV 流输入](https://learn.microsoft.com/en-us/dotnet/api/system.speech.recognition.speechrecognitionengine.setinputtowavestream?view=net-10.0-pp)。只向本机进程提供整段回复的 WAV 字节，不打开麦克风，不发送网络请求。已在简体中文桌面引擎上验证 16、24、48 kHz 的单声道 PCM16 合成样本。
+- 如未列出 `zh-CN`，请先确认已安装简体中文桌面语音识别组件，或选用下方另一种本地识别器。引擎缺失时仅独立转写提示配置异常，其他指标继续评测。
+- 识别出的字词和数字格式可能与实际播报不同。单独复核人声干扰、多语种和短句。此模式不替代设备识别率。
+
 ## 选用本地 whisper.cpp
 
 在 PowerShell 中设置两个变量，路径改为本机已有的可执行程序和模型文件。
@@ -31,7 +57,7 @@ Windows 支持本机普通 EXE 文件和 Python 脚本的绝对路径。Python �
 
 ## 运行
 
-在设置变量的同一 PowerShell 窗口里，进入 Agent 解压目录。先用[成对 WAV 清单](DIALOGUE_AUDIO_BATCH.md)试一轮。纯录音导入需显式加 `--transcribe`，仅调用本机转写程序，不调用内容评审模型。
+在设置变量的同一 PowerShell 窗口里，进入 Agent 解压目录。先用[成对 WAV 清单](DIALOGUE_AUDIO_BATCH.md)试一轮。纯录音导入仅加 `--transcribe` 时只调用本机转写程序。若已授权向文本评审服务提交文字，需再明确指定 `--score-content`，现场 Agent 的内容评分环境变量对此入口不生效。
 
 ~~~powershell
 $env:PYTHONPATH = (Resolve-Path .\src).Path

@@ -3552,7 +3552,10 @@ def run(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["capture-audio"]:
+        from echo_eval.runner.dialogue_adapter import main as capture_audio
+        return capture_audio(sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__, epilog="无设备日志的单轮采集请用 capture-audio --help")
     parser.add_argument("--excel", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--case-id")

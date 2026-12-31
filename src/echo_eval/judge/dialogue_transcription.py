@@ -23,6 +23,34 @@ TIMEOUT = 30
 MAX_OUTPUT = 32 * 1024
 
 
+# Fixed program text. Only the WAV bytes pass through stdin. This uses the
+# installed desktop recognizer, never the shared microphone or a cloud service.
+WINDOWS_ZH = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
+    Add-Type -AssemblyName System.Speech
+    $engine = [System.Speech.Recognition.SpeechRecognitionEngine]::new([cultureinfo]'zh-CN')
+    $engine.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
+} catch { exit 44 }
+$wave = [System.IO.MemoryStream]::new()
+try {
+    [Console]::OpenStandardInput().CopyTo($wave)
+    $wave.Position = 0
+    $engine.SetInputToWaveStream($wave)
+    $parts = do {
+        $part = $engine.Recognize([TimeSpan]::FromMinutes(6))
+        if ($null -ne $part) { $part.Text }
+    } while ($null -ne $part -and $null -ne $engine.AudioFormat)
+    [Console]::Write((ConvertTo-Json -Compress -InputObject @{text=($parts -join ' ')}))
+} finally {
+    $engine.Dispose()
+    $wave.Dispose()
+}
+"""
+
+
 def _identity(path):
     if (not path.is_absolute() or str(path).startswith(("\\\\", "//"))
             or path.is_symlink() or path.resolve() != path or not path.is_file()):
@@ -36,6 +64,7 @@ class Recognizer:
     program: Path
     model: Path | None
     revision: str
+    windows_zh: bool = False
 
     @cached_property
     def identity(self):
@@ -45,6 +74,10 @@ class Recognizer:
             raise ValueError("只支持本地可执行文件或 Python 脚本")
         files = [(p, _identity(p)) for p in paths]
         digest = hashlib.sha256(b"local-reply-v1\0" + self.revision.encode() + b"\0")
+        if self.windows_zh:
+            if self.model is not None or os.name != "nt":
+                raise ValueError("本机中文转写配置无效")
+            digest.update(hashlib.sha256(WINDOWS_ZH.encode()).digest())
         for path, _ in files:
             h = hashlib.sha256()
             with path.open("rb") as f:
@@ -66,8 +99,11 @@ def configured():
     model = os.environ.get("ECHO_EVAL_REPLY_WHISPER_MODEL", "").strip()
     if not program and not model:
         return None
+    builtin = program == "windows-zh"
+    if builtin:
+        program = Path(os.environ.get("SYSTEMROOT", "")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     return Recognizer(Path(program), Path(model) if model else None,
-                      os.environ.get("ECHO_EVAL_REPLY_RECOGNIZER_REVISION", ""))
+                      os.environ.get("ECHO_EVAL_REPLY_RECOGNIZER_REVISION", ""), windows_zh=builtin)
 
 
 def eligible(meta, record):
@@ -123,7 +159,9 @@ def _recognize(recognizer, wav):
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TMP", "TEMP", "LANG", "LC_ALL") if k in os.environ}
     program = recognizer.program
     args = [str(program)]
-    if program.suffix.lower() == ".py":
+    if recognizer.windows_zh:
+        args += ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_ZH]
+    elif program.suffix.lower() == ".py":
         args = [sys.executable, "-I", "-B", "-X", "utf8", str(program)]
     with tempfile.TemporaryDirectory(prefix="reply-asr-") as root, tempfile.TemporaryFile() as out:
         folder = Path(root)
@@ -153,6 +191,8 @@ def transcribe(recognizer, wav, meta, record, previous=()):
     result = dict(source=SOURCE, status="skipped")
     if recognizer is None:
         return dict(result, reason="未启用本机转写")
+    if isinstance(recognizer, Recognizer) and recognizer.windows_zh:
+        result["engine"] = "windows-zh"
     try:
         if not eligible(meta, record):
             return dict(result, reason="已有回复或缺少可独立归属的整段回复录音")
@@ -178,6 +218,10 @@ def transcribe(recognizer, wav, meta, record, previous=()):
         text = _recognize(recognizer, wav)
     except subprocess.TimeoutExpired:
         return dict(result, status="error", reason="本机转写超时")
+    except subprocess.CalledProcessError as exc:
+        if recognizer.windows_zh and exc.returncode == 44:
+            return dict(result, status="configuration_error", reason="请安装或启用 Windows 简体中文桌面语音识别")
+        return dict(result, status="error", reason="本机转写失败或结果无效")
     except (subprocess.SubprocessError, ValueError, OSError, RuntimeError):
         return dict(result, status="error", reason="本机转写失败或结果无效")
     if not text:

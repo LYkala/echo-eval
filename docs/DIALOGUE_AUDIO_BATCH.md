@@ -4,6 +4,8 @@
 
 ## 1. 采集
 
+可使用 [Windows 声卡采集](DIALOGUE_ADAPTER.md)生成清单和 WAV 文件，也可按下面的格式准备已有录音。
+
 每轮保留两份原始 WAV。示例用例为 `demo`，第一轮使用干净问句，第二轮使用混噪问句。
 
 ```text
@@ -39,6 +41,7 @@ D:\captures\run1\
 | `interrupted` | 回复被打断、录音遭截断或完整性无法确认时填 `true`。仍会尝试测首音，禁止整段和片段音质候选。 |
 | `mixed`、`mixed_sha256` | 混噪填 `true`，须提供播放时记录的实际 WAV 文件摘要。干净问句填 `false` 并省略摘要。 |
 | `speech_onset_ms`、`speech_offset_ms` | 相对问句文件起点的人声起止毫秒，整数，含前置静音的时间偏移。混噪时必填，避免把尾部噪声当问句结束。干净问句可成对省略，由录音估算。 |
+| `expected_text`、`expected_answer` | 可选的参考问句、参考答案。每项为 1–4096 字符的非空文本，填写答案须同时填写问句。没有问句仍可分析首音、音质和独立转写。 |
 
 三个布尔字段每轮都要写，使用 JSON 的 `true` 或 `false`。文件摘要可在播放时用 PowerShell 的 `(Get-FileHash -Algorithm SHA256 -LiteralPath .\question.wav).Hash` 记录。事后单独计算归档文件摘要无法证明它就是当时的播放文件。
 
@@ -52,7 +55,11 @@ $python = if (Test-Path .\runtime\python.exe) { ".\runtime\python.exe" } else { 
 & $python -B -m echo_eval.judge.dialogue_audio_batch D:\captures\run1 D:\captures\report1
 ```
 
-如已按[本机转写说明](DIALOGUE_TRANSCRIPTION.md)配置识别器，可在上述命令后加 `--transcribe`，只转写能独立切出的整段回复。此入口不调用评分模型。
+Windows 安装包提供快捷入口。只加 `--transcribe` 时仅转写能独立切出的整段回复。未指定其他识别器时，快捷入口使用 Windows 简体中文桌面识别器。通过 Python 直接运行时，需先按[本机转写说明](DIALOGUE_TRANSCRIPTION.md)设置识别器。
+
+~~~powershell
+.\SCORE-AUDIO.cmd D:\captures\run1 D:\captures\report2 --transcribe
+~~~
 
 打开 `report1\turns.html` 查看逐轮指标，也可读 `turns.csv`。首音是从问句人声结束到录音中首段可分离语音的估算延迟，无法仅凭录音确认说话人和回复内容。起音渐强的语音可能只能切出局部片段，此时仍保留空白首音。建议抽听原录音，特别是现场有人声或背景音时。
 
@@ -60,4 +67,15 @@ $python = if (Test-Path .\runtime\python.exe) { ".\runtime\python.exe" } else { 
 - 在报告的“平台健康”部分查看音频完整性、单轮指标覆盖和排查建议。采集异常、声学风险等提示可能重叠，不能直接相加作为失败轮数。
 - 缺文件、坏音频、混噪摘要缺失或不符、标注无效会列在 `audio_import_issues`，同批其余轮继续。清单格式、目录边界或总量有误时停止导入。每批最多 5000 轮，清单不超过 2 MiB。
 - `<用例序号>\turn-<轮次>\metrics.json` 保存逐轮证据和候选切片起止毫秒。用例序号按第一次出现在清单里的顺序从 1 编号。报告不另存录音副本。
-- `completed` 表示本次报告生成完毕。设备 ASR、首字、文本质量、音质分数和交互成败都不由此入口推断。缺项保留为空，不能记为零分或通过。
+- `completed` 表示本次报告生成完毕。不会据此推断设备 ASR、首字、回复终稿或交互成败。首个短语音能可靠定位、后续声音归属不明时只计首音，保留不确定提示。候选片段不等同于已评分，缺项不计零分。
+
+## 4. 可选的单项送评
+
+下列选项会向已配置的评分服务发送数据，可能产生费用。仅在获得现场资料使用和模型调用授权时启用。两个选项独立控制，都不会上传整场录音。程序、评分模型和开关不接受清单指定。
+
+| 选项 | 送评数据和限制 |
+| --- | --- |
+| `--transcribe --score-content` | 仅提交本机整段转写、参考问句和可选参考答案。无参考问句、转写失败或无法切出整段时不提交。结果单列“独立内容分”，不计入设备字幕评分。 |
+| `--score-mos` | 每轮仅使用可评整段回复或独立片段。打断、切片不可靠或混噪摘要有误时跳过。整段与片段分开统计。 |
+
+两者可组合。使用 `--model-config`、`--text-profile`、`--audio-profile` 选择已有配置。默认沿用评测程序的配置和配置名。评分失败时仍保存其他有效指标。查看 `summary.json` 的 `recording_options` 核对启用项，`supplementary` 查看转写和独立评分统计。未产生补充证据时可以没有该字段。

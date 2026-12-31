@@ -10,6 +10,7 @@ import wave
 from echo_eval.runner.voice_clock import device_event_ms
 
 from echo_eval.judge.dialogue_evidence import read_json
+from echo_eval.judge.dialogue_onset import voiced_head
 from echo_eval.judge.dialogue_recording import classify_quiet_window, clip_candidate, disrupted, reliable_alignment
 from echo_eval.judge.dialogue_waveform import acoustic_lag
 from echo_eval.judge.voice_first_sound import (
@@ -630,6 +631,31 @@ def independent_audio(directory, meta, events, result, *, high_pass=False, pcm_l
             mic, gate = levels, lower
             filtered = True
     onset = _first_reply_onset(media/"microphone.wav", mic, tail, candidates=candidates, search_start=start, gate=gate)
+    recording_only = (unsupported and not events and not review.get("outputs") and not meta.get("audio_in_window")
+                      and not meta.get("context_reset_at") and not meta.get("planned_interruption")
+                      and not meta.get("barge") and not meta.get("barge_output")
+                      and (not meta.get("reply_interrupted") or meta.get("evidence_source") == "audio_only")
+                      and meta.get("recording_end_reason") not in ("interrupted_reply_ready","playback_timeout"))
+    corroborated = False
+    if (onset is None and recording_only and not filtered and gate >= 100 and confidence < .65
+            and not result.get("pcm_verified") and not meta.get("noise_mix")
+            and not clip_candidate(mic, observed_start, tail, gate, candidates)):
+        # A weak envelope alone cannot authorize filtering. Check both ends
+        # against the actual PCM, preserving the original question time axis.
+        try:
+            position, peak, spectral = pcm_lag(media, first, last)
+        except ValueError:
+            position = None
+        if position is not None and abs(position-lag) <= 20 and .09 <= peak <= 1 and .35 <= spectral <= 1:
+            levels, _ = read_levels(media/"microphone.wav", high_pass=True)
+            retry = dict(result, pcm_verified=True, pcm_alignment=round(peak,4), spectral_alignment=round(spectral,4))
+            offset, lower = _reply_window(retry, ref, levels, lag, last, tail, confidence, None)
+            if lower <= gate/2:
+                found = _first_reply_onset(media/"microphone.wav", levels, tail, search_start=offset, gate=lower)
+                if found is not None and voiced_head(media/"microphone.wav", levels, lower, offset, found):
+                    result.update(retry)
+                    start, onset, mic, gate, filtered = offset, found, levels, lower, True
+                    corroborated = True
     if onset is None and linked:
         onset = _supported_onset(mic, tail, candidates, hint, search_start=start)
         if onset is not None:
@@ -656,12 +682,22 @@ def independent_audio(directory, meta, events, result, *, high_pass=False, pcm_l
                 or ("pcm_alignment" in result and onset-start < 100)):
             result["acoustic_reason"] = "声音过于平稳、过短或与播放尾音重叠"
             return
-        source = "推定·问句后首段可分离语音"
+        source = "推定·问句波形与包络双重验证" if corroborated else "推定·问句后首段可分离语音"
     active = [i for i in range(onset//10,len(mic)) if mic[i]>=gate]
     if calibrated and onset-tail < hint-250:
         result["acoustic_reason"] = "检测到的声音明显早于同轮首播，不能确认归属"
         return
     if unsupported and any(b-a>150 and a-onset//10<50 for a,b in zip(active,active[1:])):
+        # Never splice a later response onto a short initial sound. A strongly
+        # modulated, voiced first phrase can establish only the first onset.
+        if (recording_only and (reliable_alignment(result) or confidence >= .65)
+                and voiced_head(media/"microphone.wav", mic, gate, start, onset)):
+            result.update(first_audio_ms=onset-tail, acoustic_onset_ms=onset,
+                          audio_source="推定·短语音首音复核" + ("（80 Hz 高通复核）" if filtered else ""),
+                          recording_status="uncertain", recording_risk="multiple",
+                          recording_reason="首段有声语音可定位，后续声音归属不明",
+                          acoustic_reason="短语音仅计首音，不拼接后续声音")
+            return
         result["acoustic_reason"] = "短促声音与后续回复相隔过久，无法确认首音"
         return
     if high_pass or filtered:

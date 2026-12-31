@@ -15,6 +15,7 @@ import { VoiceReplayPanel } from "./voice-replay-panel";
 import { VoicePlatformHealth } from "./voice-platform-health";
 import { VoiceSegmentMos } from "./voice-segment-mos";
 import { VoiceSupplementary } from "./voice-supplementary";
+import { turnTranscription } from "./turn-transcription";
 import { cloudMode } from "@/lib/cloud-mode";
 import { hasReplayEvidence, listReplays } from "@/lib/voice-replay";
 import {
@@ -403,6 +404,7 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
           )}
           {turns.map((turn) => {
             const reply = replyDisplay(turn);
+            const transcription = turnTranscription(turn.score);
             const execution = turn.score?.["测试执行"];
             const interaction = turn.score?.["设备交互"];
             const verdict = turn.score?.["问答结果"];
@@ -489,6 +491,15 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                     </details>}
                   </dd>
                 </dl>
+                {transcription && <section className="space-y-1 rounded-md border bg-muted/30 p-3 text-sm">
+                  <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+                    <h4 className="font-semibold">本机独立转写 · {transcription.status}</h4>
+                    <span className="tabular-nums">独立内容分 · {transcription.content}</span>
+                  </div>
+                  {transcription.text && <p className="whitespace-pre-wrap break-words">{transcription.text}</p>}
+                  {transcription.note && <p className="break-words text-xs">{transcription.note}</p>}
+                  <p className="text-xs text-muted-foreground">根据现场回复录音独立识别，仅供复核，不替代设备 ASR 或回复终稿。</p>
+                </section>}
                 {hasVideo && turn.videoOffset !== undefined && ((!turn.capturedAsr && !turn.scoredAsr) || !turn.reply) && (
                   <details>
                     <summary className="cursor-pointer text-sm font-medium text-primary">回看本轮识别和回复字幕 · 约第 {turn.videoOffset} 秒</summary>

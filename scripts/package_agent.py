@@ -16,6 +16,7 @@ BACKGROUND_APKS = (
 FILES = ["src", "scripts/agent_desktop_entry.py", "scripts/update_agent.py", "UPDATE-AGENT.cmd",
          "scripts/requirements-agent-win64.txt", "scripts/windows-agent", "docs/S50_CLOUD.md",
          "docs/CLOUD_DIALOGUE.md", "docs/DIALOGUE_AUDIO_BATCH.md", "docs/DIALOGUE_TRANSCRIPTION.md",
+         "docs/DIALOGUE_ADAPTER.md",
          "configs/device.yaml.example", "configs/packages.yaml",
          "assets/audio/beep_1s.wav", "assets/wake.wav", *BACKGROUND_APKS,
          "tools/s50-background/manifest.json", "tools/s50-background/packets"]
