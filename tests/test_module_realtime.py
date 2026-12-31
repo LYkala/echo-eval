@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from threading import Event
 from types import SimpleNamespace
+from xml.etree.ElementTree import fromstring
 
 import pytest
 
@@ -151,7 +152,7 @@ def test_video_scores_its_recorded_frames_with_one_back(monkeypatch, tmp_path, r
         if prompt == module.VERIFY_RETURN:
             number = context["attempt"]
             frame = "return-before.png" if number == 0 else f"return-{number:02}.png"
-            assert [file.name for file in evidence] == ["current.png", frame]
+            assert [file.name for file in evidence] == ["00-before.png", frame]
             order.append(("verify_return", number))
             confirmed = number == 1 and returned
             return {"returned": confirmed, "reason": "回到节目列表" if confirmed else "仍在视频播放器"}
@@ -166,9 +167,7 @@ def test_video_scores_its_recorded_frames_with_one_back(monkeypatch, tmp_path, r
     monkeypatch.setattr(module, "extract_post_click_frames", frames)
     monkeypatch.setattr(module, "extract_initial_frame", lambda _video, image, _ffmpeg: image.write_bytes(b"recorded baseline"))
     runner.ask = ask
-    screenshot = tmp_path / "current.png"
-    runner.record_view(screenshot)
-    selected = module.Selection(video_case(1, "节目一"), screenshot, "当前可见", [])
+    selected = module.Selection(video_case(1, "节目一"), None, "UITree 已找到", [])
     attempt = tmp_path / "attempt"
     attempt.mkdir()
     state = runner.start_case(selected.case, 1)
@@ -204,6 +203,7 @@ def test_selects_visible_pending_case_then_uses_requested_adb_scroll(monkeypatch
     runner.ffmpeg, runner.adb, runner.position_hint = "ffmpeg", object(), 0
     runner.viewport = (1920, 1200)
     first, second = video_case(1, "原待测用例", 1), video_case(2, "当前屏可见用例", 0)
+    first.module_view["format"] = second.module_view["format"] = "text"
     visible = {"case": second}
     actions = []
     monkeypatch.setattr(module, "foreground_package", lambda *_args: "com.mgtv.auto")
@@ -232,6 +232,54 @@ def test_selects_visible_pending_case_then_uses_requested_adb_scroll(monkeypatch
     assert selected.case is first
     assert actions == [adb_direction]
     assert selected.navigation[0]["file"] == "navigation-01.png"
+
+
+@pytest.mark.parametrize("position,expected_direction", [(0, "up"), (2, "down")])
+def test_video_location_uses_current_app_tree_and_scrolls(monkeypatch, tmp_path, position, expected_direction):
+    runner = object.__new__(module.ModuleRunner)
+    runner.adb = object()
+    runner.viewport = (1920, 1200)
+    runner.position_hint = position
+    runner.record_view = runner.ask = lambda *_args: pytest.fail("视频定位不取画面也不调用模型")
+    app = "com.mgtv.auto"
+    target, already_visible = video_case(1, "成家", 1), video_case(2, "成家立业")
+    trees = iter([
+        fromstring(f'<hierarchy><node package="{app}" text="成家立业" bounds="[0,250][300,450]"/>'
+                   f'<node package="{app}" text="成家" visible-to-user="false" bounds="[0,500][300,700]"/>'
+                   f'<node package="{app}" text="成家" bounds="[0,1300][300,1500]"/>'
+                   '<node package="com.assistant" text="成家" bounds="[0,500][300,700]"/></hierarchy>'),
+        fromstring(f'<hierarchy><node package="{app}" clickable="true" bounds="[0,250][300,450]">'
+                   f'<node package="{app}" clickable="false" content-desc="《成家》，立即播放"'
+                   ' bounds="[0,400][300,450]"/></node></hierarchy>'),
+    ])
+    actions = []
+
+    def tree(_adb, package, *, compressed):
+        assert package == app and not compressed
+        return next(trees)
+
+    monkeypatch.setattr(module, "foreground_package", lambda *_args: app)
+    monkeypatch.setattr(module, "read_tree", tree)
+    monkeypatch.setattr(module, "module_swipe", lambda _adb, _width, _height, direction: actions.append(direction))
+    selected = runner.select_case([target, already_visible], tmp_path)
+    assert selected.case is target and selected.screenshot is None
+    assert "UITree" in selected.reason
+    assert actions == [expected_direction]
+    assert selected.navigation[0]["source"] == "uitree" and selected.navigation[0]["changed"]
+
+
+def test_video_location_tries_both_directions_before_reporting_missing(monkeypatch, tmp_path):
+    runner = object.__new__(module.ModuleRunner)
+    runner.adb, runner.viewport, runner.position_hint = object(), (1920, 1200), 0
+    app = "com.mgtv.auto"
+    tree = fromstring(f'<hierarchy><node package="{app}" text="其他视频" bounds="[0,250][300,450]"/></hierarchy>')
+    directions = []
+    monkeypatch.setattr(module, "foreground_package", lambda *_args: app)
+    monkeypatch.setattr(module, "read_tree", lambda *_args, **_kwargs: tree)
+    monkeypatch.setattr(module, "module_swipe", lambda _adb, _width, _height, direction: directions.append(direction))
+    with pytest.raises(module.ModuleScanError, match="UITree 中仍未找到视频「成家」"):
+        runner.select_case([video_case(1, "成家")], tmp_path)
+    assert directions == ["up", "up", "down", "down"]
 
 
 def test_unconfirmed_return_exhausts_retries(monkeypatch, tmp_path):

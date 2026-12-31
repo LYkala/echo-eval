@@ -51,9 +51,10 @@ def _labels(node):
     return list(dict.fromkeys(filter(None, [text, *descriptions])))
 
 
-def read_tree(adb: AdbClient, package: str) -> ET.Element:
+def read_tree(adb: AdbClient, package: str, *, compressed: bool = True) -> ET.Element:
     filename = f"/data/local/tmp/echo-module-{uuid.uuid4().hex}.xml"
-    command = f"trap 'rm -f {filename}' EXIT; uiautomator dump --compressed {filename} >/dev/null && cat {filename}"
+    option = "--compressed " if compressed else ""
+    command = f"trap 'rm -f {filename}' EXIT; uiautomator dump {option}{filename} >/dev/null && cat {filename}"
     data = adb.run(["-s", adb.serial, "exec-out", command], text=False, timeout=16).stdout
     try:
         xml = ET.fromstring(data)
@@ -208,6 +209,31 @@ def visible_clicks(tree, package: str, height: int, row: int = 0) -> frozenset:
         for node in _nodes(tree, package)
         if node["clickable"] and node["labels"] and start <= (node["box"][1] + node["box"][3]) / (2 * height) <= end
     )
+
+
+def video_title_key(text: str) -> str:
+    return "".join(character for character in normalized(text) if unicodedata.category(character)[0] in "LMN")
+
+
+def visible_module_labels(tree: ET.Element, package: str, width: int, height: int) -> frozenset[tuple[str, int, int]]:
+    """Collect live App labels with their approximate positions, including text inside cards."""
+    labels = set()
+    for node in tree.iter("node"):
+        if node.get("package") != package or node.get("visible-to-user") == "false" or node.get("enabled") == "false":
+            continue
+        left, top, right, bottom = _box(node)
+        x, y = (left + right) // 2, (top + bottom) // 2
+        if not (left < right and top < bottom and 0 <= x < width and 0 <= y < height):
+            continue
+        for label in _labels(node):
+            labels.add((label, x // 24, y // 24))
+    return frozenset(labels)
+
+
+def video_label_key(label: str) -> str:
+    # Some cards append an accessibility action or playback status to the title.
+    title = re.split(r"\s*[，,；;|｜]\s*(?=点击播放|立即播放|播放视频|更新至)", label, maxsplit=1)[0]
+    return video_title_key(title)
 
 
 def scan_module(adb: AdbClient, cfg: AppConfig, app: str, tab: str, override: str, max_frames: int,
