@@ -98,7 +98,10 @@ export function keyLog(events: unknown[], meta: LogMeta, turn: number, owners: M
     const turnId = id(e.turn);
     const scope = [id(e.run), id(e.request_id), session, utterance].join("/");
     const owner = owners.get(scope);
-    if (session && utterance !== undefined && code.startsWith("ASR_") && !owner) owners.set(scope, turn);
+    // An earlier turn may have lost its ASR. Its late captions still belong
+    // to that earlier utterance, not to the next question in the same session.
+    if (session && utterance !== undefined && !owner &&
+        (code.startsWith("ASR_") || code === "TTS_FIRST_OUTPUT" || code === "TTS_TEXT")) owners.set(scope, turn);
     const info: string[] = [];
     const content = typeof e.text === "string" && safeTimingFields(e) ? e.text : "";
     if (e.text == null && isInteger(e.text_length) && e.text_length >= 0)
@@ -137,14 +140,18 @@ export function keyLog(events: unknown[], meta: LogMeta, turn: number, owners: M
       if (e.confirmed === false) info.push("未确认");
     }
     if (code === "TTS_TEXT") {
-      // Summarize one subtitle stream by its latest observed revision, in capture order.
-      const stream = scope + "/" + turnId;
-      const key = [id(e.revision), isInteger(e.text_id) ? e.text_id : id(e.text_id), e.complete === true].join("/");
+      // The companion log appends older INFO headers after the timeline. Preserve
+      // the raw line above, but don't let it erase the already assembled payload.
+      const stream = JSON.stringify([scope, e.generation, turnId]);
+      const key = JSON.stringify([e.revision, e.text_id, e.complete === true]);
       const prev = captions.get(stream);
+      const previousSeq = prev && rows[prev.index].seq;
+      if (e.text == null && isInteger(e.text_length) && prev &&
+          (prev.key === key || (seq !== undefined && previousSeq !== undefined && seq < previousSeq))) continue;
       const parts = prev?.key === key ? prev.parts : new Map<number,string>();
       const count = isInteger(e.parts) && e.parts > 0 ? e.parts : 1;
       const part = isInteger(e.part) ? e.part : 1;
-      if (part > 0 && part <= count) parts.set(part,content);
+      if (part > 0 && part <= count && !(e.text == null && isInteger(e.text_length))) parts.set(part,content);
       if (parts.size === count) text = [...parts].sort(([a],[b])=>a-b).map(([,s])=>s).join("");
       else info.push("分片不全");
       captions.set(stream, { key, parts, index: rows.length });

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { readBarge } from "./dialogue-barge";
 import { voiceCaseDir } from "./cloud-voice-reports";
+import { reviewCaption } from "./dialogue-caption-review";
 import { readOriginal } from "./dialogue-original";
 import { keyLog, type LogMeta } from "./dialogue-key-log";
 import { voiceReportRows } from "./voice-report-csv";
@@ -68,36 +69,8 @@ function videoOffset(tracks: VideoTrack[] | undefined, folder: string | undefine
   const offset = elapsed > 0 && elapsed < track.duration_ms ? Math.max(0, elapsed - 1000) : 0;
   return Math.max(0, Math.floor((track.offset_ms + offset) / 1000));
 }
-type Caption = {
-  event?: string; text?: string; turn?: string; session_id?: string; text_id?: number | string;
-  run?: string; request_id?: string; generation?: number; utterance?: number;
-  revision?: string; part?: number; parts?: number; complete?: boolean; suppressed?: boolean;
-};
-
 function readJson<T>(file: string): T | undefined {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return undefined; }
-}
-
-function finalWindowCaption(events: Caption[], start: number) {
-  const finals = events.slice(Math.max(0, start)).filter(e => e.event === "TTS_TEXT" && e.complete === true && !e.suppressed);
-  const last = finals.at(-1);
-  if (!last) return "";
-  const count = last.parts ?? 1;
-  if (!Number.isInteger(count) || count < 1 || count > finals.length) return "";
-  if (count === 1) return (last.part ?? 1) === 1 ? last.text?.trim() || "" : "";
-
-  const parts = new Map<number, string>();
-  for (const event of finals) {
-    if (event.run !== last.run || event.request_id !== last.request_id || event.generation !== last.generation ||
-        event.session_id !== last.session_id || event.utterance !== last.utterance || event.turn !== last.turn ||
-        event.text_id !== last.text_id || event.revision !== last.revision) continue;
-    const index = event.part;
-    if (event.parts !== count || index === undefined || !Number.isInteger(index) || index < 1 || index > count ||
-        typeof event.text !== "string" || (parts.has(index) && parts.get(index) !== event.text)) return "";
-    parts.set(index, event.text);
-  }
-  if (parts.size !== count) return "";
-  return Array.from({length: count}, (_, i) => parts.get(i + 1)).join("").trim();
 }
 
 export function readVoiceCase(attemptDir: string, caseId: string) {
@@ -121,7 +94,7 @@ export function readVoiceCase(attemptDir: string, caseId: string) {
     const folder = folders.get(n);
     const turnDir = folder !== undefined ? path.join(dir, folder) : undefined;
     const meta = (turnDir && readJson<Capture>(path.join(turnDir, "voice.json"))) || captures.get(n);
-    const raw = turnDir && readJson<Caption[]>(path.join(turnDir, "timeline.json"));
+    const raw = turnDir && readJson<Record<string,unknown>[]>(path.join(turnDir, "timeline.json"));
     const events = Array.isArray(raw) ? raw.filter(e => e && typeof e === "object") : [];
     const logEvents = events.slice();
     const originals = turnDir ? readOriginal(turnDir, logEvents) : undefined;
@@ -131,6 +104,8 @@ export function readVoiceCase(attemptDir: string, caseId: string) {
     const reply = score?.["已归属回复原文"] ?? captureReply;
     const interruptedCaption = !reply ? score?.["中断时字幕（仅复核）"] : undefined;
     const reviewReply = !reply && !interruptedCaption && meta?.match_status === "matched" ? captureReply : undefined;
+    const captionReview = !reply && !reviewReply && !interruptedCaption && meta
+      ? reviewCaption(events, logEvents.slice(events.length), meta, owners, n) : undefined;
     const inferredCaption = Boolean(reply && score?.["回复归属"]?.includes("推定"));
     const capturedAsr = meta?.asr_text || row?.["ASR原文"];
     return {
@@ -140,8 +115,7 @@ export function readVoiceCase(attemptDir: string, caseId: string) {
       diagnostics: observation(row), setup: meta?.window_diagnostics?.timing_log_setup,
       asrState: meta?.window_diagnostics?.asr_log || row?.["ASR日志状态"],
       reply, interruptedCaption, inferredCaption, reviewReply,
-      captions: !reply && !reviewReply && !interruptedCaption && turnDir && typeof meta?.question_event_index === "number" && meta?.question_playback_completed !== false
-        ? finalWindowCaption(logEvents, meta.question_event_index) : "",
+      captionReview, captions: captionReview?.kind === "final" ? captionReview.text : "",
       score, note: score?.["备注"] || row?.["说明"] || meta?.note,
       noise: typeof meta?.noise_mix?.assetName === "string" && Number.isFinite(meta.noise_mix.measuredSnrDb)
         && Number.isFinite(meta.noise_mix.gainDb) ? meta.noise_mix : undefined,

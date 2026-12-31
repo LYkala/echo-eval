@@ -330,6 +330,39 @@ function videoWarning(directory: string): string | undefined {
   }
 }
 
+function replyDisplay(turn: ReturnType<typeof readVoiceCase>["turns"][number]) {
+  if (turn.reply) return {
+    text: turn.reply, label: turn.inferredCaption ? "推定字幕" : undefined,
+    title: turn.inferredCaption ? "助手回复（推定字幕）" : "助手回复",
+  };
+  if (turn.interruptedCaption) return {
+    text: turn.interruptedCaption, label: "中断时字幕 · 仅复核", title: "中断字幕（仅复核）",
+  };
+  if (turn.reviewReply) return {
+    text: turn.reviewReply, label: "采集原文 · 仅复核", title: "采集原文（仅复核）",
+  };
+  const review = turn.captionReview;
+  if (!review) return { title: "助手回复" };
+  const draft = review.kind === "draft";
+  const beforeStop = draft && review.stopRequested;
+  const interrupted = !draft && review.interrupted;
+  const others = review.others?.map((item, index) => ({
+    title: `其他终稿 ${index + 1} · 归属待确认` + (item.interrupted ? " · 带中断标记，仅复核" : ""),
+    text: item.text,
+  }));
+  return {
+    text: review.text,
+    label: draft ? "非终稿 · 仅复核" : interrupted ? "带中断标记的终稿 · 仅复核" : "终稿 · 归属待确认",
+    title: draft ? (beforeStop ? "停播请求前的非终稿字幕（仅复核）" : "非终稿字幕（仅复核）")
+      : interrupted ? "带中断标记的终稿（仅复核）" : "字幕终稿（归属待确认）",
+    note: (beforeStop ? "这是停播请求前的字幕。" : "")
+      + (review.multiple ? "本轮字幕对应不同回复标识，归属待确认。" : "")
+      + (others?.length ? "上方为最近一份终稿。" : "")
+      + "仅凭字幕无法确认回复已播完或可评分。",
+    others,
+  };
+}
+
 export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: string }) {
   const attempts = attemptsFor(job).flatMap(({ attempt, dir, base }) => {
     if (!dir) return [];
@@ -369,6 +402,7 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
             </Card>
           )}
           {turns.map((turn) => {
+            const reply = replyDisplay(turn);
             const execution = turn.score?.["测试执行"];
             const interaction = turn.score?.["设备交互"];
             const verdict = turn.score?.["问答结果"];
@@ -439,25 +473,21 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                   )}
                   <dt>S50 回复</dt>
                   <dd className="whitespace-pre-wrap break-words">
-                    {turn.inferredCaption && (
-                      <Badge variant="running" className="mr-2">
-                        推定字幕
-                      </Badge>
-                    )}
-                    {turn.interruptedCaption && (
-                      <Badge variant="running" className="mr-2">
-                        中断时字幕 · 仅复核
-                      </Badge>
-                    )}
-                    {turn.reviewReply && <Badge variant="secondary" className="mr-2">采集原文 · 仅复核</Badge>}
-                    {turn.reply || turn.interruptedCaption || turn.reviewReply || "未取得可归属的回复文本"}
+                    {reply.label && <Badge variant={turn.reviewReply ? "secondary" : "running"} className="mr-2">{reply.label}</Badge>}
+                    {reply.text || "未取得可归属的回复文本"}
+                    {reply.note && <p className="mt-1 text-xs text-muted-foreground">{reply.note}</p>}
+                    {!!reply.others?.length && <details className="mt-2">
+                      <summary className="cursor-pointer text-xs font-medium text-primary">
+                        查看其他终稿（{reply.others.length} 份，归属待确认）
+                      </summary>
+                      <ul className="mt-1 divide-y rounded-md border px-3">
+                        {reply.others.map(item => <li key={item.title} className="py-2">
+                          <p className="mb-1 text-xs text-muted-foreground">{item.title}</p>
+                          {item.text}
+                        </li>)}
+                      </ul>
+                    </details>}
                   </dd>
-                  {turn.captions && (
-                    <>
-                      <dt>S50 窗口内最终字幕（归属待确认）</dt>
-                      <dd className="whitespace-pre-wrap break-words">{turn.captions}</dd>
-                    </>
-                  )}
                 </dl>
                 {hasVideo && turn.videoOffset !== undefined && ((!turn.capturedAsr && !turn.scoredAsr) || !turn.reply) && (
                   <details>
@@ -529,8 +559,8 @@ export function CloudVoiceCaseResults({ job, caseId }: { job: JobMeta; caseId: s
                   )}
                 </div>
                 <DialogueKeyLog log={turn.log} question={turn.question} input={turn.capturedAsr ?? turn.scoredAsr}
-                  output={turn.reply || turn.interruptedCaption} inferred={turn.inferredCaption}
-                  interrupted={Boolean(turn.interruptedCaption)} context={`${job.id} · 用例 ${caseId} · 第 ${attempt} 次执行 · 第 ${turn.n} 轮`} />
+                  reply={reply}
+                  context={`${job.id} · 用例 ${caseId} · 第 ${attempt} 次执行 · 第 ${turn.n} 轮`} />
                 <details className="space-y-2 border-t pt-3 text-sm">
                   <summary className="cursor-pointer font-medium">执行与评分依据</summary>
                   <div className="flex flex-wrap gap-2 text-xs">

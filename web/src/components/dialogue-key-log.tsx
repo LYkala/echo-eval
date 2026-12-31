@@ -27,8 +27,10 @@ async function copyText(text: string) {
   }
 }
 
-type Props = { log: KeyLog; context: string; question?: string; input?: string; output?: string;
-  inferred: boolean; interrupted: boolean };
+type Props = {
+  log: KeyLog; context: string; question?: string; input?: string;
+  reply: { title: string; text?: string; note?: string; others?: {title: string; text: string}[] };
+};
 
 function EventText({text}: {text: string}) {
   if (text.length <= 96) return <p className="whitespace-pre-wrap">{text}</p>;
@@ -82,7 +84,7 @@ function EventTable({log}: {log: KeyLog}) {
   </div>;
 }
 
-export function DialogueKeyLog({log, context, question, input, output, inferred, interrupted}: Props) {
+export function DialogueKeyLog({log, context, question, input, reply}: Props) {
   const [feedback, setFeedback] = useState("");
   const gap = log.omitted ? "中间省略 " + log.omitted + " 条事件" : "";
   const ids = [
@@ -92,13 +94,14 @@ export function DialogueKeyLog({log, context, question, input, output, inferred,
   ];
   const end = log.finish.slice(0,10) === log.start.slice(0,10) ? log.finish.slice(-12) : log.finish;
   const period = log.start + " 至 " + end;
-  const outputName = interrupted ? "中断字幕（仅复核）" : inferred ? "助手回复（推定字幕）" : "助手回复";
   const lines = log.rows.map(row => [row.time, relative(row.delta), row.seq !== undefined ? "#" + row.seq : "",
     row.code, row.title, row.text, row.detail].filter(Boolean).join("  "));
   if (gap) lines.splice(15, 0, gap);
   const diagnosis = [context, ...ids.map(([name,key,value]) => name + " " + key + "=" + (value || "未采集")),
     "问句时间（北京时间）  " + period, "参考问句  " + (question || "未采集"),
-    "识别输入  " + (input || "未取得识别文本"), outputName + "  " + (output || "未取得可归属的回复"),
+    "识别输入  " + (input || "未取得识别文本"), reply.title + "  " + (reply.text || "未取得可归属的回复"),
+    ...(reply.note ? [reply.note] : []),
+    ...(reply.others ?? []).map(item => item.title + "  " + item.text),
     "", ...lines, log.end && "平台记录  " + log.end].join("\n");
   async function copy(raw: boolean) {
     try {
@@ -112,7 +115,9 @@ export function DialogueKeyLog({log, context, question, input, output, inferred,
   return (
     <details className="space-y-3 border-t pt-3 text-sm" data-dialogue-log>
       <summary className="cursor-pointer font-medium" onClick={() => setFeedback("")}>
-        关键日志 <span className="ml-1 text-xs font-normal text-muted-foreground">{log.rows.length ? log.rows.length + " 条事件" : "暂无事件"}</span>
+        关键日志 <span className="ml-1 text-xs font-normal text-muted-foreground">
+          {log.rows.length ? log.rows.length + " 条事件" : "暂无事件"}{reply.text && " · " + reply.title}
+        </span>
       </summary>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs tabular-nums">录音中的问句（北京时间） {period}</p>
